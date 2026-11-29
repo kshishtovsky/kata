@@ -178,6 +178,9 @@ static inline void moe_accumulate(float * out, const float * down, size_t nu, si
 } // namespace
 
 struct Model::Impl {
+    explicit Impl(const Config & c);   // defined after the members exist
+
+
     GgufFile file;
     size_t n_ctx = 0;
     size_t n_embd = 0, n_vocab = 0, n_layer = 0;
@@ -254,14 +257,15 @@ struct Model::Impl {
     std::vector<float> mgout, muout, mdout;
     std::vector<uint32_t> mptok;
     std::vector<float> mpw;
-    ThreadPool pool{ThreadPool::default_threads()};
-
-    // Set KATA_DUMP=<dir> to write intermediates for diffing against a reference.
+    // Everything below comes from the resolved Config (ADR 0002). No getenv in
+    // this file: the environment is read exactly once, in resolve_config.
+    Config cfg;
+    ThreadPool pool;
     std::string dump_dir;
-    // Per-phase wall clock, printed only when KATA_PROF is set.
-    bool prof = std::getenv("KATA_PROF") != nullptr;
+    // Per-phase wall clock, printed only when profile is set.
+    bool prof = false;
     size_t dump_pos = 0;
-    bool router_log = std::getenv("KATA_ROUTER") != nullptr;   // KATA_DUMP_POS: which decode position the per-layer dumps capture
+    bool router_log = false;   // dump_pos: which decode position the per-layer dumps capture
     double t_emb = 0, t_mix = 0, t_ffn = 0, t_lm = 0, t_norm = 0, t_mm = 0, t_q = 0;
     double t_tot = 0;
     // MoE sub-phase split (EXP-0051). Instrumented, never re-implemented:
@@ -302,9 +306,10 @@ struct Model::Impl {
 
     void alloc() {
         const size_t kv = n_head_kv * head_dim;
-        // Read once here, not per token: the cache must be quantised from the
-        // first token or the first few positions would be read from stale zeros.
-        if (const char * e = std::getenv("KATA_KVQ")) v_int8_min_kv = std::strtoul(e, nullptr, 10);
+        // Value from the resolved config, not from the environment: the cache
+        // must be quantised from the first token or the first few positions
+        // would be read from stale zeros.
+        v_int8_min_kv = cfg.kv_int8_min_kv;
         k_cache.assign(n_layer * n_ctx * kv, 0.0f);
         // shortcut: with int8 v the float32 cache is only needed by prefill, so
         // it is allocated but never written in decode. Drop it once prefill has
@@ -356,9 +361,9 @@ struct Model::Impl {
         // per-layer expert buckets get twice as many rows, so the small-m GEMM
         // penalty is paid on half as many calls.
         ubatch = std::min<size_t>(n_ctx, 1024);
-        if (const char * d = std::getenv("KATA_DUMP_POS")) dump_pos = std::strtoul(d, nullptr, 10);
-        if (const char * u = std::getenv("KATA_UBATCH")) {
-            ubatch = std::max<size_t>(1, std::strtoul(u, nullptr, 10));
+        dump_pos = cfg.dump_pos;
+        if (cfg.ubatch != 0) {
+            ubatch = std::max<size_t>(1, cfg.ubatch);
             ubatch = std::min<size_t>(ubatch, n_ctx);
         }
         const size_t pkv = n_head_kv * head_dim;
@@ -1225,7 +1230,13 @@ struct Model::Impl {
     }
 };
 
-Model::Model() : p_(new Impl) {}
+Model::Impl::Impl(const Config & c) : cfg(c), pool(ThreadPool::default_threads(c.threads)) {
+    pool.set_spin_us(c.spin_us);
+}
+
+// cfg_ is declared before p_, so the init list is safe: the config is resolved
+// once and the impl is built with it.
+Model::Model(Config cfg) : cfg_(resolve_config(cfg)), p_(new Impl(cfg_)) {}
 Model::~Model() = default;
 
 void Model::load(const std::string & path, size_t n_ctx) {
@@ -1310,7 +1321,9 @@ void Model::load(const std::string & path, size_t n_ctx) {
     for (const Layer & L : m.layers) if (L.moe) ++m.n_moe_layer;
     n_moe_layer_ = m.n_moe_layer;
 
-    if (const char * d = std::getenv("KATA_DUMP")) m.dump_dir = d;
+    m.dump_dir = m.cfg.dump_dir;
+    m.prof = m.cfg.profile;
+    m.router_log = m.cfg.router_log;
     m.alloc();
     n_vocab_ = m.n_vocab;
     n_embd_ = m.n_embd;

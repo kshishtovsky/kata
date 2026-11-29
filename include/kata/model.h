@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "kata/config.h"
+
 namespace kata {
 
 // Everything that survives between tokens. One sequence only for now: the
@@ -14,7 +16,9 @@ struct ModelState {
 
 class Model {
 public:
-    Model();
+    // Config is resolved once here (ADR 0002): every KATA_* variable is read in
+    // resolve_config, never inside a forward/prefill path.
+    explicit Model(Config cfg = Config());
     ~Model();
     Model(const Model &) = delete;
     Model & operator=(const Model &) = delete;
@@ -77,6 +81,9 @@ public:
 
 private:
     struct Impl;
+    // Declared before p_ on purpose: the impl is constructed with this config,
+    // and members initialise in declaration order.
+    Config cfg_;
     std::unique_ptr<Impl> p_;
     size_t n_vocab_ = 0, n_embd_ = 0, n_layer_ = 0, n_expert_ = 0, n_moe_layer_ = 0;
 };

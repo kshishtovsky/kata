@@ -12,6 +12,7 @@ option(KATA_COVERAGE "Build with gcov instrumentation" OFF)
 
 add_library(kata_core
   src/backend.cpp
+  src/config.cpp
   src/cpu.cpp
   src/norm.cpp
   src/gguf.cpp
@@ -101,6 +102,7 @@ if(NOT GTest_FOUND)
     tests/test_sampler.cpp tests/test_attn.cpp tests/test_gemm.cpp tests/test_prefill.cpp tests/test_prof.cpp
     tests/test_routing.cpp
     tests/test_gguf.cpp
+    tests/test_config.cpp
     tests/test_model.cpp)
   target_include_directories(kata_tests PRIVATE ${GTEST_INCLUDE_DIRS})
   target_link_libraries(kata_tests PRIVATE kata_core ${GTEST_LIBRARIES})
@@ -110,6 +112,7 @@ else()
     tests/test_sampler.cpp tests/test_attn.cpp tests/test_gemm.cpp tests/test_prefill.cpp tests/test_prof.cpp
     tests/test_routing.cpp
     tests/test_gguf.cpp
+    tests/test_config.cpp
     tests/test_model.cpp)
   target_link_libraries(kata_tests PRIVATE kata_core GTest::gtest_main)
 endif()

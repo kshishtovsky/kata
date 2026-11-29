@@ -29,13 +29,10 @@ namespace {
 // 4x the gap it just observed between fan-outs, so a busy pipeline (gaps of tens
 // of microseconds) keeps threads hot, while an engine that is thinking or idle
 // parks them on the first try. KATA_SPIN pins it for experiments.
-unsigned spin_cap() {
-    static const unsigned v = [] {
-        const char * e = std::getenv("KATA_SPIN");
-        return e ? (unsigned)std::strtoul(e, nullptr, 10) : 20000u;
-    }();
-    return v;
-}
+// Upper bound for the adaptive budget. A pinned budget arrives through
+// ThreadPool::set_spin_us (ADR 0002: no getenv on a hot path -- this used to be
+// read on every single fan-out).
+constexpr unsigned kSpinCap = 20000u;
 } // namespace
 
 struct ThreadPool::Impl {
@@ -54,6 +51,8 @@ struct ThreadPool::Impl {
     std::atomic<unsigned> generation{0};
     std::atomic<unsigned> sleepers{0};
     std::atomic<unsigned> spin_us{200};
+    // 0 = adaptive (the default); anything else pins the spin budget.
+    std::atomic<unsigned> pinned_spin{0};
     std::atomic<bool> caller_waiting{false};
     std::chrono::steady_clock::time_point last_call{};
     bool stop = false;
@@ -116,11 +115,10 @@ void ThreadPool::run(const std::function<void(unsigned)> & fn) {
         const auto gap = std::chrono::duration_cast<std::chrono::microseconds>(
                              now - impl_->last_call).count();
         impl_->last_call = now;
-        unsigned want = gap > 0 ? (unsigned)std::min<long long>(gap * 4, spin_cap()) : 200u;
+        unsigned want = gap > 0 ? (unsigned)std::min<long long>(gap * 4, kSpinCap) : 200u;
         if (want < 8000) want = 8000;
-        const char * e = std::getenv("KATA_SPIN");
-        impl_->spin_us.store(e ? (unsigned)std::strtoul(e, nullptr, 10) : want,
-                             std::memory_order_relaxed);
+        const unsigned pin = impl_->pinned_spin.load(std::memory_order_relaxed);
+        impl_->spin_us.store(pin ? pin : want, std::memory_order_relaxed);
     }
     if (impl_->sleepers.load(std::memory_order_relaxed) != 0) {
         std::lock_guard<std::mutex> lk(impl_->m);
@@ -150,11 +148,15 @@ void ThreadPool::run(const std::function<void(unsigned)> & fn) {
     }
 }
 
-unsigned ThreadPool::default_threads() {
+unsigned ThreadPool::default_threads(unsigned requested) {
     // physical core count: SMT gives latency hiding, not throughput, for GEMV
-    const unsigned want = std::min(std::max(1u, std::thread::hardware_concurrency() / 2),
-                                   throttle::max_threads());
-    return want;
+    const unsigned want = requested ? requested
+                                    : std::max(1u, std::thread::hardware_concurrency() / 2);
+    return std::min(want, throttle::max_threads());
+}
+
+void ThreadPool::set_spin_us(unsigned us) {
+    impl_->pinned_spin.store(us, std::memory_order_relaxed);
 }
 
 } // namespace kata

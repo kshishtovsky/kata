@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "kata/config.h"
 #include "kata/gguf.h"
 #include "kata/model.h"
 #include "kata/sampler.h"
@@ -16,7 +17,9 @@
 int main(int argc, char ** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: kata_run <model.gguf> <tok,tok,...> [--n-ctx N] [--dump F]\n"
-                             "       kata_run <model.gguf> --tokens-file F [--n-ctx N]\n");
+                             "       kata_run <model.gguf> --tokens-file F [--n-ctx N]\n"
+                             "execution: --threads N --ubatch N --kv-int8 POS --spin US\n"
+                             "           --profile --router-log\n");
         return 2;
     }
     std::string model = argv[1];
@@ -38,6 +41,8 @@ int main(int argc, char ** argv) {
 
     // The GGUF itself recommends sampling parameters; use them unless overridden.
     kata::SamplerConfig cfg;
+    // Execution config (ADR 0002): resolved once, printed so a log names itself.
+    kata::Config xcfg;
     uint32_t eos = UINT32_MAX;
     bool have_tk = false, have_tp = false, have_pp = false;
     {
@@ -64,6 +69,12 @@ int main(int argc, char ** argv) {
         else if (!std::strcmp(argv[i], "--repeat-last-n")) cfg.repeat_last_n = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--dump")) dump = argv[++i];
         else if (!std::strcmp(argv[i], "--serial")) serial = true;
+        else if (!std::strcmp(argv[i], "--threads")) xcfg.threads = (unsigned)std::strtoul(argv[++i], nullptr, 10);
+        else if (!std::strcmp(argv[i], "--ubatch")) xcfg.ubatch = std::strtoul(argv[++i], nullptr, 10);
+        else if (!std::strcmp(argv[i], "--kv-int8")) xcfg.kv_int8_min_kv = std::strtoul(argv[++i], nullptr, 10);
+        else if (!std::strcmp(argv[i], "--spin")) xcfg.spin_us = (unsigned)std::strtoul(argv[++i], nullptr, 10);
+        else if (!std::strcmp(argv[i], "--profile")) xcfg.profile = true;
+        else if (!std::strcmp(argv[i], "--router-log")) xcfg.router_log = true;
         else if (!std::strcmp(argv[i], "--tokens-file")) {
             FILE * f = std::fopen(argv[++i], "rb");
             if (!f) { std::perror("tokens-file"); return 2; }
@@ -76,8 +87,16 @@ int main(int argc, char ** argv) {
     std::fprintf(stderr, "sampling: temp=%.3f top_k=%d top_p=%.3f repeat=%.3f\n",
                  cfg.temp, cfg.top_k, cfg.top_p, cfg.repeat_penalty);
 
-    kata::Model m;
+    // Results-changing knobs are named in every log, and an env override is
+    // reported as such: a benchmark record that cannot say which configuration
+    // produced it is what produced the false A/B in EXP-0027.
+    if (!xcfg.ubatch && std::getenv("KATA_UBATCH"))
+        std::fprintf(stderr, "note: ubatch comes from KATA_UBATCH\n");
+    if (!xcfg.kv_int8_min_kv && std::getenv("KATA_KVQ"))
+        std::fprintf(stderr, "note: kv int8 comes from KATA_KVQ\n");
+    kata::Model m(xcfg);
     m.load(model, n_ctx);
+    std::fprintf(stderr, "config: %s\n", kata::describe(kata::resolve_config(xcfg)).c_str());
     std::fprintf(stderr, "loaded: n_vocab=%zu n_embd=%zu n_layer=%zu\n", m.n_vocab(), m.n_embd(), m.n_layer());
 
     kata::ModelState st;
