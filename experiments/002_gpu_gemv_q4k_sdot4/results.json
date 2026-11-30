@@ -1,0 +1,6 @@
+{
+  "q4k_baseline_ms": 3.029, "q4k_baseline_gbps": 467.3,
+  "q4k_ilp4_256_ms": 3.417, "q4k_ilp4_256_gbps": 414.3, "speedup_pct": -11.4,
+  "q4k_ilp4_128_ms": 3.397, "q4k_ilp4_128_gbps": 416.7,
+  "q6k_lm_head_ms_per_call": 0.286, "q6k_lm_head_gbps": 750.9
+}

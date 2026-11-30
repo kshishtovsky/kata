@@ -89,6 +89,7 @@ int main(int argc, char ** argv) try {
             xcfg.placement.experts = kata::Device::Gpu;
             xcfg.placement.gpu_experts_pct = std::strtod(argv[++i], nullptr);
         } else if (!std::strcmp(argv[i], "--gpu-router")) xcfg.placement.router = kata::Device::Gpu;
+        else if (!std::strcmp(argv[i], "--gpu-argmax")) xcfg.gpu_argmax = true;
         else if (!std::strcmp(argv[i], "--kv-type")) {
             const char * kt = argv[++i];
             if (!std::strcmp(kt, "int8")) xcfg.gpu_kv_dtype = kata::KvDtype::Int8;

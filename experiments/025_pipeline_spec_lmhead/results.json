@@ -1,0 +1,4 @@
+{
+  "lm_128k_ms": 0.422, "lm_16k_ms": 0.038, "lm_8k_ms": 0.031, "lm_4k_ms": 0.027,
+  "normal_32_ms": 208.34, "ngram_32_ms": 123.20, "ngram_drafted": 28, "ngram_accepted": 28
+}

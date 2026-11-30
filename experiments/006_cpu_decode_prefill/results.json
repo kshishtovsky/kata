@@ -1,0 +1,5 @@
+{
+  "shortconv_aos_us": 26.20, "shortconv_soa_us": 15.40,
+  "gemv_8t_ccd0_gbps": 63.37, "gemv_16t_phys_gbps": 74.38,
+  "gemv_16t_unpinned_gbps": 62.87, "gemv_32t_all_gbps": 18.20
+}

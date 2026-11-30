@@ -1,0 +1,6 @@
+{
+  "decode_fp32_base_ms": 1.440, "decode_fp32_opt_ms": 0.823,
+  "decode_fp16_base_ms": 1.767, "decode_fp16_opt_ms": 0.820,
+  "prefill_fp32_base_ms": 353.937, "prefill_fp32_opt_ms": 171.445,
+  "decode_max_abs_diff": 8.731e-11, "prefill_max_abs_diff": 7.276e-11
+}

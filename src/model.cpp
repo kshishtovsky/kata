@@ -30,6 +30,9 @@
 #include "kata/rope.h"
 #include "kata/simd.h"
 #include "kata/types.h"
+#if defined(KATA_HAS_HIP)
+#include "hip/hip_kernels.h"
+#endif
 
 namespace kata {
 
@@ -287,6 +290,7 @@ struct Model::Impl {
     DeviceBuffer gpu_ffn_gate, gpu_ffn_up, gpu_ffn_down, gpu_logits, gpu_aq;
     DeviceBuffer gpu_moe_logits, gpu_moe_gu, gpu_moe_down, gpu_moe_aq_down, gpu_moe_scratch;
     DeviceBuffer gpu_pos;
+    DeviceBuffer gpu_argmax_bv, gpu_argmax_bi, gpu_argmax_tok;
     DeviceGraph gpu_graph, gpu_graph_draft;
     DeviceBuffer gpu_conv_snap, gpu_conv_ring;
     size_t gpu_conv_ring_cap = 0;
@@ -723,6 +727,9 @@ struct Model::Impl {
         gpu_logits = gpu->alloc_buffer(n_vocab * sizeof(float));
         gpu_aq = gpu->alloc_buffer((max_q_cols / QK_K) * sizeof(block_q8_K));
         gpu_pos = gpu->alloc_buffer(sizeof(size_t));
+        gpu_argmax_bv = gpu->alloc_buffer(128 * sizeof(float));
+        gpu_argmax_bi = gpu->alloc_buffer(128 * sizeof(uint32_t));
+        gpu_argmax_tok = gpu->alloc_buffer(sizeof(uint32_t));
         gpu_graph = DeviceGraph();
         all_moe_on_gpu = (n_moe_layer == 0 || placement.resolved.experts == Device::Gpu);
         if (all_moe_on_gpu) {
@@ -2202,7 +2209,21 @@ struct Model::Impl {
             run_gpu_layers(pos, nullptr, draft_top1 ? 1 : 0);
         }
 
-        gpu_logits.download(logits.data(), n_vocab * sizeof(float));
+#if defined(KATA_HAS_HIP)
+        if (cfg.gpu_argmax && !draft_top1) {
+            auto * hs = static_cast<hipStream_t>(gpu->native_stream());
+            kata::hip_kernels::argmax_stage1(hs, static_cast<const float *>(gpu_logits.data()), n_vocab,
+                                             static_cast<float *>(gpu_argmax_bv.data()),
+                                             static_cast<uint32_t *>(gpu_argmax_bi.data()));
+            kata::hip_kernels::argmax_stage2(hs, static_cast<const float *>(gpu_argmax_bv.data()),
+                                             static_cast<const uint32_t *>(gpu_argmax_bi.data()),
+                                             128, static_cast<uint32_t *>(gpu_argmax_tok.data()));
+            gpu_argmax_tok.download(&st.gpu_argmax_token, sizeof(uint32_t));
+        } else
+#endif
+        {
+            gpu_logits.download(logits.data(), n_vocab * sizeof(float));
+        }
         gpu->synchronize();
         st.pos = pos + 1;
         return logits.data();

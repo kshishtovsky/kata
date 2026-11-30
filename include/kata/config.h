@@ -39,6 +39,8 @@ struct Config {
     Placement placement;
     // GPU KV cache storage format (default Int8 for 4x VRAM reduction & 256k support).
     KvDtype gpu_kv_dtype = KvDtype::Int8;
+    // P7: two-stage GPU argmax and 4-byte D2H for greedy decode.
+    bool gpu_argmax = false;
 };
 
 // Explicit values win, then KATA_* environment variables, then the defaults.

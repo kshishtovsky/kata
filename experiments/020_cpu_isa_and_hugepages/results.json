@@ -1,0 +1,9 @@
+{
+  "gemm_m_sweep": [
+    {"m": 64, "vnni_ms": 0.142, "vnni_gmac": 1413.3, "avx2_ms": 0.906, "avx2_gmac": 222.1},
+    {"m": 256, "vnni_ms": 0.498, "vnni_gmac": 1617.1, "avx2_ms": 3.592, "avx2_gmac": 224.2},
+    {"m": 512, "vnni_ms": 1.088, "vnni_gmac": 1480.5, "avx2_ms": 7.259, "avx2_gmac": 221.9}
+  ],
+  "pool_500_ms": 0.730, "atomic_spin_500_ms": 0.500,
+  "large_pages_granted": 0, "std_vec_gbps": 83.37, "va_gbps": 82.63
+}

@@ -150,6 +150,8 @@ public:
         hip_check(hipStreamSynchronize(stream_), "hipStreamSynchronize");
     }
 
+    void * native_stream() const override { return static_cast<void *>(stream_); }
+
     void rms_norm(const RmsNormArgs & a) const override {
         hip_kernels::rms_norm(stream_, a.x, a.w, a.out, a.rows, a.cols, a.eps);
     }

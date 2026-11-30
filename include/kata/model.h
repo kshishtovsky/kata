@@ -12,6 +12,8 @@ namespace kata {
 // engine is at the "produce a correct token" stage, batching comes later.
 struct ModelState {
     size_t pos = 0;
+    // Filled by forward_gpu() when Config::gpu_argmax is set.
+    uint32_t gpu_argmax_token = 0;
 };
 
 class Model {

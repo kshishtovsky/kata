@@ -1,0 +1,5 @@
+{
+  "l3_q4k_16_ms": 0.238, "l3_tmac_16_ms": 0.070,
+  "l3_q4k_4_ms": 0.059, "l3_decoded_f32_4_ms": 0.050,
+  "dram_seq_ms": 3.58, "dram_4kb_stride_ms": 191.66
+}

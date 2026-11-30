@@ -13,6 +13,12 @@ void rms_norm(hipStream_t stream, const float * x, const float * w, float * out,
 void rope(hipStream_t stream, float * x, size_t n_heads, size_t head_dim,
           size_t pos, float theta_base, bool interleaved, const size_t * d_pos = nullptr);
 
+// P8: fused per-head QK RMSNorm + RoPE (one launch instead of four).
+void qk_rms_norm_rope_fused(hipStream_t stream, float * q, float * k,
+                            const float * q_nw, const float * k_nw,
+                            size_t n_q, size_t n_k, size_t head_dim,
+                            size_t pos, const size_t * d_pos, float theta_base, float eps);
+
 void silu_mul(hipStream_t stream, const float * gate, const float * up,
               float * out, size_t n);
 
@@ -39,6 +45,13 @@ void attn_decode(hipStream_t stream, const float * q, const void * k_cache,
                  const size_t * d_pos = nullptr, float * split_scratch = nullptr,
                  kata::KvDtype kv_dtype = kata::KvDtype::Fp32,
                  const void * k_scales = nullptr, const void * v_scales = nullptr);
+
+// P7: two-stage greedy argmax; d_bv/d_bi need 128 floats + 128 uint32_t of
+// scratch, d_token receives the lowest-index argmax (4-byte D2H).
+void argmax_stage1(hipStream_t stream, const float * logits, size_t n,
+                   float * d_bv, uint32_t * d_bi);
+void argmax_stage2(hipStream_t stream, const float * d_bv, const uint32_t * d_bi,
+                   size_t n_blocks, uint32_t * d_token);
 
 void gemv_f32(hipStream_t stream, size_t rows, size_t cols, float * out,
               const float * w, const float * x);

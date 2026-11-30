@@ -1,0 +1,5 @@
+{
+  "hybrid_serial_ms": 2.292, "hybrid_overlap_ms": 1.728,
+  "raw_gemv_ms": 1.852, "comp_unpack_gemv_ms": 3.586,
+  "svd_rank64_ms": 0.109
+}

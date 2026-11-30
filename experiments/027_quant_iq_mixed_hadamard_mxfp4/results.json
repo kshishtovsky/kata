@@ -1,0 +1,6 @@
+{
+  "mse_q4": 2.163e-05, "mse_q4_had": 7.836e-06,
+  "mse_q3": 5.108e-05, "mse_q3_had": 2.451e-05,
+  "mse_mxfp4": 2.384e-05, "mse_mxfp4_had": 8.836e-06,
+  "gpu_mxfp4_ms": 2.675, "gpu_mxfp4_gbps": 499.8
+}

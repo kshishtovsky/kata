@@ -1,0 +1,6 @@
+{
+  "hit_4gb_prefix_pct": 26.2, "hit_4gb_heatmap_pct": 84.4,
+  "hit_8gb_prefix_pct": 56.3, "hit_8gb_heatmap_pct": 98.0,
+  "4gb_default_tps": 39.61, "4gb_heatmap_tps": 50.81, "4gb_rcpu_tps": 40.00,
+  "8gb_default_tps": 57.46, "8gb_heatmap_tps": 58.05
+}

@@ -1,0 +1,6 @@
+{
+  "norm_base_ms": 0.861, "norm_wave32_ms": 0.225,
+  "qk_base_ms": 0.140, "qk_fused_ms": 0.024,
+  "conv_base_ms": 0.056, "conv_fused_ms": 0.029,
+  "argmax_cpu_ms": 0.199, "argmax_gpu_ms": 0.079
+}

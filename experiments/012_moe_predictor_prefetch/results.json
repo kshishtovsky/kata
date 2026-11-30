@@ -1,0 +1,10 @@
+{
+  "router_2k_1t_ms": 0.988, "router_2k_wave64_ms": 0.270, "router_1wg_ms": 0.734,
+  "prefetch_sweep": [
+    {"m": 0, "k_prefetch": 4, "hit_pct": 79.17, "traffic_x": 1.00},
+    {"m": 1, "k_prefetch": 5, "hit_pct": 84.65, "traffic_x": 1.25},
+    {"m": 2, "k_prefetch": 6, "hit_pct": 88.77, "traffic_x": 1.50},
+    {"m": 4, "k_prefetch": 8, "hit_pct": 93.27, "traffic_x": 2.00},
+    {"m": 8, "k_prefetch": 12, "hit_pct": 96.75, "traffic_x": 3.00}
+  ]
+}

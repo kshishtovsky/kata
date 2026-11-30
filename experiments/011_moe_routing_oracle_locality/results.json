@@ -1,0 +1,18 @@
+{
+  "temporal_overlap_pct": 32.45,
+  "cache_sweep": [
+    {"cap": 4, "static_hot": 59.66, "lru": 24.11, "lfu": 46.82, "belady": 56.44},
+    {"cap": 8, "static_hot": 88.12, "lru": 88.58, "lfu": 84.61, "belady": 91.93},
+    {"cap": 16, "static_hot": 97.45, "lru": 94.03, "lfu": 93.74, "belady": 95.14},
+    {"cap": 24, "static_hot": 99.50, "lru": 95.16, "lfu": 95.00, "belady": 95.21},
+    {"cap": 32, "static_hot": 99.97, "lru": 95.21, "lfu": 95.21, "belady": 95.21}
+  ],
+  "batch_reuse": [
+    {"B": 1, "avg_unique": 4.00, "reuse_x": 1.00},
+    {"B": 4, "avg_unique": 7.70, "reuse_x": 2.08},
+    {"B": 8, "avg_unique": 8.95, "reuse_x": 3.58},
+    {"B": 16, "avg_unique": 10.34, "reuse_x": 6.19},
+    {"B": 32, "avg_unique": 12.88, "reuse_x": 9.94},
+    {"B": 64, "avg_unique": 16.96, "reuse_x": 15.09}
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "contig_ms": 2.106, "contig_gbps": 510.8,
+  "interleaved_ms": 1.729, "interleaved_gbps": 622.2,
+  "quant_1x_ms": 0.106, "quant_4x_ms": 0.379
+}

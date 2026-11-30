@@ -1,0 +1,5 @@
+{
+  "sk4_ms": 4.325, "sk8_ms": 2.282, "sk16_ms": 1.341, "sk32_ms": 0.971, "sk64_ms": 1.105,
+  "rope_recompute_ms": 0.0396, "rope_table_ms": 0.0357,
+  "conv_prefill_scan_ms": 1.77, "conv_prefill_vec_ms": 0.59
+}

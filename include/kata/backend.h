@@ -296,6 +296,9 @@ public:
 
     [[nodiscard]] virtual DeviceBuffer alloc_buffer(size_t bytes) const = 0;
     virtual void synchronize() const = 0;
+    // Opaque device stream, for direct kernel calls from the engine (nullptr
+    // on backends without a stream concept).
+    [[nodiscard]] virtual void * native_stream() const { return nullptr; }
 
     virtual void rms_norm(const RmsNormArgs &) const = 0;
     virtual void rope(const RopeArgs &) const = 0;

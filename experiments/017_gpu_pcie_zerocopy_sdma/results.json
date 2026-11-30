@@ -1,0 +1,10 @@
+{
+  "pcie_sweep": [
+    {"kb": 64, "pinned_gbps": 1.19, "pageable_gbps": 0.59, "zerocopy_gbps": 4.20},
+    {"kb": 256, "pinned_gbps": 4.32, "pageable_gbps": 1.69, "zerocopy_gbps": 11.70},
+    {"kb": 1024, "pinned_gbps": 17.28, "pageable_gbps": 6.61, "zerocopy_gbps": 19.97},
+    {"kb": 4096, "pinned_gbps": 82.40, "pageable_gbps": 48.94, "zerocopy_gbps": 25.89},
+    {"kb": 16384, "pinned_gbps": 211.83, "pageable_gbps": 164.16, "zerocopy_gbps": 27.80}
+  ],
+  "sdma_1stream_ms": 0.053, "sdma_2stream_ms": 1.432
+}
