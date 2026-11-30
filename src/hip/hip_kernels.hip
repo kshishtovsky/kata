@@ -2734,9 +2734,10 @@ __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
     float q0[8] = {}, q1[8] = {};
     float acc0[8] = {}, acc1[8] = {};
     float m_max[8], l_sum[8];
+    const float sl2 = scale * 1.4426950408889634f;   // scale * log2(e)
     for (size_t g = 0; g < group && g < 8; ++g) {
-        q0[g] = (active_tok && has0) ? q_row[(qh0 + g) * head_dim + d0] : 0.0f;
-        q1[g] = (active_tok && has1) ? q_row[(qh0 + g) * head_dim + d1] : 0.0f;
+        q0[g] = (active_tok && has0) ? q_row[(qh0 + g) * head_dim + d0] * sl2 : 0.0f;
+        q1[g] = (active_tok && has1) ? q_row[(qh0 + g) * head_dim + d1] * sl2 : 0.0f;
         m_max[g] = -1e30f;
         l_sum[g] = 0.0f;
     }
@@ -2784,10 +2785,10 @@ __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
                 for (int off = 16; off > 0; off >>= 1) {
                     dot += __shfl_xor_sync(0xffffffffull, dot, off, 32);
                 }
-                const float score = dot * scale;
+                const float score = dot;   // scale folded into q as scale*log2(e)
                 const float m_new = fmaxf(m_max[g], score);
-                const float alpha = (l_sum[g] > 0.0f) ? expf(m_max[g] - m_new) : 0.0f;
-                const float p = expf(score - m_new);
+                const float alpha = (l_sum[g] > 0.0f) ? exp2f(m_max[g] - m_new) : 0.0f;
+                const float p = exp2f(score - m_new);
                 l_sum[g] = l_sum[g] * alpha + p;
                 m_max[g] = m_new;
                 acc0[g] = acc0[g] * alpha + p * v0;
