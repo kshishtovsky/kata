@@ -2522,6 +2522,30 @@ void Model::reset() {
     if (m.gpu_conv_state.valid()) m.gpu_conv_state.zero();
 }
 
+std::vector<float> Model::save_conv_state() const {
+    const Impl & m = *p_;
+    const size_t n_floats = m.n_layer * (m.l_cache > 1 ? m.l_cache - 1 : 0) * m.n_embd;
+    std::vector<float> snap(n_floats, 0.0f);
+    if (n_floats == 0) return snap;
+    if (m.gpu_conv_state.valid()) {
+        m.gpu_conv_state.download(snap.data(), n_floats * sizeof(float));
+    } else if (m.conv_state.size() >= n_floats) {
+        std::memcpy(snap.data(), m.conv_state.data(), n_floats * sizeof(float));
+    }
+    return snap;
+}
+
+void Model::restore_conv_state(const std::vector<float> & snap) {
+    Impl & m = *p_;
+    const size_t n_floats = m.n_layer * (m.l_cache > 1 ? m.l_cache - 1 : 0) * m.n_embd;
+    if (n_floats == 0 || snap.size() < n_floats) return;
+    if (m.gpu_conv_state.valid()) {
+        m.gpu_conv_state.upload(snap.data(), n_floats * sizeof(float));
+    } else if (m.conv_state.size() >= n_floats) {
+        std::memcpy(m.conv_state.data(), snap.data(), n_floats * sizeof(float));
+    }
+}
+
 const float * Model::forward(uint32_t token, ModelState & st) { return p_->forward(token, st); }
 std::string Model::placement_summary() const { return p_->placement.describe(); }
 

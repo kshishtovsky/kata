@@ -27,6 +27,8 @@ public:
 
     void load(const std::string & path, size_t n_ctx);
     void reset();
+    std::vector<float> save_conv_state() const;
+    void restore_conv_state(const std::vector<float> & snap);
 
     // One token in, logits for the next token out (n_vocab floats, owned by the
     // model and valid until the next call).
