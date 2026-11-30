@@ -37,6 +37,9 @@ public:
 
     uint32_t u32(const std::string & key) const;
     float f32(const std::string & key) const;
+    const std::string & str(const std::string & key) const;
+    const std::vector<std::string> & str_array(const std::string & key) const;
+    const std::vector<int32_t> & i32_array(const std::string & key) const;
     bool has_key(const std::string & key) const;
 
 private:
@@ -48,6 +51,9 @@ private:
     std::vector<GgufTensor> tensors_;
     std::vector<std::pair<std::string, uint32_t>> int_meta_;
     std::vector<std::pair<std::string, float>> float_meta_;
+    std::vector<std::pair<std::string, std::string>> str_meta_;
+    std::vector<std::pair<std::string, std::vector<std::string>>> str_array_meta_;
+    std::vector<std::pair<std::string, std::vector<int32_t>>> i32_array_meta_;
 };
 
 // ggml type table, limited to the types kata can reason about.

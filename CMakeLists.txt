@@ -29,12 +29,17 @@ add_library(kata_core
     src/sampler.cpp
   src/quant.cpp
   src/shortconv.cpp
+  src/tokenizer.cpp
+  src/server.cpp
 )
 target_include_directories(kata_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(kata_core PRIVATE -Wall -Wextra -Wpedantic -O3)
 
 find_package(Threads REQUIRED)
 target_link_libraries(kata_core PUBLIC Threads::Threads)
+if(WIN32)
+  target_link_libraries(kata_core PUBLIC ws2_32)
+endif()
 
 if(KATA_HIP)
   set(KATA_HIP_ARCH "gfx1100" CACHE STRING "Target AMD GPU architecture(s) for HIP")

@@ -75,9 +75,11 @@ struct MetaValue {
     int64_t i = 0;
     double f = 0.0;
     bool b = false;
+    std::vector<std::string> sa;
+    std::vector<int32_t> ia;
 };
 
-MetaValue read_meta(Reader & r, MetaType t) {
+MetaValue read_meta(Reader & r, MetaType t, bool capture_array = false) {
     MetaValue v;
     switch (t) {
         case MetaType::STRING: v.kind = MetaValue::Kind::Str; v.s = r.str(); break;
@@ -99,12 +101,18 @@ MetaValue read_meta(Reader & r, MetaType t) {
             v.kind = MetaValue::Kind::Array;
             const MetaType et = (MetaType)r.le<uint32_t>();
             const uint64_t n = r.le<uint64_t>();
-            if (const size_t ss = meta_scalar_size(et)) {
+            if (capture_array && et == MetaType::STRING) {
+                v.sa.reserve((size_t)n);
+                for (uint64_t k = 0; k < n; ++k) v.sa.push_back(r.str());
+            } else if (capture_array && (et == MetaType::INT32 || et == MetaType::UINT32)) {
+                v.ia.reserve((size_t)n);
+                for (uint64_t k = 0; k < n; ++k) v.ia.push_back((int32_t)r.le<uint32_t>());
+            } else if (const size_t ss = meta_scalar_size(et)) {
                 r.skip((size_t)n * ss);       // skip the payload, we do not need it
             } else if (et == MetaType::STRING) {
                 for (uint64_t k = 0; k < n; ++k) (void)r.str();
             } else {
-                for (uint64_t k = 0; k < n; ++k) (void)read_meta(r, et);
+                for (uint64_t k = 0; k < n; ++k) (void)read_meta(r, et, false);
             }
             break;
         }
@@ -245,13 +253,21 @@ void GgufFile::open(const std::string & path) {
     for (uint64_t k = 0; k < n_kv; ++k) {
         const std::string key = r.str();
         const MetaType type = (MetaType)r.le<uint32_t>();
-        const MetaValue v = read_meta(r, type);
+        const bool want_arr = (key == "tokenizer.ggml.tokens" ||
+                               key == "tokenizer.ggml.merges" ||
+                               key == "tokenizer.ggml.token_type");
+        MetaValue v = read_meta(r, type, want_arr);
 
         if (key == "general.architecture" && v.kind == MetaValue::Kind::Str) architecture_ = v.s;
         else if (key == "general.alignment" && v.kind == MetaValue::Kind::UInt) alignment_ = (uint32_t)v.u;
         else if (v.kind == MetaValue::Kind::UInt) int_meta_.emplace_back(key, (uint32_t)v.u);
         else if (v.kind == MetaValue::Kind::Int) int_meta_.emplace_back(key, v.i < 0 ? 0u : (uint32_t)v.i);
         else if (v.kind == MetaValue::Kind::Float) float_meta_.emplace_back(key, v.f);
+        else if (v.kind == MetaValue::Kind::Str) str_meta_.emplace_back(key, std::move(v.s));
+        else if (v.kind == MetaValue::Kind::Array) {
+            if (!v.sa.empty()) str_array_meta_.emplace_back(key, std::move(v.sa));
+            if (!v.ia.empty()) i32_array_meta_.emplace_back(key, std::move(v.ia));
+        }
     }
 
     if (alignment_ == 0 || (alignment_ & (alignment_ - 1))) alignment_ = 32;
@@ -300,6 +316,9 @@ const void * GgufFile::data(const GgufTensor & t) const {
 bool GgufFile::has_key(const std::string & key) const {
     for (const auto & kv : int_meta_) if (kv.first == key) return true;
     for (const auto & kv : float_meta_) if (kv.first == key) return true;
+    for (const auto & kv : str_meta_) if (kv.first == key) return true;
+    for (const auto & kv : str_array_meta_) if (kv.first == key) return true;
+    for (const auto & kv : i32_array_meta_) if (kv.first == key) return true;
     return false;
 }
 
@@ -310,6 +329,21 @@ float GgufFile::f32(const std::string & key) const {
 
 uint32_t GgufFile::u32(const std::string & key) const {
     for (const auto & kv : int_meta_) if (kv.first == key) return kv.second;
+    throw std::runtime_error("gguf: missing key " + key);
+}
+
+const std::string & GgufFile::str(const std::string & key) const {
+    for (const auto & kv : str_meta_) if (kv.first == key) return kv.second;
+    throw std::runtime_error("gguf: missing key " + key);
+}
+
+const std::vector<std::string> & GgufFile::str_array(const std::string & key) const {
+    for (const auto & kv : str_array_meta_) if (kv.first == key) return kv.second;
+    throw std::runtime_error("gguf: missing key " + key);
+}
+
+const std::vector<int32_t> & GgufFile::i32_array(const std::string & key) const {
+    for (const auto & kv : i32_array_meta_) if (kv.first == key) return kv.second;
     throw std::runtime_error("gguf: missing key " + key);
 }
 

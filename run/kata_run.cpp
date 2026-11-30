@@ -13,11 +13,15 @@
 #include "kata/gguf.h"
 #include "kata/model.h"
 #include "kata/sampler.h"
+#include "kata/server.h"
+#include "kata/tokenizer.h"
 
 int main(int argc, char ** argv) try {
     if (argc < 3) {
         std::fprintf(stderr, "usage: kata_run <model.gguf> <tok,tok,...> [--n-ctx N] [--dump F]\n"
                              "       kata_run <model.gguf> --tokens-file F [--n-ctx N]\n"
+                             "       kata_run <model.gguf> --serve [--host 127.0.0.1] [--port 8080] [--n-ctx N]\n"
+                             "       kata_run <model.gguf> --prompt \"text\" [--gen N] [--n-ctx N]\n"
                              "execution: --threads N --ubatch N --kv-int8 POS --spin US\n"
                              "           --profile --router-log\n"
                              "placement: --gpu-auto --vram-mb N --gpu-fixed --gpu-kv\n"
@@ -43,6 +47,12 @@ int main(int argc, char ** argv) try {
     const char * dump = nullptr;
     const char * save_heatmap = nullptr;
     bool serial = false;   // decode the prompt one token at a time (the old path)
+    bool serve = false;
+    std::string serve_host = "127.0.0.1";
+    uint16_t serve_port = 8080;
+    std::string model_name;
+    std::string prompt_text;
+    bool has_prompt_text = false;
 
     // The GGUF itself recommends sampling parameters; use them unless overridden.
     kata::SamplerConfig cfg;
@@ -102,6 +112,11 @@ int main(int argc, char ** argv) try {
         }
         else if (!std::strcmp(argv[i], "--spec")) spec_k = std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--prompt-lookup")) prompt_lookup = true;
+        else if (!std::strcmp(argv[i], "--serve")) serve = true;
+        else if (!std::strcmp(argv[i], "--host")) serve_host = argv[++i];
+        else if (!std::strcmp(argv[i], "--port")) serve_port = static_cast<uint16_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (!std::strcmp(argv[i], "--model-name")) model_name = argv[++i];
+        else if (!std::strcmp(argv[i], "--prompt")) { prompt_text = argv[++i]; has_prompt_text = true; }
         else if (!std::strcmp(argv[i], "--save-heatmap")) save_heatmap = argv[++i];
         else if (!std::strcmp(argv[i], "--heatmap")) {
             FILE * f = std::fopen(argv[++i], "rb");
@@ -139,11 +154,36 @@ int main(int argc, char ** argv) try {
         std::fprintf(stderr, "note: ubatch comes from KATA_UBATCH\n");
     if (!xcfg.kv_int8_min_kv && std::getenv("KATA_KVQ"))
         std::fprintf(stderr, "note: kv int8 comes from KATA_KVQ\n");
+    kata::Tokenizer tok;
+    if (serve || has_prompt_text) {
+        kata::GgufFile tf;
+        tf.open(model);
+        tok.load(tf);
+        if (has_prompt_text && toks.empty()) {
+            toks = tok.encode(prompt_text, true, true);
+        }
+    }
+
     kata::Model m(xcfg);
     m.load(model, n_ctx);
     std::fprintf(stderr, "config: %s\n", kata::describe(kata::resolve_config(xcfg)).c_str());
     std::fprintf(stderr, "placement: %s\n", m.placement_summary().c_str());
     std::fprintf(stderr, "loaded: n_vocab=%zu n_embd=%zu n_layer=%zu\n", m.n_vocab(), m.n_embd(), m.n_layer());
+
+    if (serve) {
+        if (model_name.empty()) {
+            auto slash = model.find_last_of("/\\");
+            model_name = (slash == std::string::npos) ? model : model.substr(slash + 1);
+        }
+        kata::ServerConfig scfg;
+        scfg.host = serve_host;
+        scfg.port = serve_port;
+        scfg.model_name = model_name;
+        scfg.n_ctx = n_ctx;
+        scfg.default_sampling = cfg;
+        scfg.exec_cfg = xcfg;
+        return kata::run_openai_server(m, tok, scfg);
+    }
 
     kata::ModelState st;
     kata::Sampler smp(cfg);
