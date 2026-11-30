@@ -58,6 +58,13 @@ public:
                                    size_t * drafted_total = nullptr,
                                    size_t * accepted_drafts = nullptr);
 
+    // Batched verification of externally proposed `drafts` (e.g. Prompt-Lookup n-gram)
+    // using top-4 pass + GPU argmax + conv-state rewind.
+    const float * verify_drafts(uint32_t last_token, ModelState & st,
+                                const std::vector<uint32_t> & drafts,
+                                std::vector<uint32_t> & accepted_out,
+                                size_t * accepted_drafts = nullptr);
+
     // Teacher-forced negative log-likelihood over tokens[1 .. n-1], each chunk
     // of n_ctx tokens scored in a fresh context (the llama.cpp perplexity
     // convention, so the two are comparable). Returns the mean of

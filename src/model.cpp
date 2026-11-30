@@ -1482,6 +1482,7 @@ struct Model::Impl {
     // Non-null only while prefill_logits runs: the same chunk loop then projects
     // every row instead of just the last one.
     float * all_logits_out = nullptr;
+    uint32_t * all_argmax_out = nullptr;
 
     const float * prefill_gpu(const uint32_t * tokens, size_t n, ModelState & st) {
         if (n == 0) throw std::runtime_error("kata: prefill requires at least 1 token");
@@ -1741,18 +1742,32 @@ struct Model::Impl {
                 gpu->vec_add({d_px, d_pout, m * n_embd});
             }
             st.pos += m;
-            if (all_logits_out) {
+            if (all_logits_out || all_argmax_out) {
                 for (size_t r = 0; r < m; ++r) {
                     gpu->rms_norm_q8_K(d_px + r * n_embd, static_cast<const float *>(gpu_out_norm.data()),
                                        nullptr, gpu_aq.data(), n_embd, eps);
                     gpu_gemv(*gpu, gpu_t_tok_embd, n_vocab, n_embd,
                              static_cast<float *>(gpu_logits.data()), gpu_tok_embd.data(), gpu_aq.data());
-                    gpu_logits.download(all_logits_out + (off + r) * n_vocab, n_vocab * sizeof(float));
+#if defined(KATA_HAS_HIP)
+                    if (all_argmax_out) {
+                        auto * hs = static_cast<hipStream_t>(gpu->native_stream());
+                        kata::hip_kernels::argmax_stage1(hs, static_cast<const float *>(gpu_logits.data()), n_vocab,
+                                                         static_cast<float *>(gpu_argmax_bv.data()),
+                                                         static_cast<uint32_t *>(gpu_argmax_bi.data()));
+                        kata::hip_kernels::argmax_stage2(hs, static_cast<const float *>(gpu_argmax_bv.data()),
+                                                         static_cast<const uint32_t *>(gpu_argmax_bi.data()),
+                                                         128, static_cast<uint32_t *>(gpu_argmax_tok.data()));
+                        gpu_argmax_tok.download(all_argmax_out + off + r, sizeof(uint32_t));
+                    }
+#endif
+                    if (all_logits_out) {
+                        gpu_logits.download(all_logits_out + (off + r) * n_vocab, n_vocab * sizeof(float));
+                    }
                 }
             }
         }
 
-        if (all_logits_out) {
+        if (all_logits_out || all_argmax_out) {
             gpu->synchronize();
             return all_logits_out;
         }
@@ -2217,7 +2232,11 @@ struct Model::Impl {
         if (use_graph) {
             gpu_pos.upload(&pos, sizeof(size_t));
             DeviceGraph & g = draft_top1 ? gpu_graph_draft : gpu_graph;
-            const size_t nu_ov = draft_top1 ? 2 : 0;
+            static const size_t spec_topk = []() -> size_t {
+                if (const char * e = std::getenv("KATA_SPEC_TOPK")) return std::max<size_t>(1, std::strtoul(e, nullptr, 10));
+                return 1;
+            }();
+            const size_t nu_ov = draft_top1 ? spec_topk : 0;
             if (!g.valid()) {
                 g = gpu->capture_graph([&]() {
                     run_gpu_layers(pos, static_cast<const size_t *>(gpu_pos.data()), nu_ov);
@@ -2229,7 +2248,7 @@ struct Model::Impl {
         }
 
 #if defined(KATA_HAS_HIP)
-        if (cfg.gpu_argmax && !draft_top1) {
+        if (cfg.gpu_argmax) {
             auto * hs = static_cast<hipStream_t>(gpu->native_stream());
             kata::hip_kernels::argmax_stage1(hs, static_cast<const float *>(gpu_logits.data()), n_vocab,
                                              static_cast<float *>(gpu_argmax_bv.data()),
@@ -2614,6 +2633,76 @@ void Model::truncate(ModelState & st, size_t pos) {
     st.pos = pos;
 }
 
+const float * Model::verify_drafts(uint32_t last_token, ModelState & st,
+                                    const std::vector<uint32_t> & drafts,
+                                    std::vector<uint32_t> & accepted_out,
+                                    size_t * accepted_drafts) {
+    Impl & m = *p_;
+    const size_t k_draft = drafts.size();
+    const Backend * gpu = gpu_backend();
+    const bool can_gpu = (m.placement.resolved.fixed == Device::Gpu &&
+                          m.placement.resolved.kv == Device::Gpu &&
+                          m.placement.resolved.router == Device::Gpu &&
+                          m.all_moe_on_gpu && gpu && k_draft > 0 &&
+                          st.pos + k_draft + 1 <= m.n_ctx);
+    if (!can_gpu) {
+        const float * lp = forward(last_token, st);
+        uint32_t tok = st.gpu_argmax_token;
+        if (!m.cfg.gpu_argmax || !gpu) {
+            size_t best = 0;
+            for (size_t v = 1; v < m.n_vocab; ++v) if (lp[v] > lp[best]) best = v;
+            tok = static_cast<uint32_t>(best);
+        }
+        accepted_out.push_back(tok);
+        return lp;
+    }
+
+    const size_t pos0 = st.pos;
+    const size_t conv_bytes = m.n_layer * (m.l_cache - 1) * m.n_embd * sizeof(float);
+    const size_t b = k_draft + 1;
+    if (m.gpu_conv_ring_cap < b) {
+        m.gpu_conv_ring = gpu->alloc_buffer(b * conv_bytes);
+        m.gpu_conv_ring_cap = b;
+    }
+
+    std::vector<uint32_t> verify_toks(b);
+    verify_toks[0] = last_token;
+    for (size_t d = 0; d < k_draft; ++d) verify_toks[1 + d] = drafts[d];
+
+    std::vector<uint32_t> targets(b);
+    if (m.all_argmax_out) throw std::runtime_error("kata: verify_drafts is not reentrant");
+    m.all_argmax_out = targets.data();
+    try {
+        m.prefill_gpu(verify_toks.data(), b, st);
+    } catch (...) {
+        m.all_argmax_out = nullptr;
+        throw;
+    }
+    m.all_argmax_out = nullptr;
+
+    size_t acc = 0;
+    for (size_t i = 0; i <= k_draft; ++i) {
+        const uint32_t target = targets[i];
+        accepted_out.push_back(target);
+        if (i == k_draft || target != drafts[i]) {
+            acc = i;
+            break;
+        }
+        acc = i + 1;
+    }
+    if (accepted_drafts) *accepted_drafts += acc;
+
+    if (acc < k_draft) {
+        gpu->copy_d2d(m.gpu_conv_state.data(),
+                      static_cast<const char *>(m.gpu_conv_ring.data()) + acc * conv_bytes,
+                      conv_bytes);
+        gpu->synchronize();
+        st.pos = pos0 + acc + 1;
+    }
+    st.gpu_argmax_token = targets[acc];
+    return m.logits.data();
+}
+
 const float * Model::speculative_step(uint32_t last_token, ModelState & st, size_t k_draft,
                                       std::vector<uint32_t> & accepted_out,
                                       size_t * drafted_total,
@@ -2635,7 +2724,7 @@ const float * Model::speculative_step(uint32_t last_token, ModelState & st, size
                                st.pos + k_draft + 1 <= m.n_ctx);
     if (!can_gpu_spec) {
         const float * lp = forward(last_token, st);
-        accepted_out.push_back(argmax_fn(lp));
+        accepted_out.push_back(m.cfg.gpu_argmax ? st.gpu_argmax_token : argmax_fn(lp));
         return lp;
     }
 
@@ -2647,50 +2736,15 @@ const float * Model::speculative_step(uint32_t last_token, ModelState & st, size
     uint32_t cur = last_token;
     for (size_t d = 0; d < k_draft; ++d) {
         const float * dl = m.forward_gpu(cur, st, true);
-        cur = argmax_fn(dl);
+        cur = m.cfg.gpu_argmax ? st.gpu_argmax_token : argmax_fn(dl);
         drafts[d] = cur;
     }
     if (drafted_total) *drafted_total += k_draft;
 
-    // Rewind conv state & pos for batched top-4 verification.
     gpu->copy_d2d(m.gpu_conv_state.data(), m.gpu_conv_snap.data(), conv_bytes);
     st.pos = pos0;
 
-    const size_t b = k_draft + 1;
-    if (m.gpu_conv_ring_cap < b) {
-        m.gpu_conv_ring = gpu->alloc_buffer(b * conv_bytes);
-        m.gpu_conv_ring_cap = b;
-    }
-
-    std::vector<uint32_t> verify_toks(b);
-    verify_toks[0] = last_token;
-    for (size_t d = 0; d < k_draft; ++d) verify_toks[1 + d] = drafts[d];
-
-    std::vector<float> verify_logits(b * m.n_vocab);
-    prefill_logits(verify_toks.data(), b, st, verify_logits.data());
-
-    size_t acc = 0;
-    for (size_t i = 0; i <= k_draft; ++i) {
-        const uint32_t target = argmax_fn(verify_logits.data() + i * m.n_vocab);
-        accepted_out.push_back(target);
-        if (i == k_draft || target != drafts[i]) {
-            acc = i;
-            break;
-        }
-        acc = i + 1;
-    }
-    if (accepted_drafts) *accepted_drafts += acc;
-
-    if (acc < k_draft) {
-        gpu->copy_d2d(m.gpu_conv_state.data(),
-                      static_cast<const char *>(m.gpu_conv_ring.data()) + acc * conv_bytes,
-                      conv_bytes);
-        gpu->synchronize();
-        st.pos = pos0 + acc + 1;
-    }
-
-    std::memcpy(m.logits.data(), verify_logits.data() + acc * m.n_vocab, m.n_vocab * sizeof(float));
-    return m.logits.data();
+    return verify_drafts(last_token, st, drafts, accepted_out, accepted_drafts);
 }
 
 } // namespace kata

@@ -39,6 +39,7 @@ int main(int argc, char ** argv) try {
     size_t greedy = 0;   // argmax decode in the old sense: is set by --greedy N
     size_t gen = 0;
     size_t spec_k = 0;
+    bool prompt_lookup = (std::getenv("KATA_PROMPT_LOOKUP") != nullptr);
     const char * dump = nullptr;
     bool serial = false;   // decode the prompt one token at a time (the old path)
 
@@ -99,6 +100,7 @@ int main(int argc, char ** argv) try {
             else { std::fprintf(stderr, "error: unknown --kv-type %s (use int8|fp16|fp32)\n", kt); return 2; }
         }
         else if (!std::strcmp(argv[i], "--spec")) spec_k = std::strtoul(argv[++i], nullptr, 10);
+        else if (!std::strcmp(argv[i], "--prompt-lookup")) prompt_lookup = true;
         else if (!std::strcmp(argv[i], "--tokens-file")) {
             FILE * f = std::fopen(argv[++i], "rb");
             if (!f) { std::perror("tokens-file"); return 2; }
@@ -166,6 +168,47 @@ int main(int argc, char ** argv) try {
                 }
                 if (first_tok == eos || actual_gen >= gen) break;
                 first_tok = acc.back();
+            }
+            std::fflush(stdout);
+        } else if (prompt_lookup && cfg.temp == 0.0f) {
+            uint32_t cur = smp.sample(logits, m.n_vocab(), history);
+            while (actual_gen < gen) {
+                if (cur == eos || cur == 124895) { std::printf("<eog:%u> ", cur); std::fflush(stdout); break; }
+                std::printf("%u ", cur);
+                history.push_back(cur);
+                ++actual_gen;
+                if (actual_gen >= gen) break;
+                std::vector<uint32_t> drafts;
+                if (history.size() >= 4) {
+                    const size_t max_k = std::min<size_t>(4, gen - actual_gen);
+                    for (size_t i = history.size() - 4; i-- > 2;) {
+                        if (history[i - 2] == history[history.size() - 3] &&
+                            history[i - 1] == history[history.size() - 2] &&
+                            history[i] == history[history.size() - 1]) {
+                            for (size_t k = 1; k <= max_k && i + k < history.size(); ++k) {
+                                drafts.push_back(history[i + k]);
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (drafts.empty()) {
+                    logits = m.forward(cur, st);
+                    cur = kata::resolve_config(xcfg).gpu_argmax ? st.gpu_argmax_token : smp.sample(logits, m.n_vocab(), history);
+                } else {
+                    spec_drafted += drafts.size();
+                    std::vector<uint32_t> acc;
+                    logits = m.verify_drafts(cur, st, drafts, acc, &spec_accepted);
+                    for (size_t j = 0; j + 1 < acc.size() && actual_gen < gen; ++j) {
+                        const uint32_t t = acc[j];
+                        if (t == eos || t == 124895) { std::printf("<eog:%u> ", t); cur = eos; break; }
+                        std::printf("%u ", t);
+                        history.push_back(t);
+                        ++actual_gen;
+                    }
+                    if (cur == eos || actual_gen >= gen) break;
+                    cur = acc.back();
+                }
             }
             std::fflush(stdout);
         } else {
