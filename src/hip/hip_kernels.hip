@@ -505,7 +505,7 @@ __global__ void attn_decode_gqa_kernel(const float * __restrict__ q,
     }
 }
 
-constexpr int ATTN_SPLIT_K = 32;   // P5/023: sweet spot at 8k..128k
+constexpr int ATTN_SPLIT_K = 128;  // saturates 84 CUs on RDNA3 at 32k..256k
 constexpr float ATTN_LOG2E = 1.4426950408889634f;
 
 template <kata::KvDtype DType>
@@ -546,7 +546,10 @@ __global__ void attn_decode_splitk_kernel(const float * __restrict__ q,
         l_sum[g] = 0.0f;
     }
 
-    for (size_t t = split * 4 + wave; t < kv_len; t += ATTN_SPLIT_K * 4) {
+    const size_t chunk = (kv_len + ATTN_SPLIT_K - 1) / ATTN_SPLIT_K;
+    const size_t t_start = split * chunk;
+    const size_t t_end = (t_start + chunk < kv_len) ? (t_start + chunk) : kv_len;
+    for (size_t t = t_start + wave; t < t_end; t += 4) {
         float k0 = 0.0f, k1 = 0.0f, v0 = 0.0f, v1 = 0.0f;
         if constexpr (DType == kata::KvDtype::Fp32) {
             const float * kh = static_cast<const float *>(k_cache) + head_off;
@@ -2841,8 +2844,9 @@ __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
     const size_t kvh = blockIdx.x;
     const size_t wave = threadIdx.x >> 5;
     const size_t lane = threadIdx.x & 31;
-    const size_t tok0 = static_cast<size_t>(blockIdx.y) * 8;   // P4: 8 tokens/block
-    const size_t tok = tok0 + wave;
+    const size_t tok0 = static_cast<size_t>(blockIdx.y) * 16;   // 16 tokens/block (2 per wave32)
+    const size_t tok_a = tok0 + wave;
+    const size_t tok_b = tok0 + 8 + wave;
     if (kvh >= n_kv_heads) return;
 
     const size_t group = n_heads / n_kv_heads;
@@ -2851,25 +2855,31 @@ __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
     const size_t d1 = lane + 32;
     const bool has0 = d0 < head_dim;
     const bool has1 = d1 < head_dim;
-    const bool active_tok = (tok < m);
-    const size_t kv_len = active_tok ? (pos0 + tok + 1) : 0;
-    const size_t max_kv_len = pos0 + ((tok0 + 8 < m) ? (tok0 + 8) : m);
+    const bool active_a = (tok_a < m);
+    const bool active_b = (tok_b < m);
+    const size_t kv_len_a = active_a ? (pos0 + tok_a + 1) : 0;
+    const size_t kv_len_b = active_b ? (pos0 + tok_b + 1) : 0;
+    const size_t max_kv_len = pos0 + ((tok0 + 16 < m) ? (tok0 + 16) : m);
 
-    const float * q_row = active_tok ? (q + tok * n_heads * head_dim) : nullptr;
-    float * out_row = active_tok ? (out + tok * n_heads * head_dim) : nullptr;
+    const float * q_row_a = active_a ? (q + tok_a * n_heads * head_dim) : nullptr;
+    const float * q_row_b = active_b ? (q + tok_b * n_heads * head_dim) : nullptr;
+    float * out_row_a = active_a ? (out + tok_a * n_heads * head_dim) : nullptr;
+    float * out_row_b = active_b ? (out + tok_b * n_heads * head_dim) : nullptr;
     const size_t head_off = kvh * n_ctx * head_dim;
     const size_t n_blk = head_dim >> 5;
     const size_t s_head_off = kvh * n_ctx * n_blk;
 
-    float q0[8] = {}, q1[8] = {};
-    float acc0[8] = {}, acc1[8] = {};
-    float m_max[8], l_sum[8];
+    float q0_a[8] = {}, q1_a[8] = {}, q0_b[8] = {}, q1_b[8] = {};
+    float acc0_a[8] = {}, acc1_a[8] = {}, acc0_b[8] = {}, acc1_b[8] = {};
+    float m_max_a[8], l_sum_a[8], m_max_b[8], l_sum_b[8];
     const float sl2 = scale * 1.4426950408889634f;   // scale * log2(e)
     for (size_t g = 0; g < group && g < 8; ++g) {
-        q0[g] = (active_tok && has0) ? q_row[(qh0 + g) * head_dim + d0] * sl2 : 0.0f;
-        q1[g] = (active_tok && has1) ? q_row[(qh0 + g) * head_dim + d1] * sl2 : 0.0f;
-        m_max[g] = -1e30f;
-        l_sum[g] = 0.0f;
+        q0_a[g] = (active_a && has0) ? q_row_a[(qh0 + g) * head_dim + d0] * sl2 : 0.0f;
+        q1_a[g] = (active_a && has1) ? q_row_a[(qh0 + g) * head_dim + d1] * sl2 : 0.0f;
+        q0_b[g] = (active_b && has0) ? q_row_b[(qh0 + g) * head_dim + d0] * sl2 : 0.0f;
+        q1_b[g] = (active_b && has1) ? q_row_b[(qh0 + g) * head_dim + d1] * sl2 : 0.0f;
+        m_max_a[g] = -1e30f; l_sum_a[g] = 0.0f;
+        m_max_b[g] = -1e30f; l_sum_b[g] = 0.0f;
     }
 
     // EXP-0104 TileMix: FP16 LDS tiles (8.7 KB total -> 2x occupancy vs FP32 LDS).
@@ -2880,9 +2890,40 @@ __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
     const size_t tid = threadIdx.x; // 0..255
 
     for (size_t t0 = 0; t0 < max_kv_len; t0 += 32) {
+        if constexpr (DType == kata::KvDtype::Int4) {
+            if (head_dim == 64) {
+                const size_t r = tid >> 3;      // 0..31
+                const size_t w = tid & 7;       // 0..7 (8 elements = 1 uint32_t)
+                const size_t d = w << 3;        // 0, 8, ..., 56
+                if (t0 + r < max_kv_len) {
+                    const size_t b_head_off = kvh * n_ctx * 32;
+                    const auto * kh32 = reinterpret_cast<const uint32_t *>(
+                        static_cast<const uint8_t *>(k_cache) + b_head_off + (t0 + r) * 32);
+                    const auto * vh32 = reinterpret_cast<const uint32_t *>(
+                        static_cast<const uint8_t *>(v_cache) + b_head_off + (t0 + r) * 32);
+                    const _Float16 * ksh = static_cast<const _Float16 *>(k_scales) + s_head_off;
+                    const _Float16 * vsh = static_cast<const _Float16 *>(v_scales) + s_head_off;
+                    const size_t s_idx = (t0 + r) * n_blk + (w >> 2);
+                    const float ks = static_cast<float>(ksh[s_idx]);
+                    const float vs = static_cast<float>(vsh[s_idx]);
+                    const uint32_t kw = kh32[w];
+                    const uint32_t vw = vh32[w];
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const uint32_t kb = (kw >> (b * 8)) & 0xFFu;
+                        const uint32_t vb = (vw >> (b * 8)) & 0xFFu;
+                        sk[r][d + b * 2 + 0] = static_cast<_Float16>(static_cast<float>(static_cast<int>(kb & 0x0Fu) - 8) * ks);
+                        sk[r][d + b * 2 + 1] = static_cast<_Float16>(static_cast<float>(static_cast<int>(kb >> 4) - 8) * ks);
+                        sv[r][d + b * 2 + 0] = static_cast<_Float16>(static_cast<float>(static_cast<int>(vb & 0x0Fu) - 8) * vs);
+                        sv[r][d + b * 2 + 1] = static_cast<_Float16>(static_cast<float>(static_cast<int>(vb >> 4) - 8) * vs);
+                    }
+                }
+                goto lds_loaded;
+            }
+        }
         for (size_t idx = tid; idx < 32 * head_dim; idx += 256) {
-            const size_t r = idx / head_dim;
-            const size_t d = idx % head_dim;
+            const size_t r = (head_dim == 64) ? (idx >> 6) : (idx / head_dim);
+            const size_t d = (head_dim == 64) ? (idx & 63) : (idx % head_dim);
             if (t0 + r < max_kv_len) {
                 if constexpr (DType == kata::KvDtype::Fp32) {
                     const float * kh = static_cast<const float *>(k_cache) + head_off;
@@ -2919,6 +2960,7 @@ __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
                 }
             }
         }
+        lds_loaded:
         __syncthreads();
 
         if constexpr (Sparse) {
@@ -2934,43 +2976,67 @@ __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
             __syncthreads();
         }
 
-        const size_t limit = (t0 + 32 <= kv_len) ? 32 : ((kv_len > t0) ? (kv_len - t0) : 0);
+        const size_t limit_a = (t0 + 32 <= kv_len_a) ? 32 : ((kv_len_a > t0) ? (kv_len_a - t0) : 0);
+        const size_t limit_b = (t0 + 32 <= kv_len_b) ? 32 : ((kv_len_b > t0) ? (kv_len_b - t0) : 0);
+        const size_t limit = (limit_a > limit_b) ? limit_a : limit_b;
         if constexpr (Sparse) {
-            if (limit == 32 && kv_len >= 512) {
+            if (limit_a == 32 && limit_b == 32 && kv_len_a >= 512) {
                 const float km0 = has0 ? sk_mean[d0] : 0.0f;
                 const float km1 = has1 ? sk_mean[d1] : 0.0f;
                 const float vm0 = has0 ? sv_mean[d0] : 0.0f;
                 const float vm1 = has1 ? sv_mean[d1] : 0.0f;
                 for (size_t g = 0; g < group && g < 8; ++g) {
-                    float mdot = q0[g] * km0 + q1[g] * km1;
+                    float mdot_a = q0_a[g] * km0 + q1_a[g] * km1;
+                    float mdot_b = q0_b[g] * km0 + q1_b[g] * km1;
                     for (int off = 16; off > 0; off >>= 1) {
-                        mdot += __shfl_xor_sync(0xffffffffull, mdot, off, 32);
+                        mdot_a += __shfl_xor_sync(0xffffffffull, mdot_a, off, 32);
+                        mdot_b += __shfl_xor_sync(0xffffffffull, mdot_b, off, 32);
                     }
-                    if (l_sum[g] > 0.0f && mdot < m_max[g] - 12.0f) {
-                        const float m_new = fmaxf(m_max[g], mdot);
-                        const float alpha = exp2f(m_max[g] - m_new);
-                        const float p_tile = 32.0f * exp2f(mdot - m_new);
-                        l_sum[g] = l_sum[g] * alpha + p_tile;
-                        m_max[g] = m_new;
-                        acc0[g] = acc0[g] * alpha + p_tile * vm0;
-                        acc1[g] = acc1[g] * alpha + p_tile * vm1;
+                    const bool skip_a = (l_sum_a[g] > 0.0f && mdot_a < m_max_a[g] - 12.0f);
+                    const bool skip_b = (l_sum_b[g] > 0.0f && mdot_b < m_max_b[g] - 12.0f);
+                    if (skip_a && skip_b) {
+                        const float ma = fmaxf(m_max_a[g], mdot_a);
+                        const float aa = exp2f(m_max_a[g] - ma);
+                        const float pa = 32.0f * exp2f(mdot_a - ma);
+                        l_sum_a[g] = l_sum_a[g] * aa + pa;
+                        m_max_a[g] = ma;
+                        acc0_a[g] = acc0_a[g] * aa + pa * vm0;
+                        acc1_a[g] = acc1_a[g] * aa + pa * vm1;
+
+                        const float mb = fmaxf(m_max_b[g], mdot_b);
+                        const float ab = exp2f(m_max_b[g] - mb);
+                        const float pb = 32.0f * exp2f(mdot_b - mb);
+                        l_sum_b[g] = l_sum_b[g] * ab + pb;
+                        m_max_b[g] = mb;
+                        acc0_b[g] = acc0_b[g] * ab + pb * vm0;
+                        acc1_b[g] = acc1_b[g] * ab + pb * vm1;
                     } else {
                         for (size_t j = 0; j < 32; ++j) {
                             const float k0 = has0 ? static_cast<float>(sk[j][d0]) : 0.0f;
                             const float k1 = has1 ? static_cast<float>(sk[j][d1]) : 0.0f;
                             const float v0 = has0 ? static_cast<float>(sv[j][d0]) : 0.0f;
                             const float v1 = has1 ? static_cast<float>(sv[j][d1]) : 0.0f;
-                            float dot = q0[g] * k0 + q1[g] * k1;
+                            float da = q0_a[g] * k0 + q1_a[g] * k1;
+                            float db = q0_b[g] * k0 + q1_b[g] * k1;
                             for (int off = 16; off > 0; off >>= 1) {
-                                dot += __shfl_xor_sync(0xffffffffull, dot, off, 32);
+                                da += __shfl_xor_sync(0xffffffffull, da, off, 32);
+                                db += __shfl_xor_sync(0xffffffffull, db, off, 32);
                             }
-                            const float m_new = fmaxf(m_max[g], dot);
-                            const float alpha = (l_sum[g] > 0.0f) ? exp2f(m_max[g] - m_new) : 0.0f;
-                            const float p = exp2f(dot - m_new);
-                            l_sum[g] = l_sum[g] * alpha + p;
-                            m_max[g] = m_new;
-                            acc0[g] = acc0[g] * alpha + p * v0;
-                            acc1[g] = acc1[g] * alpha + p * v1;
+                            const float ma = fmaxf(m_max_a[g], da);
+                            const float aa = (l_sum_a[g] > 0.0f) ? exp2f(m_max_a[g] - ma) : 0.0f;
+                            const float pa = exp2f(da - ma);
+                            l_sum_a[g] = l_sum_a[g] * aa + pa;
+                            m_max_a[g] = ma;
+                            acc0_a[g] = acc0_a[g] * aa + pa * v0;
+                            acc1_a[g] = acc1_a[g] * aa + pa * v1;
+
+                            const float mb = fmaxf(m_max_b[g], db);
+                            const float ab = (l_sum_b[g] > 0.0f) ? exp2f(m_max_b[g] - mb) : 0.0f;
+                            const float pb = exp2f(db - mb);
+                            l_sum_b[g] = l_sum_b[g] * ab + pb;
+                            m_max_b[g] = mb;
+                            acc0_b[g] = acc0_b[g] * ab + pb * v0;
+                            acc1_b[g] = acc1_b[g] * ab + pb * v1;
                         }
                     }
                 }
@@ -2984,28 +3050,47 @@ __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
             const float v0 = has0 ? static_cast<float>(sv[j][d0]) : 0.0f;
             const float v1 = has1 ? static_cast<float>(sv[j][d1]) : 0.0f;
             for (size_t g = 0; g < group && g < 8; ++g) {
-                float dot = q0[g] * k0 + q1[g] * k1;
+                float da = q0_a[g] * k0 + q1_a[g] * k1;
+                float db = q0_b[g] * k0 + q1_b[g] * k1;
                 for (int off = 16; off > 0; off >>= 1) {
-                    dot += __shfl_xor_sync(0xffffffffull, dot, off, 32);
+                    da += __shfl_xor_sync(0xffffffffull, da, off, 32);
+                    db += __shfl_xor_sync(0xffffffffull, db, off, 32);
                 }
-                const float score = dot;   // scale folded into q as scale*log2(e)
-                const float m_new = fmaxf(m_max[g], score);
-                const float alpha = (l_sum[g] > 0.0f) ? exp2f(m_max[g] - m_new) : 0.0f;
-                const float p = exp2f(score - m_new);
-                l_sum[g] = l_sum[g] * alpha + p;
-                m_max[g] = m_new;
-                acc0[g] = acc0[g] * alpha + p * v0;
-                acc1[g] = acc1[g] * alpha + p * v1;
+                if (j < limit_a) {
+                    const float ma = fmaxf(m_max_a[g], da);
+                    const float aa = (l_sum_a[g] > 0.0f) ? exp2f(m_max_a[g] - ma) : 0.0f;
+                    const float pa = exp2f(da - ma);
+                    l_sum_a[g] = l_sum_a[g] * aa + pa;
+                    m_max_a[g] = ma;
+                    acc0_a[g] = acc0_a[g] * aa + pa * v0;
+                    acc1_a[g] = acc1_a[g] * aa + pa * v1;
+                }
+                if (j < limit_b) {
+                    const float mb = fmaxf(m_max_b[g], db);
+                    const float ab = (l_sum_b[g] > 0.0f) ? exp2f(m_max_b[g] - mb) : 0.0f;
+                    const float pb = exp2f(db - mb);
+                    l_sum_b[g] = l_sum_b[g] * ab + pb;
+                    m_max_b[g] = mb;
+                    acc0_b[g] = acc0_b[g] * ab + pb * v0;
+                    acc1_b[g] = acc1_b[g] * ab + pb * v1;
+                }
             }
         }
         __syncthreads();
     }
 
-    if (active_tok) {
+    if (active_a) {
         for (size_t g = 0; g < group && g < 8; ++g) {
-            const float inv_l = (l_sum[g] > 0.0f) ? (1.0f / l_sum[g]) : 0.0f;
-            if (has0) out_row[(qh0 + g) * head_dim + d0] = acc0[g] * inv_l;
-            if (has1) out_row[(qh0 + g) * head_dim + d1] = acc1[g] * inv_l;
+            const float inv_l = (l_sum_a[g] > 0.0f) ? (1.0f / l_sum_a[g]) : 0.0f;
+            if (has0) out_row_a[(qh0 + g) * head_dim + d0] = acc0_a[g] * inv_l;
+            if (has1) out_row_a[(qh0 + g) * head_dim + d1] = acc1_a[g] * inv_l;
+        }
+    }
+    if (active_b) {
+        for (size_t g = 0; g < group && g < 8; ++g) {
+            const float inv_l = (l_sum_b[g] > 0.0f) ? (1.0f / l_sum_b[g]) : 0.0f;
+            if (has0) out_row_b[(qh0 + g) * head_dim + d0] = acc0_b[g] * inv_l;
+            if (has1) out_row_b[(qh0 + g) * head_dim + d1] = acc1_b[g] * inv_l;
         }
     }
 }
@@ -5334,7 +5419,7 @@ void attn_prefill(hipStream_t stream, const kata::AttnPrefillArgs & a) {
     if (a.m == 0 || a.n_heads == 0 || a.head_dim == 0) return;
     if (a.head_dim <= 64) {
         static const bool sparse = (std::getenv("KATA_ATTN_SPARSE") != nullptr);
-        const unsigned int gy = static_cast<unsigned int>((a.m + 7) / 8);
+        const unsigned int gy = static_cast<unsigned int>((a.m + 15) / 16);
         auto launch = [&](auto dtype_tag) {
             constexpr kata::KvDtype DT = decltype(dtype_tag)::value;
             if (sparse) {
