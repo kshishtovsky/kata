@@ -154,6 +154,14 @@ PlacementPlan resolve_placement(const Placement & requested,
             r.router = Device::Gpu;
             plan.experts_on_gpu_count = fit;
             plan.experts_vram_bytes = fit * profile.expert_bytes;
+            if (fit < total_exp && r.expert_bitmap.empty() && r.expert_heatmap.size() == total_exp) {
+                std::vector<size_t> order(total_exp);
+                for (size_t i = 0; i < total_exp; ++i) order[i] = i;
+                std::partial_sort(order.begin(), order.begin() + fit, order.end(),
+                                  [&](size_t a, size_t b) { return r.expert_heatmap[a] > r.expert_heatmap[b]; });
+                r.expert_bitmap.assign(total_exp, 0);
+                for (size_t i = 0; i < fit; ++i) r.expert_bitmap[order[i]] = 1;
+            }
         } else {
             r.experts = Device::Cpu;
             r.experts_on_gpu = 0;
@@ -184,6 +192,15 @@ PlacementPlan resolve_placement(const Placement & requested,
                 std::floor(static_cast<double>(total_exp) * (r.gpu_experts_pct / 100.0)));
         } else {
             plan.experts_on_gpu_count = total_exp;
+        }
+        if (plan.experts_on_gpu_count > 0 && plan.experts_on_gpu_count < total_exp &&
+            r.expert_bitmap.empty() && r.expert_heatmap.size() == total_exp) {
+            std::vector<size_t> order(total_exp);
+            for (size_t i = 0; i < total_exp; ++i) order[i] = i;
+            std::partial_sort(order.begin(), order.begin() + plan.experts_on_gpu_count, order.end(),
+                              [&](size_t a, size_t b) { return r.expert_heatmap[a] > r.expert_heatmap[b]; });
+            r.expert_bitmap.assign(total_exp, 0);
+            for (size_t i = 0; i < plan.experts_on_gpu_count; ++i) r.expert_bitmap[order[i]] = 1;
         }
         plan.experts_vram_bytes = plan.experts_on_gpu_count * profile.expert_bytes;
     }

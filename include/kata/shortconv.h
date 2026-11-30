@@ -18,4 +18,9 @@ void shortconv_step(const float * b, const float * c, const float * x,
                     float * hist, const float * kern, size_t d_conv,
                     size_t nc, float * out);
 
+// SoA variant: kern_soa is laid out as [(d_conv + 1)][nc] for contiguous vector loads.
+void shortconv_step_soa(const float * b, const float * c, const float * x,
+                        float * hist, const float * kern_soa, size_t d_conv,
+                        size_t nc, float * out);
+
 } // namespace kata

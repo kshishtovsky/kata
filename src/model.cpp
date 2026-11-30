@@ -50,6 +50,7 @@ struct Layer {
     uint32_t tq = 0, tk = 0, tv = 0, to = 0;
     // shortconv
     const void * conv = nullptr, * in_proj = nullptr, * out_proj = nullptr;
+    std::vector<float> conv_soa;
     uint32_t t_in = 0, t_out = 0;
     // dense ffn
     const void * gate = nullptr, * up = nullptr, * down = nullptr;
@@ -888,11 +889,14 @@ struct Model::Impl {
 
         const size_t d_conv = l_cache - 1;
         float * hist = conv_state.data() + il * d_conv * n_embd;
-        const float * kern = static_cast<const float *>(L.conv);
         const float * b = bcx.data();
         const float * c = bcx.data() + n_embd;
         const float * xx = bcx.data() + 2 * n_embd;
-        shortconv_step(b, c, xx, hist, kern, d_conv, n_embd, spr_out.data());
+        if (!L.conv_soa.empty()) {
+            shortconv_step_soa(b, c, xx, hist, L.conv_soa.data(), d_conv, n_embd, spr_out.data());
+        } else {
+            shortconv_step(b, c, xx, hist, static_cast<const float *>(L.conv), d_conv, n_embd, spr_out.data());
+        }
         quantize_row_q8_K(spr_out.data(), spr_ao.data(), n_embd);
         gemv_quant(L.t_out, n_embd, n_embd, out.data(), L.out_proj, spr_ao.data(), pool);
     }
@@ -2050,6 +2054,10 @@ struct Model::Impl {
                         auto * d_moe_l = static_cast<float *>(gpu_moe_logits.data());
                         gpu->gemv_f32({n_expert, n_embd, d_moe_l,
                                        static_cast<const float *>(gl.gate_inp.data()), dnorm});
+                        // Download norm_out before queuing GPU expert kernels (014) so CPU
+                        // experts execute concurrently with GPU experts instead of stalling.
+                        gpu_norm_out.download(norm_out.data(), n_embd * sizeof(float));
+                        downloaded_norm = true;
                         gpu_moe_logits.download(logits_e, n_expert * sizeof(float));
                     } else {
                         gpu_norm_out.download(norm_out.data(), n_embd * sizeof(float));
@@ -2413,6 +2421,15 @@ void Model::load(const std::string & path, size_t n_ctx) {
             L.k_norm = require(f, p + "attn_k_norm.weight");
         } else {
             L.conv = require(f, p + "shortconv.conv.weight");
+            {
+                const float * ck = static_cast<const float *>(L.conv);
+                L.conv_soa.resize(m.l_cache * m.n_embd);
+                for (size_t e = 0; e < m.n_embd; ++e) {
+                    for (size_t t = 0; t < m.l_cache; ++t) {
+                        L.conv_soa[t * m.n_embd + e] = ck[e * m.l_cache + t];
+                    }
+                }
+            }
             L.in_proj = require(f, p + "shortconv.in_proj.weight"); L.t_in = type_of(f, p + "shortconv.in_proj.weight");
             L.out_proj = require(f, p + "shortconv.out_proj.weight"); L.t_out = type_of(f, p + "shortconv.out_proj.weight");
         }

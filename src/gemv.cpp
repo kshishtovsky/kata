@@ -353,6 +353,7 @@ void gemv_q4_K_q8_K_avx2_impl(size_t rows, size_t cols, float * out, const block
         __m128 acc_m = _mm_setzero_ps();
 
         for (size_t b = 0; b < nb; ++b) {
+            if (b + 2 < nb) _mm_prefetch(reinterpret_cast<const char *>(wr + b + 2), _MM_HINT_T0);
             const float d = x[b].d * f16_fast(wr[b].d);
             const float dmin = -x[b].d * f16_fast(wr[b].dmin);
 
@@ -423,6 +424,7 @@ void gemv_q6_K_q8_K_avx2_impl(size_t rows, size_t cols, float * out, const block
         __m256 acc = _mm256_setzero_ps();
 
         for (size_t b = 0; b < nb; ++b) {
+            if (b + 2 < nb) _mm_prefetch(reinterpret_cast<const char *>(wr + b + 2), _MM_HINT_T0);
             const block_q6_K * wb = wr + b;
             const float d = x[b].d * f16_fast(wb->d);
 

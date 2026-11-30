@@ -16,6 +16,13 @@
 #define KATA_RELAX() std::this_thread::yield()
 #endif
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace kata {
 
 namespace {
@@ -57,7 +64,42 @@ struct ThreadPool::Impl {
     std::chrono::steady_clock::time_point last_call{};
     bool stop = false;
 
+    std::vector<DWORD_PTR> core_masks;
+    void init_core_masks() {
+#ifdef _WIN32
+        DWORD len = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+        if (len > 0) {
+            std::vector<uint8_t> buf(len);
+            if (GetLogicalProcessorInformationEx(RelationProcessorCore,
+                    reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+                size_t off = 0;
+                while (off < len) {
+                    const auto * info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *>(buf.data() + off);
+                    if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount >= 1) {
+                        const KAFFINITY mask = info->Processor.GroupMask[0].Mask;
+                        // Pick lowest set bit (first physical thread of core, no SMT sibling)
+                        const DWORD_PTR single = static_cast<DWORD_PTR>(mask & (~mask + 1));
+                        if (single) core_masks.push_back(single);
+                    }
+                    off += info->Size;
+                }
+            }
+        }
+#endif
+    }
+    void pin_thread(unsigned id) const {
+#ifdef _WIN32
+        if (id < core_masks.size()) {
+            SetThreadAffinityMask(GetCurrentThread(), core_masks[id]);
+        }
+#else
+        (void)id;
+#endif
+    }
+
     void worker_loop(unsigned id) {
+        pin_thread(id);
         unsigned seen = 0;
         for (;;) {
             const std::function<void(unsigned)> * my_job = nullptr;
@@ -92,6 +134,8 @@ struct ThreadPool::Impl {
 };
 
 ThreadPool::ThreadPool(unsigned n_threads) : n_(n_threads ? n_threads : 1), impl_(new Impl) {
+    impl_->init_core_masks();
+    if (n_ > 1) impl_->pin_thread(0);
     impl_->workers.reserve(n_ - 1);
     for (unsigned i = 1; i < n_; ++i) {
         impl_->workers.emplace_back([this, i] { impl_->worker_loop(i); });

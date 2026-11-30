@@ -48,6 +48,9 @@ struct Placement {
     double gpu_experts_pct = 0.0;
     /// Optional explicit [n_moe_layers * n_experts_per_layer] bitmap (1 = GPU, 0 = CPU).
     std::vector<uint8_t> expert_bitmap;
+    /// Optional routing counts [n_moe_layers * n_experts_per_layer] to populate `expert_bitmap`
+    /// with the hottest experts that fit in VRAM when `expert_bitmap` is empty.
+    std::vector<uint64_t> expert_heatmap;
     /// Where the MoE router runs. Only meaningful on GPU when experts are on GPU (EXP-0088).
     Device router = Device::Cpu;
     /// When true, automatically fill VRAM up to `vram_budget_bytes` (or free VRAM if 0).

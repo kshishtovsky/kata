@@ -41,6 +41,7 @@ int main(int argc, char ** argv) try {
     size_t spec_k = 0;
     bool prompt_lookup = (std::getenv("KATA_PROMPT_LOOKUP") != nullptr);
     const char * dump = nullptr;
+    const char * save_heatmap = nullptr;
     bool serial = false;   // decode the prompt one token at a time (the old path)
 
     // The GGUF itself recommends sampling parameters; use them unless overridden.
@@ -101,6 +102,24 @@ int main(int argc, char ** argv) try {
         }
         else if (!std::strcmp(argv[i], "--spec")) spec_k = std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--prompt-lookup")) prompt_lookup = true;
+        else if (!std::strcmp(argv[i], "--save-heatmap")) save_heatmap = argv[++i];
+        else if (!std::strcmp(argv[i], "--heatmap")) {
+            FILE * f = std::fopen(argv[++i], "rb");
+            if (!f) { std::perror("heatmap"); return 2; }
+            std::fseek(f, 0, SEEK_END);
+            long sz = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            if (sz > 0) {
+                xcfg.placement.expert_heatmap.resize(static_cast<size_t>(sz) / sizeof(uint64_t));
+                if (std::fread(xcfg.placement.expert_heatmap.data(), sizeof(uint64_t),
+                               xcfg.placement.expert_heatmap.size(), f) != xcfg.placement.expert_heatmap.size()) {
+                    std::perror("heatmap read");
+                    std::fclose(f);
+                    return 2;
+                }
+            }
+            std::fclose(f);
+        }
         else if (!std::strcmp(argv[i], "--tokens-file")) {
             FILE * f = std::fopen(argv[++i], "rb");
             if (!f) { std::perror("tokens-file"); return 2; }
@@ -131,6 +150,7 @@ int main(int argc, char ** argv) try {
     std::vector<uint32_t> history(toks);
     const float * logits = nullptr;
     const auto t0 = std::chrono::steady_clock::now();
+    if (save_heatmap) m.heatmap_start();
     // Prefill the prompt as one chunk, then decode: a prompt token re-decoded
     // one at a time is the same arithmetic with the weights read 512 times.
     const auto p0 = std::chrono::steady_clock::now();
@@ -245,6 +265,14 @@ int main(int argc, char ** argv) try {
         if (!f) { std::perror("dump"); return 1; }
         std::fwrite(logits, sizeof(float), m.n_vocab(), f);
         std::fclose(f);
+    }
+    if (save_heatmap) {
+        auto hm = m.heatmap_take();
+        FILE * f = std::fopen(save_heatmap, "wb");
+        if (!f) { std::perror("save-heatmap"); return 1; }
+        std::fwrite(hm.data(), sizeof(uint64_t), hm.size(), f);
+        std::fclose(f);
+        std::fprintf(stderr, "saved heatmap (%zu entries) to %s\n", hm.size(), save_heatmap);
     }
     size_t best = 0;
     for (size_t i = 1; i < m.n_vocab(); ++i) if (logits[i] > logits[best]) best = i;
