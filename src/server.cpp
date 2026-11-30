@@ -945,9 +945,16 @@ int run_openai_server(Model & model, const Tokenizer & tok, const ServerConfig &
                 if (stopped) break;
 
                 if (pending_text.size() > hold_tail) {
-                    const size_t flush_n = pending_text.size() - hold_tail;
-                    flush_text(pending_text.substr(0, flush_n), false);
-                    pending_text.erase(0, flush_n);
+                    size_t flush_n = pending_text.size() - hold_tail;
+                    // Never split a multi-byte UTF-8 character across SSE chunks.
+                    while (flush_n > 0 &&
+                           (static_cast<unsigned char>(pending_text[flush_n]) & 0xC0) == 0x80) {
+                        --flush_n;
+                    }
+                    if (flush_n > 0) {
+                        flush_text(pending_text.substr(0, flush_n), false);
+                        pending_text.erase(0, flush_n);
+                    }
                 }
             }
 
