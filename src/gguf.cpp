@@ -148,7 +148,7 @@ size_t ggml_type_size(uint32_t type) {
         case 14: return 210; // Q6_K
         case 15: return 292; // Q8_K
         case 20: return 18;  // IQ4_NL
-        case 23: return 36;  // IQ4_XS
+        case 23: return 136; // IQ4_XS
         case 16: return 66;  // IQ2_XXS: 2 + 32*2
         case 17: return 74;  // IQ2_XS: 2 + 32*2 + 8
         case 18: return 98;  // IQ3_XXS: 2 + 3*32

@@ -57,6 +57,65 @@ static_assert(offsetof(block_q8_0, qs) == 2, "q8_0 qs offset");
 static_assert(sizeof(block_q4_K) == 144, "q4_K block must stay 144 bytes");
 static_assert(sizeof(block_q8_K) == 4 + 256 + 32, "q8_K block must stay 292 bytes");
 
+struct block_q2_K {
+    uint8_t  scales[QK_K / 16];
+    uint8_t  qs[QK_K / 4];
+    uint16_t d;
+    uint16_t dmin;
+};
+static_assert(sizeof(block_q2_K) == 84, "q2_K block must stay 84 bytes");
+
+struct block_iq2_xxs {
+    uint16_t d;
+    uint16_t qs[QK_K / 8];
+};
+static_assert(sizeof(block_iq2_xxs) == 66, "iq2_xxs block must stay 66 bytes");
+
+struct block_iq2_xs {
+    uint16_t d;
+    uint16_t qs[QK_K / 8];
+    uint8_t  scales[QK_K / 32];
+};
+static_assert(sizeof(block_iq2_xs) == 74, "iq2_xs block must stay 74 bytes");
+
+struct block_iq2_s {
+    uint16_t d;
+    uint8_t  qs[QK_K / 4];
+    uint8_t  qh[QK_K / 32];
+    uint8_t  scales[QK_K / 32];
+};
+static_assert(sizeof(block_iq2_s) == 82, "iq2_s block must stay 82 bytes");
+
+struct block_iq3_xxs {
+    uint16_t d;
+    uint8_t  qs[3 * QK_K / 8];
+};
+static_assert(sizeof(block_iq3_xxs) == 98, "iq3_xxs block must stay 98 bytes");
+
+struct block_iq3_s {
+    uint16_t d;
+    uint8_t  qs[QK_K / 4];
+    uint8_t  qh[QK_K / 32];
+    uint8_t  signs[QK_K / 8];
+    uint8_t  scales[QK_K / 64];
+};
+static_assert(sizeof(block_iq3_s) == 110, "iq3_s block must stay 110 bytes");
+
+struct block_iq4_xs {
+    uint16_t d;
+    uint16_t scales_h;
+    uint8_t  scales_l[QK_K / 64];
+    uint8_t  qs[QK_K / 2];
+};
+static_assert(sizeof(block_iq4_xs) == 136, "iq4_xs block must stay 136 bytes");
+
+struct block_iq1_m {
+    uint8_t qs[QK_K / 8];
+    uint8_t qh[QK_K / 16];
+    uint8_t scales[QK_K / 32];
+};
+static_assert(sizeof(block_iq1_m) == 56, "iq1_m block must stay 56 bytes");
+
 // GPU-native 16-byte aligned weight blocks (repacked once at alloc_gpu).
 struct GpuQ4KBlock {
     uint16_t fs[8];    // pre-multiplied d * scale[0..7] in f16

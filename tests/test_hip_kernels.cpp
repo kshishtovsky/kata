@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "kata/backend.h"
+#include "kata/gguf.h"
 #include "kata/quant.h"
 
 namespace {
@@ -623,6 +624,78 @@ TEST(HipKernels, RepackedGpuQ4KAndQ6KGemvAndGemmMatchCpu) {
                 float ref = 0.0f;
                 for (size_t c = 0; c < cols; ++c) ref += w_deq[c] * xf[t * cols + c];
                 EXPECT_NEAR(got_m[t * rows + r], ref, 2e-2f * std::max(1.0f, std::fabs(ref)) + 1.0f);
+            }
+        }
+    }
+}
+
+TEST(HipKernels, TypedQuantDequantAndGemvMatchCpu) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+
+    const size_t m = 32, rows = 8, cols = 512;
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> bdist(0, 255);
+
+    std::vector<float> xf(m * cols);
+    for (float & v : xf) v = fdist(rng);
+    auto dxf = gpu->alloc_buffer(xf.size() * sizeof(float));
+    dxf.upload(xf.data(), dxf.bytes());
+    auto dout_v = gpu->alloc_buffer(rows * sizeof(float));
+    auto dout_m = gpu->alloc_buffer(m * rows * sizeof(float));
+    auto dscratch = gpu->alloc_buffer((rows * cols + m * cols) * sizeof(uint16_t));
+
+    const uint32_t types[] = {30, 10, 16, 17, 18, 21, 22, 23, 29};
+    for (uint32_t tp : types) {
+        const size_t bs = kata::ggml_type_block_size(tp);
+        const size_t ts = kata::ggml_type_size(tp);
+        const size_t row_bytes = (cols / bs) * ts;
+        std::vector<uint8_t> raw(rows * row_bytes);
+        for (uint8_t & b : raw) b = static_cast<uint8_t>(bdist(rng));
+        // Keep f16 scale headers finite and well-behaved (~0.25)
+        for (size_t r = 0; r < rows; ++r) {
+            for (size_t b = 0; b < cols / bs; ++b) {
+                uint8_t * blk = raw.data() + r * row_bytes + b * ts;
+                if (tp == 30) {
+                    blk[1] = static_cast<uint8_t>(0x3E + (b & 1)); // ~0.5..1.0 bf16
+                } else if (tp == 10) {
+                    blk[80] = 0x00; blk[81] = 0x34; blk[82] = 0x00; blk[83] = 0x30;
+                } else if (tp == 29) {
+                    // Valid f16 exponent in high nibbles of sc[0..3] (e.g. 0x3400)
+                    blk[49] = (blk[49] & 0x0F) | 0x00;
+                    blk[51] = (blk[51] & 0x0F) | 0x00;
+                    blk[53] = (blk[53] & 0x0F) | 0x40;
+                    blk[55] = (blk[55] & 0x0F) | 0x30;
+                } else {
+                    blk[0] = 0x00; blk[1] = 0x34; // f16 0.25
+                }
+            }
+        }
+
+        auto dw = gpu->alloc_buffer(raw.size());
+        dw.upload(raw.data(), dw.bytes());
+
+        std::vector<float> w_deq(cols);
+        std::vector<float> got_v(rows), got_m(m * rows);
+
+        gpu->gemv_typed(tp, {rows, cols, static_cast<float *>(dout_v.data()), dw.data(), dxf.data()});
+        gpu->gemm_typed_f32(tp, {m, rows, cols, static_cast<float *>(dout_m.data()), dw.data(), dxf.data(), dscratch.data()});
+        gpu->synchronize();
+        dout_v.download(got_v.data(), rows * sizeof(float));
+        dout_m.download(got_m.data(), m * rows * sizeof(float));
+
+        for (size_t r = 0; r < rows; ++r) {
+            kata::dequantize_row(tp, raw.data() + r * row_bytes, w_deq.data(), cols);
+            float ref_v = 0.0f;
+            for (size_t c = 0; c < cols; ++c) ref_v += w_deq[c] * xf[c];
+            EXPECT_NEAR(got_v[r], ref_v, 1e-2f * std::max(1.0f, std::fabs(ref_v))) << "tp=" << tp << " r=" << r;
+
+            for (size_t t = 0; t < m; ++t) {
+                float ref_m = 0.0f;
+                for (size_t c = 0; c < cols; ++c) ref_m += w_deq[c] * xf[t * cols + c];
+                EXPECT_NEAR(got_m[t * rows + r], ref_m, 2e-2f * std::max(1.0f, std::fabs(ref_m)) + 0.1f)
+                    << "tp=" << tp << " t=" << t << " r=" << r;
             }
         }
     }

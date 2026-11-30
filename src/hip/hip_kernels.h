@@ -77,6 +77,13 @@ void gemm_gpu_q4_K_f32(hipStream_t stream, const kata::GemmArgs & a);
 void gemm_gpu_q6_K_f32(hipStream_t stream, const kata::GemmArgs & a);
 void dequant_q4_K_f16(hipStream_t stream, const void * w, void * out_f16, size_t rows, size_t cols);
 void dequant_q6_K_f16(hipStream_t stream, const void * w, void * out_f16, size_t rows, size_t cols);
+void gemv_typed_f32(hipStream_t stream, uint32_t ggml_type, size_t rows, size_t cols,
+                    float * out, const void * w, const float * x);
+void dequant_typed_f16(hipStream_t stream, uint32_t ggml_type, const void * w,
+                       void * out_f16, size_t rows, size_t cols);
+void dequant_typed_f32(hipStream_t stream, uint32_t ggml_type, const void * w,
+                       float * out_f32, size_t n);
+void gemm_typed_f32(hipStream_t stream, uint32_t ggml_type, const kata::GemmArgs & a);
 void float_to_f16(hipStream_t stream, const float * src, void * dst_f16, size_t n);
 void split_qkv_rows(hipStream_t stream, const float * qkv, float * q, float * k, float * v,
                     size_t m, size_t qw, size_t kw);

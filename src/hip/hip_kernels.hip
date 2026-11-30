@@ -4,6 +4,7 @@
 
 #include "kata/quant.h"
 #include "kata/types.h"
+#include "kata/iq_tables.h"
 
 namespace kata::hip_kernels {
 namespace {
@@ -5519,6 +5520,427 @@ void gemv_gpu_q6_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t co
     const int grid = static_cast<int>(count) * blocks_per_slab;
     hipLaunchKernelGGL(gemv_gpu_q6_K_ptrs_kernel, dim3(grid), dim3(256), 0, stream,
                        batch, static_cast<int>(rows), nb, static_cast<int>(count));
+}
+
+// ---------------------------------------------------------------------------
+// Unified typed dequant + GEMV + GEMM for BF16, Q2_K, IQ1_M, IQ2_*, IQ3_*, IQ4_XS
+// ---------------------------------------------------------------------------
+namespace {
+
+template <int Type>
+__device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group32, float out[8]) {
+    const int ib32 = group32 >> 2;
+    const int l = group32 & 3;
+    if constexpr (Type == 10) { // Q2_K
+        const auto & blk = *static_cast<const kata::block_q2_K *>(blk_ptr);
+        const float d = f16_dev(blk.d);
+        const float mn = f16_dev(blk.dmin);
+        const int half = ib32 >> 2;
+        const int j = ib32 & 3;
+        const int shift = j * 2;
+        const uint8_t sc = blk.scales[half * 8 + j * 2 + (l >> 1)];
+        const float dl = d * static_cast<float>(sc & 0x0F);
+        const float ml = mn * static_cast<float>(sc >> 4);
+        const uint8_t * q = blk.qs + half * 32 + l * 8;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            out[k] = dl * static_cast<float>((q[k] >> shift) & 3) - ml;
+        }
+    } else if constexpr (Type == 16) { // IQ2_XXS
+        const auto & blk = *static_cast<const kata::block_iq2_xxs *>(blk_ptr);
+        const float d = f16_dev(blk.d);
+        const uint16_t * qp = blk.qs + 4 * ib32;
+        const uint32_t aux0 = static_cast<uint32_t>(qp[0]) | (static_cast<uint32_t>(qp[1]) << 16);
+        const uint32_t aux1 = static_cast<uint32_t>(qp[2]) | (static_cast<uint32_t>(qp[3]) << 16);
+        const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
+        const uint64_t grid = kata::iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
+        const uint8_t signs = kata::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float gv = static_cast<float>((grid >> (8 * k)) & 0xFFu);
+            out[k] = db * gv * ((signs & kata::kmask_iq2xs[k]) ? -1.0f : 1.0f);
+        }
+    } else if constexpr (Type == 17) { // IQ2_XS
+        const auto & blk = *static_cast<const kata::block_iq2_xs *>(blk_ptr);
+        const float d = f16_dev(blk.d);
+        const uint8_t sc = blk.scales[ib32];
+        const float db = d * (0.5f + static_cast<float>((l < 2) ? (sc & 0x0F) : (sc >> 4))) * 0.25f;
+        const uint16_t q = blk.qs[4 * ib32 + l];
+        const uint64_t grid = kata::iq2xs_grid[q & 511u];
+        const uint8_t signs = kata::ksigns_iq2xs[q >> 9];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float gv = static_cast<float>((grid >> (8 * k)) & 0xFFu);
+            out[k] = db * gv * ((signs & kata::kmask_iq2xs[k]) ? -1.0f : 1.0f);
+        }
+    } else if constexpr (Type == 22) { // IQ2_S
+        const auto & blk = *static_cast<const kata::block_iq2_s *>(blk_ptr);
+        const float d = f16_dev(blk.d);
+        const uint8_t sc = blk.scales[ib32];
+        const float db = d * (0.5f + static_cast<float>((l < 2) ? (sc & 0x0F) : (sc >> 4))) * 0.25f;
+        const uint32_t gidx = static_cast<uint32_t>(blk.qs[4 * ib32 + l]) |
+                              ((static_cast<uint32_t>(blk.qh[ib32]) << (8 - 2 * l)) & 0x300u);
+        const uint64_t grid = kata::iq2s_grid[gidx];
+        const uint8_t signs = blk.qs[32 + 4 * ib32 + l];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float gv = static_cast<float>((grid >> (8 * k)) & 0xFFu);
+            out[k] = db * gv * ((signs & kata::kmask_iq2xs[k]) ? -1.0f : 1.0f);
+        }
+    } else if constexpr (Type == 18) { // IQ3_XXS
+        const auto & blk = *static_cast<const kata::block_iq3_xxs *>(blk_ptr);
+        const float d = f16_dev(blk.d);
+        const uint8_t * sp = blk.qs + 64 + 4 * ib32;
+        const uint32_t aux = static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8) |
+                             (static_cast<uint32_t>(sp[2]) << 16) | (static_cast<uint32_t>(sp[3]) << 24);
+        const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+        const uint8_t signs = kata::ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+        const uint32_t g1 = kata::iq3xxs_grid[blk.qs[8 * ib32 + 2 * l + 0]];
+        const uint32_t g2 = kata::iq3xxs_grid[blk.qs[8 * ib32 + 2 * l + 1]];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            out[k + 0] = db * static_cast<float>((g1 >> (8 * k)) & 0xFFu) * ((signs & kata::kmask_iq2xs[k + 0]) ? -1.0f : 1.0f);
+            out[k + 4] = db * static_cast<float>((g2 >> (8 * k)) & 0xFFu) * ((signs & kata::kmask_iq2xs[k + 4]) ? -1.0f : 1.0f);
+        }
+    } else if constexpr (Type == 21) { // IQ3_S
+        const auto & blk = *static_cast<const kata::block_iq3_s *>(blk_ptr);
+        const float d = f16_dev(blk.d);
+        const uint8_t sc_b = blk.scales[ib32 >> 1];
+        const int sc_v = (ib32 & 1) ? (sc_b >> 4) : (sc_b & 0x0F);
+        const float db = d * static_cast<float>(1 + 2 * sc_v);
+        const uint8_t qhb = blk.qh[ib32];
+        const uint8_t signs = blk.signs[4 * ib32 + l];
+        const uint8_t * qp = blk.qs + 8 * ib32;
+        const uint32_t g1 = kata::iq3s_grid[qp[2 * l + 0] | ((static_cast<uint32_t>(qhb) << (8 - 2 * l)) & 256u)];
+        const uint32_t g2 = kata::iq3s_grid[qp[2 * l + 1] | ((static_cast<uint32_t>(qhb) << (7 - 2 * l)) & 256u)];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            out[k + 0] = db * static_cast<float>((g1 >> (8 * k)) & 0xFFu) * ((signs & kata::kmask_iq2xs[k + 0]) ? -1.0f : 1.0f);
+            out[k + 4] = db * static_cast<float>((g2 >> (8 * k)) & 0xFFu) * ((signs & kata::kmask_iq2xs[k + 4]) ? -1.0f : 1.0f);
+        }
+    } else if constexpr (Type == 23) { // IQ4_XS
+        const auto & blk = *static_cast<const kata::block_iq4_xs *>(blk_ptr);
+        const float d = f16_dev(blk.d);
+        const int ls = ((blk.scales_l[ib32 >> 1] >> (4 * (ib32 & 1))) & 0x0F) |
+                       (((blk.scales_h >> (2 * ib32)) & 3) << 4);
+        const float dl = d * static_cast<float>(ls - 32);
+        const uint8_t * qp = blk.qs + 16 * ib32 + (l & 1) * 8;
+        const bool hi = (l >= 2);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint8_t nib = hi ? (qp[k] >> 4) : (qp[k] & 0x0F);
+            out[k] = dl * static_cast<float>(kata::kvalues_iq4nl[nib]);
+        }
+    } else if constexpr (Type == 29) { // IQ1_M
+        const auto & blk = *static_cast<const kata::block_iq1_m *>(blk_ptr);
+        const uint16_t sc0 = static_cast<uint16_t>(blk.scales[0]) | (static_cast<uint16_t>(blk.scales[1]) << 8);
+        const uint16_t sc1 = static_cast<uint16_t>(blk.scales[2]) | (static_cast<uint16_t>(blk.scales[3]) << 8);
+        const uint16_t sc2 = static_cast<uint16_t>(blk.scales[4]) | (static_cast<uint16_t>(blk.scales[5]) << 8);
+        const uint16_t sc3 = static_cast<uint16_t>(blk.scales[6]) | (static_cast<uint16_t>(blk.scales[7]) << 8);
+        const uint16_t sf16 = static_cast<uint16_t>((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) |
+                                                    ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+        const float d = f16_dev(sf16);
+        const uint16_t sc_ib = (ib32 < 2) ? sc0 : ((ib32 < 4) ? sc1 : ((ib32 < 6) ? sc2 : sc3));
+        const int shift = 6 * (ib32 & 1) + ((l < 2) ? 0 : 3);
+        const float dl = d * static_cast<float>(2 * ((sc_ib >> shift) & 0x7) + 1);
+        const uint8_t qhb = blk.qh[2 * ib32 + (l >> 1)];
+        const uint32_t idx = static_cast<uint32_t>(blk.qs[4 * ib32 + l]) |
+                             ((static_cast<uint32_t>(qhb) << ((l & 1) ? 4 : 8)) & 0x700u);
+        const float delta = (qhb & ((l & 1) ? 0x80u : 0x08u)) ? -kata::IQ1S_DELTA : kata::IQ1S_DELTA;
+        const uint64_t grid = kata::iq1s_grid[idx];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int8_t gv = static_cast<int8_t>((grid >> (8 * k)) & 0xFFu);
+            out[k] = dl * (static_cast<float>(gv) + delta);
+        }
+    }
+}
+
+template <int Type>
+struct BlockTypeOf;
+template <> struct BlockTypeOf<10> { using T = kata::block_q2_K; };
+template <> struct BlockTypeOf<16> { using T = kata::block_iq2_xxs; };
+template <> struct BlockTypeOf<17> { using T = kata::block_iq2_xs; };
+template <> struct BlockTypeOf<18> { using T = kata::block_iq3_xxs; };
+template <> struct BlockTypeOf<21> { using T = kata::block_iq3_s; };
+template <> struct BlockTypeOf<22> { using T = kata::block_iq2_s; };
+template <> struct BlockTypeOf<23> { using T = kata::block_iq4_xs; };
+template <> struct BlockTypeOf<29> { using T = kata::block_iq1_m; };
+
+template <int Type>
+__global__ void gemv_typed_f32_kernel(size_t rows, size_t nb,
+                                      float * __restrict__ out,
+                                      const void * __restrict__ w_void,
+                                      const float * __restrict__ x) {
+    const size_t row = blockIdx.x;
+    if (row >= rows) return;
+    using BlkT = typename BlockTypeOf<Type>::T;
+    const BlkT * w = static_cast<const BlkT *>(w_void) + row * nb;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    float sum = 0.0f;
+    for (size_t b = wave; b < nb; b += 8) {
+        float w8[8];
+        dequant_8_elems<Type>(w + b, lane, w8);
+        const float * xp = x + b * 256 + lane * 8;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) sum += w8[k] * xp[k];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffull, sum, off, 32);
+    }
+    __shared__ float ws[8];
+    if (lane == 0) ws[wave] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += ws[i];
+        out[row] = tot;
+    }
+}
+
+__global__ void gemv_bf16_f32_kernel(size_t rows, size_t cols,
+                                     float * __restrict__ out,
+                                     const uint16_t * __restrict__ w,
+                                     const float * __restrict__ x) {
+    const size_t row = blockIdx.x;
+    if (row >= rows) return;
+    const uint16_t * wr = w + row * cols;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    float sum = 0.0f;
+    for (size_t c = tid; c < cols; c += 256) {
+        const float wf = __uint_as_float(static_cast<unsigned int>(wr[c]) << 16);
+        sum += wf * x[c];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffull, sum, off, 32);
+    }
+    __shared__ float ws[8];
+    if (lane == 0) ws[wave] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += ws[i];
+        out[row] = tot;
+    }
+}
+
+template <int Type, typename OutT>
+__global__ void dequant_typed_kernel(const void * __restrict__ w_void,
+                                     OutT * __restrict__ out,
+                                     size_t n_blocks) {
+    const size_t b = blockIdx.x;
+    if (b >= n_blocks) return;
+    using BlkT = typename BlockTypeOf<Type>::T;
+    const BlkT * blk = static_cast<const BlkT *>(w_void) + b;
+    const int lane = threadIdx.x & 31;
+    float w8[8];
+    dequant_8_elems<Type>(blk, lane, w8);
+    OutT * dst = out + b * 256 + lane * 8;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) dst[k] = static_cast<OutT>(w8[k]);
+}
+
+template <typename OutT>
+__global__ void dequant_bf16_kernel(const uint16_t * __restrict__ w,
+                                    OutT * __restrict__ out,
+                                    size_t n) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        const float wf = __uint_as_float(static_cast<unsigned int>(w[idx]) << 16);
+        out[idx] = static_cast<OutT>(wf);
+    }
+}
+
+template <int Type>
+__global__ void gemm_typed_f32_kernel(size_t m, size_t rows, size_t nb,
+                                      float * __restrict__ out,
+                                      const void * __restrict__ w_void,
+                                      const float * __restrict__ x) {
+    const size_t row = blockIdx.x;
+    const size_t tok = blockIdx.y;
+    if (row >= rows || tok >= m) return;
+    using BlkT = typename BlockTypeOf<Type>::T;
+    const BlkT * w = static_cast<const BlkT *>(w_void) + row * nb;
+    const float * xt = x + tok * nb * 256;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    float sum = 0.0f;
+    for (size_t b = wave; b < nb; b += 8) {
+        float w8[8];
+        dequant_8_elems<Type>(w + b, lane, w8);
+        const float * xp = xt + b * 256 + lane * 8;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) sum += w8[k] * xp[k];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffull, sum, off, 32);
+    }
+    __shared__ float ws[8];
+    if (lane == 0) ws[wave] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += ws[i];
+        out[tok * rows + row] = tot;
+    }
+}
+
+__global__ void gemm_bf16_f32_kernel(size_t m, size_t rows, size_t cols,
+                                     float * __restrict__ out,
+                                     const uint16_t * __restrict__ w,
+                                     const float * __restrict__ x) {
+    const size_t row = blockIdx.x;
+    const size_t tok = blockIdx.y;
+    if (row >= rows || tok >= m) return;
+    const uint16_t * wr = w + row * cols;
+    const float * xt = x + tok * cols;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    float sum = 0.0f;
+    for (size_t c = tid; c < cols; c += 256) {
+        const float wf = __uint_as_float(static_cast<unsigned int>(wr[c]) << 16);
+        sum += wf * xt[c];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffull, sum, off, 32);
+    }
+    __shared__ float ws[8];
+    if (lane == 0) ws[wave] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += ws[i];
+        out[tok * rows + row] = tot;
+    }
+}
+
+} // namespace
+
+void gemv_typed_f32(hipStream_t stream, uint32_t ggml_type, size_t rows, size_t cols,
+                    float * out, const void * w, const float * x) {
+    if (rows == 0 || cols == 0) return;
+    if (ggml_type == 30) {
+        hipLaunchKernelGGL(gemv_bf16_f32_kernel, dim3(static_cast<unsigned int>(rows)),
+                           dim3(256), 0, stream, rows, cols, out, static_cast<const uint16_t *>(w), x);
+        return;
+    }
+    const size_t nb = cols / kata::QK_K;
+    auto launch = [&](auto tag) {
+        constexpr int T = decltype(tag)::value;
+        hipLaunchKernelGGL((gemv_typed_f32_kernel<T>), dim3(static_cast<unsigned int>(rows)),
+                           dim3(256), 0, stream, rows, nb, out, w, x);
+    };
+    switch (ggml_type) {
+        case 10: launch(std::integral_constant<int, 10>{}); break;
+        case 16: launch(std::integral_constant<int, 16>{}); break;
+        case 17: launch(std::integral_constant<int, 17>{}); break;
+        case 18: launch(std::integral_constant<int, 18>{}); break;
+        case 21: launch(std::integral_constant<int, 21>{}); break;
+        case 22: launch(std::integral_constant<int, 22>{}); break;
+        case 23: launch(std::integral_constant<int, 23>{}); break;
+        case 29: launch(std::integral_constant<int, 29>{}); break;
+        default: break;
+    }
+}
+
+void dequant_typed_f16(hipStream_t stream, uint32_t ggml_type, const void * w,
+                       void * out_f16, size_t rows, size_t cols) {
+    const size_t n = rows * cols;
+    if (n == 0) return;
+    auto * dst = static_cast<_Float16 *>(out_f16);
+    if (ggml_type == 30) {
+        const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
+        hipLaunchKernelGGL((dequant_bf16_kernel<_Float16>), dim3(blocks), dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(w), dst, n);
+        return;
+    }
+    const size_t nb = n / kata::QK_K;
+    auto launch = [&](auto tag) {
+        constexpr int T = decltype(tag)::value;
+        hipLaunchKernelGGL((dequant_typed_kernel<T, _Float16>), dim3(static_cast<unsigned int>(nb)),
+                           dim3(32), 0, stream, w, dst, nb);
+    };
+    switch (ggml_type) {
+        case 10: launch(std::integral_constant<int, 10>{}); break;
+        case 16: launch(std::integral_constant<int, 16>{}); break;
+        case 17: launch(std::integral_constant<int, 17>{}); break;
+        case 18: launch(std::integral_constant<int, 18>{}); break;
+        case 21: launch(std::integral_constant<int, 21>{}); break;
+        case 22: launch(std::integral_constant<int, 22>{}); break;
+        case 23: launch(std::integral_constant<int, 23>{}); break;
+        case 29: launch(std::integral_constant<int, 29>{}); break;
+        default: break;
+    }
+}
+
+void dequant_typed_f32(hipStream_t stream, uint32_t ggml_type, const void * w,
+                       float * out_f32, size_t n) {
+    if (n == 0) return;
+    if (ggml_type == 30) {
+        const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
+        hipLaunchKernelGGL((dequant_bf16_kernel<float>), dim3(blocks), dim3(256), 0, stream,
+                           static_cast<const uint16_t *>(w), out_f32, n);
+        return;
+    }
+    const size_t nb = n / kata::QK_K;
+    auto launch = [&](auto tag) {
+        constexpr int T = decltype(tag)::value;
+        hipLaunchKernelGGL((dequant_typed_kernel<T, float>), dim3(static_cast<unsigned int>(nb)),
+                           dim3(32), 0, stream, w, out_f32, nb);
+    };
+    switch (ggml_type) {
+        case 10: launch(std::integral_constant<int, 10>{}); break;
+        case 16: launch(std::integral_constant<int, 16>{}); break;
+        case 17: launch(std::integral_constant<int, 17>{}); break;
+        case 18: launch(std::integral_constant<int, 18>{}); break;
+        case 21: launch(std::integral_constant<int, 21>{}); break;
+        case 22: launch(std::integral_constant<int, 22>{}); break;
+        case 23: launch(std::integral_constant<int, 23>{}); break;
+        case 29: launch(std::integral_constant<int, 29>{}); break;
+        default: break;
+    }
+}
+
+void gemm_typed_f32(hipStream_t stream, uint32_t ggml_type, const kata::GemmArgs & a) {
+    if (a.m == 0 || a.rows == 0 || a.cols == 0) return;
+    const dim3 grid(static_cast<unsigned int>(a.rows), static_cast<unsigned int>(a.m));
+    if (ggml_type == 30) {
+        hipLaunchKernelGGL(gemm_bf16_f32_kernel, grid, dim3(256), 0, stream,
+                           a.m, a.rows, a.cols, a.out,
+                           static_cast<const uint16_t *>(a.w), static_cast<const float *>(a.x));
+        return;
+    }
+    const size_t nb = a.cols / kata::QK_K;
+    auto launch = [&](auto tag) {
+        constexpr int T = decltype(tag)::value;
+        hipLaunchKernelGGL((gemm_typed_f32_kernel<T>), grid, dim3(256), 0, stream,
+                           a.m, a.rows, nb, a.out, a.w, static_cast<const float *>(a.x));
+    };
+    switch (ggml_type) {
+        case 10: launch(std::integral_constant<int, 10>{}); break;
+        case 16: launch(std::integral_constant<int, 16>{}); break;
+        case 17: launch(std::integral_constant<int, 17>{}); break;
+        case 18: launch(std::integral_constant<int, 18>{}); break;
+        case 21: launch(std::integral_constant<int, 21>{}); break;
+        case 22: launch(std::integral_constant<int, 22>{}); break;
+        case 23: launch(std::integral_constant<int, 23>{}); break;
+        case 29: launch(std::integral_constant<int, 29>{}); break;
+        default: break;
+    }
 }
 
 } // namespace kata::hip_kernels

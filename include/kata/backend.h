@@ -334,6 +334,9 @@ public:
     virtual void gemm_q6_K_f32(const GemmArgs &) const {}
     virtual void gemm_gpu_q4_K_f32(const GemmArgs &) const {}
     virtual void gemm_gpu_q6_K_f32(const GemmArgs &) const {}
+    virtual void gemv_typed(uint32_t ggml_type, const GemvArgs &) const {}
+    virtual void gemm_typed_f32(uint32_t ggml_type, const GemmArgs &) const {}
+    virtual void dequant_to_f32(uint32_t ggml_type, const void * src, float * dst, size_t n) const {}
     virtual void gemm_f32(const GemmArgs &) const = 0;
     virtual void moe_gather_q8_K(const void * src_q8_K, void * dst_q8_K,
                                  const uint32_t * tok_idx, size_t n_pairs, size_t cols) const = 0;

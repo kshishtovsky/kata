@@ -323,6 +323,27 @@ public:
         hip_kernels::gemm_gpu_q6_K_f32(stream_, direct);
     }
 
+    void gemv_typed(uint32_t ggml_type, const GemvArgs & a) const override {
+        hip_kernels::gemv_typed_f32(stream_, ggml_type, a.rows, a.cols,
+                                    a.out, a.w, static_cast<const float *>(a.x));
+    }
+
+    void gemm_typed_f32(uint32_t ggml_type, const GemmArgs & a) const override {
+        if ((hipblaslt_ok_ || hipblas_ok_) && a.scratch && a.m >= 32) {
+            void * w_f16 = a.scratch;
+            void * x_f16 = static_cast<uint16_t *>(a.scratch) + a.rows * a.cols;
+            hip_kernels::dequant_typed_f16(stream_, ggml_type, a.w, w_f16, a.rows, a.cols);
+            hip_kernels::float_to_f16(stream_, static_cast<const float *>(a.x), x_f16, a.m * a.cols);
+            if (hipblaslt_ok_ && run_hipblaslt_gemm_f16_f32(w_f16, x_f16, a.out, a.rows, a.m, a.cols)) return;
+            if (hipblas_ok_ && run_hipblas_gemm_f16_f32(w_f16, x_f16, a.out, a.rows, a.m, a.cols)) return;
+        }
+        hip_kernels::gemm_typed_f32(stream_, ggml_type, a);
+    }
+
+    void dequant_to_f32(uint32_t ggml_type, const void * src, float * dst, size_t n) const override {
+        hip_kernels::dequant_typed_f32(stream_, ggml_type, src, dst, n);
+    }
+
     void split_qkv_rows(const float * qkv, float * q, float * k, float * v,
                         size_t m, size_t qw, size_t kw) const override {
         hip_kernels::split_qkv_rows(stream_, qkv, q, k, v, m, qw, kw);

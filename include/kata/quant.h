@@ -33,4 +33,16 @@ float vec_dot_q4_0_q8_0_ref(size_t n, const block_q4_0 * x, const block_q8_0 * y
 void   dequantize_row_q6_K(const block_q6_K * x, float * y, size_t n);
 float  vec_dot_q6_K_q8_K_ref(size_t n, const block_q6_K * x, const block_q8_K * y);
 
+// BF16, Q2_K, and IQ1_M / IQ2_* / IQ3_* / IQ4_XS dequantizers + unified dispatcher.
+void dequantize_row_bf16(const uint16_t * x, float * y, size_t n);
+void dequantize_row_q2_K(const block_q2_K * x, float * y, size_t n);
+void dequantize_row_iq2_xxs(const block_iq2_xxs * x, float * y, size_t n);
+void dequantize_row_iq2_xs(const block_iq2_xs * x, float * y, size_t n);
+void dequantize_row_iq2_s(const block_iq2_s * x, float * y, size_t n);
+void dequantize_row_iq3_xxs(const block_iq3_xxs * x, float * y, size_t n);
+void dequantize_row_iq3_s(const block_iq3_s * x, float * y, size_t n);
+void dequantize_row_iq4_xs(const block_iq4_xs * x, float * y, size_t n);
+void dequantize_row_iq1_m(const block_iq1_m * x, float * y, size_t n);
+void dequantize_row(uint32_t ggml_type, const void * x, float * y, size_t n);
+
 } // namespace kata
