@@ -9,12 +9,15 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(KATA_COVERAGE "Build with gcov instrumentation" OFF)
+option(KATA_HIP "Enable ROCm/HIP GPU backend" OFF)
 
 add_library(kata_core
   src/backend.cpp
   src/config.cpp
   src/cpu.cpp
+  src/device.cpp
   src/norm.cpp
+  src/placement.cpp
   src/gguf.cpp
   src/gemv.cpp
   src/gemm.cpp
@@ -30,10 +33,29 @@ add_library(kata_core
 target_include_directories(kata_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(kata_core PRIVATE -Wall -Wextra -Wpedantic -O3)
 
-# Kernels carry their own target attributes so one binary runs on any x86 CPU
+find_package(Threads REQUIRED)
+target_link_libraries(kata_core PUBLIC Threads::Threads)
+
+if(KATA_HIP)
+  set(KATA_HIP_ARCH "gfx1100" CACHE STRING "Target AMD GPU architecture(s) for HIP")
+  find_package(hip CONFIG REQUIRED)
+  set_source_files_properties(src/hip/hip_kernels.hip PROPERTIES
+    LANGUAGE CXX
+    COMPILE_OPTIONS "-x;hip;--offload-arch=${KATA_HIP_ARCH}"
+  )
+  add_library(kata_hip STATIC src/hip/hip_backend.cpp src/hip/hip_kernels.hip)
+  target_include_directories(kata_hip PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_options(kata_hip PRIVATE -Wall -Wextra -Wpedantic -O3)
+  target_link_libraries(kata_hip PUBLIC hip::host)
+  target_compile_definitions(kata_core PUBLIC KATA_HAS_HIP=1)
+  target_link_libraries(kata_core PUBLIC kata_hip)
+endif()
 # and picks the fastest path at runtime.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
   target_compile_definitions(kata_core PRIVATE KATA_X86=1)
+  if(MINGW)
+    target_compile_options(kata_core PRIVATE -Wa,-muse-unaligned-vector-move)
+  endif()
 endif()
 
 if(KATA_COVERAGE)
@@ -66,7 +88,7 @@ target_link_libraries(kata_run PRIVATE kata_core)
 add_executable(bench_real_weights bench/bench_real_weights.cpp)
 add_executable(bench_k4 bench/bench_k4.cpp)
 add_executable(peak_bench tools/peak_bench.cpp)
-target_link_libraries(peak_bench PRIVATE pthread)
+target_link_libraries(peak_bench PRIVATE Threads::Threads)
 
 add_executable(bench_msweep bench/bench_msweep.cpp)
 target_link_libraries(bench_msweep PRIVATE kata_core)
@@ -93,29 +115,45 @@ add_executable(bench_vs_ggml bench/bench_vs_ggml.cpp)
 target_link_libraries(bench_vs_ggml PRIVATE kata_core ${CMAKE_DL_LIBS})
 
 find_package(GTest QUIET)
-if(NOT GTest_FOUND)
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(GTEST REQUIRED gtest_main)
-  add_executable(kata_tests EXCLUDE_FROM_ALL)
-  target_sources(kata_tests PRIVATE tests/test_quant.cpp tests/test_gemv.cpp tests/test_shortconv.cpp
-    tests/test_pool.cpp tests/test_norm.cpp tests/test_rope.cpp
-    tests/test_sampler.cpp tests/test_attn.cpp tests/test_gemm.cpp tests/test_prefill.cpp tests/test_prof.cpp
-    tests/test_routing.cpp
-    tests/test_gguf.cpp
-    tests/test_config.cpp
-    tests/test_model.cpp)
-  target_include_directories(kata_tests PRIVATE ${GTEST_INCLUDE_DIRS})
-  target_link_libraries(kata_tests PRIVATE kata_core ${GTEST_LIBRARIES})
+if(GTest_FOUND)
+  set(KATA_GTEST_TARGET GTest::gtest_main)
 else()
-  enable_testing()
-  add_executable(kata_tests EXCLUDE_FROM_ALL tests/test_quant.cpp tests/test_gemv.cpp tests/test_shortconv.cpp tests/test_pool.cpp tests/test_norm.cpp tests/test_rope.cpp
-    tests/test_sampler.cpp tests/test_attn.cpp tests/test_gemm.cpp tests/test_prefill.cpp tests/test_prof.cpp
-    tests/test_routing.cpp
-    tests/test_gguf.cpp
-    tests/test_config.cpp
-    tests/test_model.cpp)
-  target_link_libraries(kata_tests PRIVATE kata_core GTest::gtest_main)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(GTEST QUIET gtest_main)
+  endif()
+  if(GTEST_FOUND)
+    set(KATA_GTEST_TARGET ${GTEST_LIBRARIES})
+    set(KATA_GTEST_INCLUDES ${GTEST_INCLUDE_DIRS})
+  else()
+    include(FetchContent)
+    FetchContent_Declare(
+      googletest
+      URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googletest)
+    set(KATA_GTEST_TARGET GTest::gtest_main)
+  endif()
 endif()
+
+enable_testing()
+add_executable(kata_tests EXCLUDE_FROM_ALL
+  tests/test_quant.cpp tests/test_gemv.cpp tests/test_shortconv.cpp
+  tests/test_pool.cpp tests/test_norm.cpp tests/test_rope.cpp
+  tests/test_sampler.cpp tests/test_attn.cpp tests/test_gemm.cpp tests/test_prefill.cpp tests/test_prof.cpp
+  tests/test_routing.cpp
+  tests/test_gguf.cpp
+  tests/test_config.cpp
+  tests/test_placement.cpp
+  tests/test_backend.cpp
+  tests/test_hip_kernels.cpp
+  tests/test_model.cpp)
+if(DEFINED KATA_GTEST_INCLUDES)
+  target_include_directories(kata_tests PRIVATE ${KATA_GTEST_INCLUDES})
+endif()
+target_link_libraries(kata_tests PRIVATE kata_core ${KATA_GTEST_TARGET})
 
 if(KATA_COVERAGE)
   target_compile_options(kata_tests PRIVATE --coverage -O0 -g)

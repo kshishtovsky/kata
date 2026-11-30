@@ -57,4 +57,21 @@ static_assert(offsetof(block_q8_0, qs) == 2, "q8_0 qs offset");
 static_assert(sizeof(block_q4_K) == 144, "q4_K block must stay 144 bytes");
 static_assert(sizeof(block_q8_K) == 4 + 256 + 32, "q8_K block must stay 292 bytes");
 
+// GPU-native 16-byte aligned weight blocks (repacked once at alloc_gpu).
+struct GpuQ4KBlock {
+    uint16_t fs[8];    // pre-multiplied d * scale[0..7] in f16
+    uint16_t fm[8];    // pre-multiplied dmin * min[0..7] in f16
+    uint8_t  qs[128];  // 4-bit nibbles
+};
+static_assert(sizeof(GpuQ4KBlock) == 160, "GpuQ4KBlock must be 160 bytes");
+
+struct GpuQ6KBlock {
+    uint16_t fs[16];   // pre-multiplied d * scales[0..15] in f16
+    int8_t   qs[256];  // pre-unpacked 6-bit values [-32, 31]
+};
+static_assert(sizeof(GpuQ6KBlock) == 288, "GpuQ6KBlock must be 288 bytes");
+
+constexpr uint32_t GGML_TYPE_GPU_Q4_K = 1012;
+constexpr uint32_t GGML_TYPE_GPU_Q6_K = 1014;
+
 } // namespace kata

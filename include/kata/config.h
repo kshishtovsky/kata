@@ -2,6 +2,8 @@
 #include <cstddef>
 #include <string>
 
+#include "kata/placement.h"
+
 namespace kata {
 
 // Runtime configuration, resolved ONCE and then read from this struct.
@@ -33,6 +35,10 @@ struct Config {
     size_t dump_pos = 0;
     // Write intermediates for every position instead of just dump_pos.
     bool dump_all = false;
+    // Hybrid CPU/GPU placement (ADR 0002). Resolved and validated at Model::load.
+    Placement placement;
+    // GPU KV cache storage format (default Int8 for 4x VRAM reduction & 256k support).
+    KvDtype gpu_kv_dtype = KvDtype::Int8;
 };
 
 // Explicit values win, then KATA_* environment variables, then the defaults.

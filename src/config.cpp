@@ -29,6 +29,21 @@ Config resolve_config(const Config & explicit_cfg) {
     // does not set the variable.
     if (std::getenv("KATA_PROF")) c.profile = true;
     if (std::getenv("KATA_ROUTER")) c.router_log = true;
+    if (std::getenv("KATA_GPU_AUTO")) c.placement.auto_place = true;
+    if (c.placement.vram_budget_bytes == 0) {
+        const size_t mb = env_size("KATA_VRAM_MB", 0);
+        if (mb > 0) c.placement.vram_budget_bytes = mb * 1024ULL * 1024ULL;
+    }
+    if (c.placement.fixed == Device::Cpu && std::getenv("KATA_GPU_FIXED")) c.placement.fixed = Device::Gpu;
+    if (c.placement.kv == Device::Cpu && std::getenv("KATA_GPU_KV")) c.placement.kv = Device::Gpu;
+    if (c.placement.experts == Device::Cpu) {
+        const size_t n_exp = env_size("KATA_GPU_EXPERTS", 0);
+        if (n_exp > 0) {
+            c.placement.experts = Device::Gpu;
+            c.placement.experts_on_gpu = n_exp;
+        }
+    }
+    if (c.placement.router == Device::Cpu && std::getenv("KATA_GPU_ROUTER")) c.placement.router = Device::Gpu;
     return c;
 }
 
@@ -42,6 +57,10 @@ std::string describe(const Config & c) {
     if (c.spin_us) s += " spin_us=" + std::to_string(c.spin_us);
     s += c.profile ? " prof=on" : " prof=off";
     s += c.router_log ? " router_log=on" : " router_log=off";
+    if (c.placement.auto_place) s += " gpu=auto";
+    if (c.placement.vram_budget_bytes) {
+        s += " vram_mb=" + std::to_string(c.placement.vram_budget_bytes / (1024ULL * 1024ULL));
+    }
     if (!c.dump_dir.empty()) s += " dump=" + c.dump_dir + "@" + std::to_string(c.dump_pos);
     return s;
 }

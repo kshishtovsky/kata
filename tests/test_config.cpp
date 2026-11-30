@@ -17,14 +17,22 @@ class EnvGuard {
 public:
     EnvGuard(const char * name, const char * value) : name_(name), old_(nullptr) {
         if (const char * o = std::getenv(name)) old_ = std::make_unique<std::string>(o);
-        setenv(name, value, 1);
+        set_env(name, value);
     }
     ~EnvGuard() {
-        if (old_) setenv(name_.c_str(), old_->c_str(), 1);
-        else unsetenv(name_.c_str());
+        if (old_) set_env(name_.c_str(), old_->c_str());
+        else set_env(name_.c_str(), nullptr);
     }
 
 private:
+    static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+        _putenv_s(name, value ? value : "");
+#else
+        if (value) setenv(name, value, 1);
+        else unsetenv(name);
+#endif
+    }
     std::string name_;
     std::unique_ptr<std::string> old_;
 };

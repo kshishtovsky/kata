@@ -17,11 +17,13 @@
 #endif
 
 #include "kata/attn.h"
+#include "kata/backend.h"
 #include "kata/cpu.h"
 #include "kata/gguf.h"
 #include "kata/gemm.h"
 #include "kata/gemv.h"
 #include "kata/norm.h"
+#include "kata/placement.h"
 #include "kata/pool.h"
 #include "kata/prefill.h"
 #include "kata/quant.h"
@@ -260,6 +262,41 @@ struct Model::Impl {
     // Everything below comes from the resolved Config (ADR 0002). No getenv in
     // this file: the environment is read exactly once, in resolve_config.
     Config cfg;
+    PlacementPlan placement;
+    struct GpuLayer {
+        DeviceBuffer attn_norm, ffn_norm;
+        DeviceBuffer wq, wk, wv, wqkv, wo, q_norm, k_norm;
+        DeviceBuffer conv, in_proj, out_proj;
+        DeviceBuffer gate, up, w_gu, down;
+        DeviceBuffer gate_inp, exp_probs_b;
+        DeviceBuffer exp_gate_ptrs, exp_up_ptrs, exp_down_ptrs;
+        DeviceBuffer exp_gate_slab, exp_up_slab, exp_down_slab;
+        std::vector<const void *> exp_gate_dev, exp_up_dev, exp_down_dev;
+        std::vector<uint8_t> exp_on_gpu;
+        bool all_exp_on_gpu = false;
+        uint32_t tq = 0, tk = 0, tv = 0, to = 0;
+        uint32_t t_in = 0, t_out = 0;
+        uint32_t tg = 0, tu = 0, td = 0;
+        uint32_t t_ge = 0, t_ue = 0, t_de = 0;
+    };
+    uint32_t gpu_t_tok_embd = 0;
+    std::vector<GpuLayer> gpu_layers;
+    DeviceBuffer gpu_tok_embd, gpu_out_norm;
+    DeviceBuffer gpu_k_cache, gpu_v_cache, gpu_k_scales, gpu_v_scales, gpu_conv_state;
+    DeviceBuffer gpu_x, gpu_norm_out, gpu_q, gpu_k, gpu_v, gpu_attn_out, gpu_bcx, gpu_spr_out;
+    DeviceBuffer gpu_ffn_gate, gpu_ffn_up, gpu_ffn_down, gpu_logits, gpu_aq;
+    DeviceBuffer gpu_moe_logits, gpu_moe_gu, gpu_moe_down, gpu_moe_aq_down, gpu_moe_scratch;
+    DeviceBuffer gpu_pos;
+    DeviceGraph gpu_graph, gpu_graph_draft;
+    DeviceBuffer gpu_conv_snap, gpu_conv_ring;
+    size_t gpu_conv_ring_cap = 0;
+    bool all_moe_on_gpu = false;
+    size_t gpu_prefill_cap = 0;
+    DeviceBuffer gpu_px, gpu_pnorm, gpu_pq, gpu_pk, gpu_pv, gpu_pattn;
+    DeviceBuffer gpu_pbcx, gpu_pspr, gpu_pffn_g, gpu_pffn_u, gpu_pffn_out, gpu_paq;
+    DeviceBuffer gpu_pmoe_logits, gpu_pmoe_tok, gpu_pmoe_pair_idx, gpu_pmoe_pair_w;
+    DeviceBuffer gpu_pmoe_offsets, gpu_pmoe_counts, gpu_pmoe_head, gpu_pw_f16;
+    DeviceBuffer gpu_pmoe_aq_in, gpu_pmoe_g, gpu_pmoe_u, gpu_pmoe_aq_d, gpu_pmoe_down;
     ThreadPool pool;
     std::string dump_dir;
     // Per-phase wall clock, printed only when profile is set.
@@ -310,13 +347,17 @@ struct Model::Impl {
         // must be quantised from the first token or the first few positions
         // would be read from stale zeros.
         v_int8_min_kv = cfg.kv_int8_min_kv;
-        k_cache.assign(n_layer * n_ctx * kv, 0.0f);
-        // shortcut: with int8 v the float32 cache is only needed by prefill, so
-        // it is allocated but never written in decode. Drop it once prefill has
-        // its own int8 path.
-        v_cache.assign(n_layer * n_ctx * kv, 0.0f);
-        v_q.assign(n_layer * n_ctx * kv, 0);
-        v_scale.assign(n_layer * n_ctx * kv / VQ_BLK, 0);
+        if (placement.resolved.kv == Device::Cpu) {
+            k_cache.assign(n_layer * n_ctx * kv, 0.0f);
+            // shortcut: with int8 v the float32 cache is only needed by prefill, so
+            // it is allocated but never written in decode. Drop it once prefill has
+            // its own int8 path.
+            v_cache.assign(n_layer * n_ctx * kv, 0.0f);
+            if (v_int8_min_kv > 0) {
+                v_q.assign(n_layer * n_ctx * kv, 0);
+                v_scale.assign(n_layer * n_ctx * kv / VQ_BLK, 0);
+            }
+        }
         conv_state.assign(n_layer * (l_cache - 1) * n_embd, 0.0f);
         x.assign(n_embd, 0.0f);
         norm_out.assign(n_embd, 0.0f);
@@ -406,6 +447,375 @@ struct Model::Impl {
         mdout.assign(ubatch * n_embd, 0.0f);
         mptok.resize(ubatch);
         mpw.resize(ubatch);
+    }
+
+    static DeviceBuffer upload_buf(const Backend & gpu, const void * src, size_t bytes) {
+        DeviceBuffer b = gpu.alloc_buffer(bytes);
+        if (bytes > 0) b.upload(src, bytes);
+        return b;
+    }
+
+    static size_t repacked_type_bytes(const Backend & gpu, uint32_t type, size_t n_bytes) {
+        if (gpu.supports_repack()) {
+            if (type == 12) return (n_bytes / sizeof(block_q4_K)) * sizeof(GpuQ4KBlock);
+            if (type == 14) return (n_bytes / sizeof(block_q6_K)) * sizeof(GpuQ6KBlock);
+        }
+        return n_bytes;
+    }
+
+    static uint32_t repacked_type_id(const Backend & gpu, uint32_t type) {
+        if (gpu.supports_repack()) {
+            if (type == 12) return GGML_TYPE_GPU_Q4_K;
+            if (type == 14) return GGML_TYPE_GPU_Q6_K;
+        }
+        return type;
+    }
+
+    static DeviceBuffer upload_tensor(const Backend & gpu, const GgufFile & f, const std::string & name) {
+        const GgufTensor * t = f.find(name);
+        if (!t) throw std::runtime_error("kata: missing tensor " + name);
+        return upload_buf(gpu, f.data(*t), t->n_bytes);
+    }
+
+    static DeviceBuffer upload_tensor_repack(const Backend & gpu, const GgufFile & f,
+                                             const std::string & name, uint32_t & out_type) {
+        const GgufTensor * t = f.find(name);
+        if (!t) throw std::runtime_error("kata: missing tensor " + name);
+        out_type = repacked_type_id(gpu, t->type);
+        if (gpu.supports_repack() && t->type == 12) {
+            const size_t n_blk = t->n_bytes / sizeof(block_q4_K);
+            DeviceBuffer src = upload_buf(gpu, f.data(*t), t->n_bytes);
+            DeviceBuffer dst = gpu.alloc_buffer(n_blk * sizeof(GpuQ4KBlock));
+            gpu.repack_q4_K(src.data(), dst.data(), n_blk);
+            gpu.synchronize();
+            return dst;
+        }
+        if (gpu.supports_repack() && t->type == 14) {
+            const size_t n_blk = t->n_bytes / sizeof(block_q6_K);
+            DeviceBuffer src = upload_buf(gpu, f.data(*t), t->n_bytes);
+            DeviceBuffer dst = gpu.alloc_buffer(n_blk * sizeof(GpuQ6KBlock));
+            gpu.repack_q6_K(src.data(), dst.data(), n_blk);
+            gpu.synchronize();
+            return dst;
+        }
+        return upload_buf(gpu, f.data(*t), t->n_bytes);
+    }
+
+    static void upload_repacked_into(const Backend & gpu, const GgufFile & f, const GgufTensor & t,
+                                     DeviceBuffer & dst, size_t dst_byte_off) {
+        if (gpu.supports_repack() && t.type == 12) {
+            const size_t n_blk = t.n_bytes / sizeof(block_q4_K);
+            DeviceBuffer src = upload_buf(gpu, f.data(t), t.n_bytes);
+            gpu.repack_q4_K(src.data(), static_cast<uint8_t *>(dst.data()) + dst_byte_off, n_blk);
+            gpu.synchronize();
+        } else if (gpu.supports_repack() && t.type == 14) {
+            const size_t n_blk = t.n_bytes / sizeof(block_q6_K);
+            DeviceBuffer src = upload_buf(gpu, f.data(t), t.n_bytes);
+            gpu.repack_q6_K(src.data(), static_cast<uint8_t *>(dst.data()) + dst_byte_off, n_blk);
+            gpu.synchronize();
+        } else {
+            dst.upload(f.data(t), t.n_bytes, dst_byte_off);
+        }
+    }
+
+    void alloc_gpu() {
+        gpu_layers.clear();
+        if (!placement.uses_gpu()) return;
+        const Backend * gpu = gpu_backend();
+        if (!gpu) throw std::runtime_error("kata: GPU placement resolved without GPU backend");
+
+        const size_t kv = n_head_kv * head_dim;
+        size_t n_attn_layers = 0;
+        for (const Layer & L : layers) if (L.attn) ++n_attn_layers;
+
+        if (placement.resolved.kv == Device::Gpu) {
+            const size_t elem_bytes = (cfg.gpu_kv_dtype == KvDtype::Int8) ? 1
+                                    : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4);
+            const size_t kv_bytes = n_attn_layers * n_ctx * kv * elem_bytes;
+            gpu_k_cache = gpu->alloc_buffer(kv_bytes);
+            gpu_v_cache = gpu->alloc_buffer(kv_bytes);
+            gpu_k_cache.zero();
+            gpu_v_cache.zero();
+            if (cfg.gpu_kv_dtype == KvDtype::Int8) {
+                const size_t sb = n_attn_layers * n_ctx * (kv / 32) * sizeof(uint16_t);
+                gpu_k_scales = gpu->alloc_buffer(sb);
+                gpu_v_scales = gpu->alloc_buffer(sb);
+                gpu_k_scales.zero();
+                gpu_v_scales.zero();
+            }
+        }
+
+        if (placement.resolved.fixed == Device::Gpu) {
+            gpu_tok_embd = upload_tensor_repack(*gpu, file, "token_embd.weight", gpu_t_tok_embd);
+            gpu_out_norm = upload_tensor(*gpu, file, "token_embd_norm.weight");
+            gpu_conv_state = gpu->alloc_buffer(n_layer * (l_cache - 1) * n_embd * sizeof(float));
+            gpu_conv_state.zero();
+            gpu_conv_snap = gpu->alloc_buffer(n_layer * (l_cache - 1) * n_embd * sizeof(float));
+
+            gpu_layers.resize(n_layer);
+            for (size_t il = 0; il < n_layer; ++il) {
+                const Layer & L = layers[il];
+                GpuLayer & gl = gpu_layers[il];
+                const std::string p = "blk." + std::to_string(il) + ".";
+                gl.attn_norm = upload_tensor(*gpu, file, p + "attn_norm.weight");
+                gl.ffn_norm = upload_tensor(*gpu, file, p + "ffn_norm.weight");
+                if (L.attn) {
+                    gl.wq = upload_tensor_repack(*gpu, file, p + "attn_q.weight", gl.tq);
+                    gl.wk = upload_tensor_repack(*gpu, file, p + "attn_k.weight", gl.tk);
+                    gl.wv = upload_tensor_repack(*gpu, file, p + "attn_v.weight", gl.tv);
+                    if (gl.tq == gl.tk && gl.tk == gl.tv) {
+                        const GgufTensor * tq = file.find(p + "attn_q.weight");
+                        const GgufTensor * tk = file.find(p + "attn_k.weight");
+                        const GgufTensor * tv = file.find(p + "attn_v.weight");
+                        const size_t nq = repacked_type_bytes(*gpu, tq->type, tq->n_bytes);
+                        const size_t nk = repacked_type_bytes(*gpu, tk->type, tk->n_bytes);
+                        const size_t nv = repacked_type_bytes(*gpu, tv->type, tv->n_bytes);
+                        gl.wqkv = gpu->alloc_buffer(nq + nk + nv);
+                        upload_repacked_into(*gpu, file, *tq, gl.wqkv, 0);
+                        upload_repacked_into(*gpu, file, *tk, gl.wqkv, nq);
+                        upload_repacked_into(*gpu, file, *tv, gl.wqkv, nq + nk);
+                    }
+                    gl.wo = upload_tensor_repack(*gpu, file, p + "attn_output.weight", gl.to);
+                    gl.q_norm = upload_tensor(*gpu, file, p + "attn_q_norm.weight");
+                    gl.k_norm = upload_tensor(*gpu, file, p + "attn_k_norm.weight");
+                } else {
+                    gl.conv = upload_tensor(*gpu, file, p + "shortconv.conv.weight");
+                    gl.in_proj = upload_tensor_repack(*gpu, file, p + "shortconv.in_proj.weight", gl.t_in);
+                    gl.out_proj = upload_tensor_repack(*gpu, file, p + "shortconv.out_proj.weight", gl.t_out);
+                }
+                if (!L.moe) {
+                    gl.gate = upload_tensor_repack(*gpu, file, p + "ffn_gate.weight", gl.tg);
+                    gl.up = upload_tensor_repack(*gpu, file, p + "ffn_up.weight", gl.tu);
+                    if (gl.tg == gl.tu) {
+                        const GgufTensor * tg = file.find(p + "ffn_gate.weight");
+                        const GgufTensor * tu = file.find(p + "ffn_up.weight");
+                        const size_t ng = repacked_type_bytes(*gpu, tg->type, tg->n_bytes);
+                        const size_t nu = repacked_type_bytes(*gpu, tu->type, tu->n_bytes);
+                        gl.w_gu = gpu->alloc_buffer(ng + nu);
+                        upload_repacked_into(*gpu, file, *tg, gl.w_gu, 0);
+                        upload_repacked_into(*gpu, file, *tu, gl.w_gu, ng);
+                    }
+                    gl.down = upload_tensor_repack(*gpu, file, p + "ffn_down.weight", gl.td);
+                }
+            }
+        }
+
+        if (placement.resolved.router == Device::Gpu) {
+            if (gpu_layers.size() != n_layer) gpu_layers.resize(n_layer);
+            for (size_t il = 0; il < n_layer; ++il) {
+                if (layers[il].moe) {
+                    const std::string p = "blk." + std::to_string(il) + ".";
+                    gpu_layers[il].gate_inp = upload_tensor(*gpu, file, p + "ffn_gate_inp.weight");
+                }
+            }
+            gpu_moe_logits = gpu->alloc_buffer(n_expert * sizeof(float));
+        }
+
+        if (placement.resolved.experts == Device::Gpu) {
+            if (gpu_layers.size() != n_layer) gpu_layers.resize(n_layer);
+            size_t moe_idx = 0;
+            for (size_t il = 0; il < n_layer; ++il) {
+                const Layer & L = layers[il];
+                if (!L.moe) continue;
+                GpuLayer & gl = gpu_layers[il];
+                gl.exp_on_gpu.assign(n_expert, 0);
+                gl.exp_gate_dev.assign(n_expert, nullptr);
+                gl.exp_up_dev.assign(n_expert, nullptr);
+                gl.exp_down_dev.assign(n_expert, nullptr);
+
+                const size_t sb_g = n_ff_exp * n_embd / QK_K * ggml_type_size(L.t_ge);
+                const size_t sb_u = n_ff_exp * n_embd / QK_K * ggml_type_size(L.t_ue);
+                const size_t sb_d = n_embd * n_ff_exp / QK_K * ggml_type_size(L.t_de);
+                const auto * bg = static_cast<const uint8_t *>(L.gate_exps);
+                const auto * bu = static_cast<const uint8_t *>(L.up_exps);
+                const auto * bd = static_cast<const uint8_t *>(L.down_exps);
+
+                size_t layer_gpu_count = 0;
+                for (size_t e = 0; e < n_expert; ++e) {
+                    const bool on_gpu = !placement.resolved.expert_bitmap.empty()
+                        ? (placement.resolved.expert_bitmap[moe_idx * n_expert + e] != 0)
+                        : ((moe_idx * n_expert + e) < placement.experts_on_gpu_count);
+                    if (on_gpu) {
+                        gl.exp_on_gpu[e] = 1;
+                        ++layer_gpu_count;
+                    }
+                }
+                gl.t_ge = repacked_type_id(*gpu, L.t_ge);
+                gl.t_ue = repacked_type_id(*gpu, L.t_ue);
+                gl.t_de = repacked_type_id(*gpu, L.t_de);
+                const size_t gsb_g = repacked_type_bytes(*gpu, L.t_ge, sb_g);
+                const size_t gsb_u = repacked_type_bytes(*gpu, L.t_ue, sb_u);
+                const size_t gsb_d = repacked_type_bytes(*gpu, L.t_de, sb_d);
+                auto repack_slab = [&](uint32_t raw_type, const uint8_t * host_src, size_t raw_sb,
+                                       size_t gpu_sb, size_t count, DeviceBuffer & dst_slab,
+                                       std::vector<const void *> & devs) {
+                    if (count == 0) return;
+                    if (gpu->supports_repack() && (raw_type == 12 || raw_type == 14)) {
+                        DeviceBuffer raw_slab = gpu->alloc_buffer(count * raw_sb);
+                        if (count == n_expert) {
+                            raw_slab.upload(host_src, n_expert * raw_sb);
+                        } else {
+                            size_t sl = 0;
+                            for (size_t e = 0; e < n_expert; ++e) {
+                                if (!gl.exp_on_gpu[e]) continue;
+                                raw_slab.upload(host_src + e * raw_sb, raw_sb, sl * raw_sb);
+                                ++sl;
+                            }
+                        }
+                        dst_slab = gpu->alloc_buffer(count * gpu_sb);
+                        const size_t n_blk = (count * raw_sb) / ggml_type_size(raw_type);
+                        if (raw_type == 12) gpu->repack_q4_K(raw_slab.data(), dst_slab.data(), n_blk);
+                        else gpu->repack_q6_K(raw_slab.data(), dst_slab.data(), n_blk);
+                        gpu->synchronize();
+                    } else {
+                        dst_slab = gpu->alloc_buffer(count * gpu_sb);
+                        if (count == n_expert) {
+                            dst_slab.upload(host_src, n_expert * raw_sb);
+                        } else {
+                            size_t sl = 0;
+                            for (size_t e = 0; e < n_expert; ++e) {
+                                if (!gl.exp_on_gpu[e]) continue;
+                                dst_slab.upload(host_src + e * raw_sb, raw_sb, sl * gpu_sb);
+                                ++sl;
+                            }
+                        }
+                    }
+                    size_t sl = 0;
+                    for (size_t e = 0; e < n_expert; ++e) {
+                        if (!gl.exp_on_gpu[e]) continue;
+                        devs[e] = static_cast<const uint8_t *>(dst_slab.data()) + sl * gpu_sb;
+                        ++sl;
+                    }
+                };
+                if (layer_gpu_count > 0) {
+                    repack_slab(L.t_ge, bg, sb_g, gsb_g, layer_gpu_count, gl.exp_gate_slab, gl.exp_gate_dev);
+                    repack_slab(L.t_ue, bu, sb_u, gsb_u, layer_gpu_count, gl.exp_up_slab, gl.exp_up_dev);
+                    repack_slab(L.t_de, bd, sb_d, gsb_d, layer_gpu_count, gl.exp_down_slab, gl.exp_down_dev);
+                }
+                gl.all_exp_on_gpu = (layer_gpu_count == n_expert);
+                if (gl.all_exp_on_gpu) {
+                    const std::string p = "blk." + std::to_string(il) + ".";
+                    gl.exp_probs_b = upload_tensor(*gpu, file, p + "exp_probs_b.bias");
+                    gl.exp_gate_ptrs = upload_buf(*gpu, gl.exp_gate_dev.data(), n_expert * sizeof(void *));
+                    gl.exp_up_ptrs = upload_buf(*gpu, gl.exp_up_dev.data(), n_expert * sizeof(void *));
+                    gl.exp_down_ptrs = upload_buf(*gpu, gl.exp_down_dev.data(), n_expert * sizeof(void *));
+                }
+                ++moe_idx;
+            }
+            gpu_moe_gu = gpu->alloc_buffer(2 * n_expert_used * n_ff_exp * sizeof(float));
+            gpu_moe_down = gpu->alloc_buffer(n_expert_used * n_embd * sizeof(float));
+            gpu_moe_aq_down = gpu->alloc_buffer(n_expert_used * (n_ff_exp / QK_K) * sizeof(block_q8_K));
+            gpu_moe_scratch = gpu->alloc_buffer(4096);
+        }
+
+        const size_t max_q_cols = std::max(std::max(n_embd, n_head * head_dim), n_ff);
+        gpu_x = gpu->alloc_buffer(n_embd * sizeof(float));
+        gpu_norm_out = gpu->alloc_buffer(n_embd * sizeof(float));
+        gpu_q = gpu->alloc_buffer(n_head * head_dim * sizeof(float));
+        gpu_k = gpu->alloc_buffer(kv * sizeof(float));
+        gpu_v = gpu->alloc_buffer(kv * sizeof(float));
+        gpu_attn_out = gpu->alloc_buffer(std::max(n_embd, n_head * head_dim) * sizeof(float));
+        gpu_bcx = gpu->alloc_buffer(3 * n_embd * sizeof(float));
+        gpu_spr_out = gpu->alloc_buffer(n_embd * sizeof(float));
+        gpu_ffn_gate = gpu->alloc_buffer(n_ff * sizeof(float));
+        gpu_ffn_up = gpu->alloc_buffer(n_ff * sizeof(float));
+        gpu_ffn_down = gpu->alloc_buffer(n_embd * sizeof(float));
+        gpu_logits = gpu->alloc_buffer(n_vocab * sizeof(float));
+        gpu_aq = gpu->alloc_buffer((max_q_cols / QK_K) * sizeof(block_q8_K));
+        gpu_pos = gpu->alloc_buffer(sizeof(size_t));
+        gpu_graph = DeviceGraph();
+        all_moe_on_gpu = (n_moe_layer == 0 || placement.resolved.experts == Device::Gpu);
+        if (all_moe_on_gpu) {
+            for (size_t il = 0; il < n_layer; ++il) {
+                if (layers[il].moe && !gpu_layers[il].all_exp_on_gpu) {
+                    all_moe_on_gpu = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    static void gpu_mm_ptrs(const Backend & gpu, uint32_t type, size_t count, size_t rows, size_t cols,
+                            float * const * d_out_ptrs, const void * const * d_w_ptrs,
+                            const void * const * d_x_ptrs) {
+        if (count == 0) return;
+        const GemvPtrsArgs args{count, rows, cols, d_out_ptrs, d_w_ptrs, d_x_ptrs};
+        if (type == 12) gpu.gemv_q4_K_q8_K_ptrs(args);
+        else if (type == 14) gpu.gemv_q6_K_q8_K_ptrs(args);
+        else if (type == GGML_TYPE_GPU_Q4_K) gpu.gemv_gpu_q4_K_ptrs(args);
+        else if (type == GGML_TYPE_GPU_Q6_K) gpu.gemv_gpu_q6_K_ptrs(args);
+        else throw std::runtime_error("kata: unsupported weight type on GPU ptrs: " + std::to_string(type));
+    }
+
+    void ensure_gpu_prefill_buffers(size_t cap) {
+        if (gpu_prefill_cap >= cap) return;
+        const Backend * gpu = gpu_backend();
+        if (!gpu) throw std::runtime_error("kata: GPU prefill requested without GPU backend");
+        const size_t kv = n_head_kv * head_dim;
+        const size_t max_q_cols = std::max(std::max(n_embd, n_head * head_dim), n_ff);
+        gpu_px = gpu->alloc_buffer(cap * n_embd * sizeof(float));
+        gpu_pnorm = gpu->alloc_buffer(cap * n_embd * sizeof(float));
+        gpu_pq = gpu->alloc_buffer(cap * n_head * head_dim * sizeof(float));
+        gpu_pk = gpu->alloc_buffer(cap * kv * sizeof(float));
+        gpu_pv = gpu->alloc_buffer(cap * kv * sizeof(float));
+        gpu_pattn = gpu->alloc_buffer(cap * std::max(n_embd, n_head * head_dim) * sizeof(float));
+        gpu_pbcx = gpu->alloc_buffer(cap * 3 * n_embd * sizeof(float));
+        gpu_pspr = gpu->alloc_buffer(cap * n_embd * sizeof(float));
+        gpu_pffn_g = gpu->alloc_buffer(cap * 2 * n_ff * sizeof(float));
+        gpu_pffn_u = gpu->alloc_buffer(cap * n_ff * sizeof(float));
+        gpu_pffn_out = gpu->alloc_buffer(cap * n_embd * sizeof(float));
+        gpu_paq = gpu->alloc_buffer(cap * (max_q_cols / QK_K) * sizeof(block_q8_K));
+        const size_t max_w_elems = std::max({3 * n_embd * n_embd, 2 * n_ff * n_embd, n_head * head_dim * n_embd});
+        gpu_pw_f16 = gpu->alloc_buffer((max_w_elems + cap * max_q_cols) * sizeof(uint16_t));
+        if (n_moe_layer > 0) {
+            const size_t max_pairs = cap * n_expert_used;
+            gpu_pmoe_logits = gpu->alloc_buffer(cap * n_expert * sizeof(float));
+            gpu_pmoe_tok = gpu->alloc_buffer(max_pairs * sizeof(uint32_t));
+            gpu_pmoe_pair_idx = gpu->alloc_buffer(max_pairs * sizeof(uint32_t));
+            gpu_pmoe_pair_w = gpu->alloc_buffer(max_pairs * sizeof(float));
+            gpu_pmoe_offsets = gpu->alloc_buffer(n_expert * sizeof(uint32_t));
+            gpu_pmoe_counts = gpu->alloc_buffer(n_expert * sizeof(uint32_t));
+            gpu_pmoe_head = gpu->alloc_buffer(n_expert * sizeof(uint32_t));
+            gpu_pmoe_aq_in = gpu->alloc_buffer(max_pairs * (n_embd / QK_K) * sizeof(block_q8_K));
+            gpu_pmoe_g = gpu->alloc_buffer(max_pairs * n_ff_exp * sizeof(float));
+            gpu_pmoe_u = gpu->alloc_buffer(max_pairs * n_ff_exp * sizeof(float));
+            gpu_pmoe_aq_d = gpu->alloc_buffer(max_pairs * (n_ff_exp / QK_K) * sizeof(block_q8_K));
+            gpu_pmoe_down = gpu->alloc_buffer(max_pairs * n_embd * sizeof(float));
+        }
+        gpu_prefill_cap = cap;
+    }
+
+    static void gpu_gemm(const Backend & gpu, uint32_t type, size_t m, size_t rows, size_t cols,
+                         float * d_out, const void * d_w, const void * d_aq) {
+        const GemmArgs args{m, rows, cols, d_out, d_w, d_aq};
+        if (type == 12) gpu.gemm_q4_K_q8_K(args);
+        else if (type == 14) gpu.gemm_q6_K_q8_K(args);
+        else throw std::runtime_error("kata: unsupported weight type in GPU gemm: " + std::to_string(type));
+    }
+
+    static void gpu_gemm_f32(const Backend & gpu, uint32_t type, size_t m, size_t rows, size_t cols,
+                             float * d_out, const void * d_w, const float * d_x, void * f16_scratch = nullptr) {
+        const GemmArgs args{m, rows, cols, d_out, d_w, d_x, f16_scratch};
+        if (type == 12) gpu.gemm_q4_K_f32(args);
+        else if (type == 14) gpu.gemm_q6_K_f32(args);
+        else if (type == GGML_TYPE_GPU_Q4_K) gpu.gemm_gpu_q4_K_f32(args);
+        else if (type == GGML_TYPE_GPU_Q6_K) gpu.gemm_gpu_q6_K_f32(args);
+        else throw std::runtime_error("kata: unsupported weight type in GPU f32 gemm: " + std::to_string(type));
+    }
+
+    static void gpu_gemv(const Backend & gpu, uint32_t type, size_t rows, size_t cols,
+                         float * d_out, const void * d_w, const void * d_aq) {
+        if (type == 12) gpu.gemv_q4_K_q8_K({rows, cols, d_out, d_w, d_aq});
+        else if (type == 14) gpu.gemv_q6_K_q8_K({rows, cols, d_out, d_w, d_aq});
+        else if (type == GGML_TYPE_GPU_Q4_K) gpu.gemv_gpu_q4_K_ptrs({1, rows, cols, &d_out, &d_w, &d_aq});
+        else if (type == GGML_TYPE_GPU_Q6_K) gpu.gemv_gpu_q6_K_ptrs({1, rows, cols, &d_out, &d_w, &d_aq});
+        else throw std::runtime_error("kata: unsupported weight type on GPU: " + std::to_string(type));
+    }
+
+    static void gpu_mm(const Backend & gpu, uint32_t type, size_t rows, size_t cols,
+                       float * d_out, const void * d_w, const float * d_in, void * d_aq) {
+        gpu.quantize_q8_K(d_in, d_aq, cols);
+        gpu_gemv(gpu, type, rows, cols, d_out, d_w, d_aq);
     }
 
     // Quantises the activation block and runs one quantised matvec.
@@ -1057,7 +1467,296 @@ struct Model::Impl {
     // every row instead of just the last one.
     float * all_logits_out = nullptr;
 
+    const float * prefill_gpu(const uint32_t * tokens, size_t n, ModelState & st) {
+        if (n == 0) throw std::runtime_error("kata: prefill requires at least 1 token");
+        if (st.pos + n > n_ctx) throw std::runtime_error("kata: context full");
+        const Backend * gpu = gpu_backend();
+        if (!gpu) throw std::runtime_error("kata: GPU prefill requested without GPU backend");
+
+        const size_t max_chunk = std::min<size_t>(std::max<size_t>(ubatch, 1), 512);
+        ensure_gpu_prefill_buffers(max_chunk);
+
+        auto * d_px = static_cast<float *>(gpu_px.data());
+        auto * d_pnorm = static_cast<float *>(gpu_pnorm.data());
+        auto * d_pq = static_cast<float *>(gpu_pq.data());
+        auto * d_pk = static_cast<float *>(gpu_pk.data());
+        auto * d_pv = static_cast<float *>(gpu_pv.data());
+        auto * d_pattn = static_cast<float *>(gpu_pattn.data());
+        auto * d_pbcx = static_cast<float *>(gpu_pbcx.data());
+        auto * d_pspr = static_cast<float *>(gpu_pspr.data());
+        auto * d_pg = static_cast<float *>(gpu_pffn_g.data());
+        auto * d_pu = static_cast<float *>(gpu_pffn_u.data());
+        auto * d_pout = static_cast<float *>(gpu_pffn_out.data());
+        void * d_paq = gpu_paq.data();
+
+        const size_t kv_stride = n_head_kv * head_dim;
+        const size_t d_conv = l_cache - 1;
+        size_t last_m = 0;
+        double pt_attn = 0, pt_conv = 0, pt_route = 0, pt_moe_g = 0, pt_dense = 0, pt_lm = 0;
+        auto pmark = [&](double & acc, std::chrono::steady_clock::time_point t0) {
+            if (!prof) return;
+            gpu->synchronize();
+            acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        auto pnow = [&]() { return prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
+
+        for (size_t off = 0; off < n; off += max_chunk) {
+            const size_t m = std::min(max_chunk, n - off);
+            const size_t pos0 = st.pos;
+            last_m = m;
+
+            embed_rows(tokens + off, m);
+            gpu_px.upload(px.data(), m * n_embd * sizeof(float));
+
+            size_t attn_idx = 0;
+            const size_t hist_tok_stride = n_layer * d_conv * n_embd;
+            float * d_hist_ring = (all_logits_out && gpu_conv_ring.valid())
+                ? static_cast<float *>(gpu_conv_ring.data()) + off * hist_tok_stride
+                : nullptr;
+            auto gemm_auto = [&](uint32_t type, size_t rows, size_t cols,
+                                 float * d_out, const void * d_w, const float * d_in) {
+                if (m >= 16 || type == GGML_TYPE_GPU_Q4_K || type == GGML_TYPE_GPU_Q6_K) {
+                    gpu_gemm_f32(*gpu, type, m, rows, cols, d_out, d_w, d_in, gpu_pw_f16.data());
+                } else {
+                    gpu->quantize_q8_K_rows(d_in, d_paq, m, cols);
+                    gpu_gemm(*gpu, type, m, rows, cols, d_out, d_w, d_paq);
+                }
+            };
+            for (size_t il = 0; il < n_layer; ++il) {
+                const Layer & L = layers[il];
+                const GpuLayer & gl = gpu_layers[il];
+
+                gpu->rms_norm({d_px, static_cast<const float *>(gl.attn_norm.data()), d_pnorm, m, n_embd, eps});
+
+                if (L.attn) {
+                    const auto t0 = pnow();
+                    const size_t qw = n_head * head_dim;
+                    const size_t kw = kv_stride;
+                    if (gl.wqkv.valid() && (m >= 16 || gl.tq == GGML_TYPE_GPU_Q4_K || gl.tq == GGML_TYPE_GPU_Q6_K)) {
+                        gpu_gemm_f32(*gpu, gl.tq, m, qw + 2 * kw, n_embd, d_pg, gl.wqkv.data(), d_pnorm, gpu_pw_f16.data());
+                        gpu->split_qkv_rows(d_pg, d_pq, d_pk, d_pv, m, qw, kw);
+                    } else if (m >= 16 || gl.tq == GGML_TYPE_GPU_Q4_K || gl.tq == GGML_TYPE_GPU_Q6_K) {
+                        gpu_gemm_f32(*gpu, gl.tq, m, qw, n_embd, d_pq, gl.wq.data(), d_pnorm, gpu_pw_f16.data());
+                        gpu_gemm_f32(*gpu, gl.tk, m, kw, n_embd, d_pk, gl.wk.data(), d_pnorm, gpu_pw_f16.data());
+                        gpu_gemm_f32(*gpu, gl.tv, m, kw, n_embd, d_pv, gl.wv.data(), d_pnorm, gpu_pw_f16.data());
+                    } else {
+                        gpu->quantize_q8_K_rows(d_pnorm, d_paq, m, n_embd);
+                        gpu_gemm(*gpu, gl.tq, m, qw, n_embd, d_pq, gl.wq.data(), d_paq);
+                        gpu_gemm(*gpu, gl.tk, m, kw, n_embd, d_pk, gl.wk.data(), d_paq);
+                        gpu_gemm(*gpu, gl.tv, m, kw, n_embd, d_pv, gl.wv.data(), d_paq);
+                    }
+                    gpu->rms_norm({d_pq, static_cast<const float *>(gl.q_norm.data()), d_pq, m * n_head, head_dim, eps});
+                    gpu->rms_norm({d_pk, static_cast<const float *>(gl.k_norm.data()), d_pk, m * n_head_kv, head_dim, eps});
+                    gpu->rope_batch({d_pq, m, n_head, head_dim, pos0, rope_base, false});
+                    gpu->rope_batch({d_pk, m, n_head_kv, head_dim, pos0, rope_base, false});
+
+                    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+                    if (placement.resolved.kv == Device::Gpu) {
+                        const size_t elem_bytes = (cfg.gpu_kv_dtype == KvDtype::Int8) ? 1
+                                                : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4);
+                        const size_t kv_off = attn_idx * n_ctx * kv_stride * elem_bytes;
+                        void * dk_cache = static_cast<uint8_t *>(gpu_k_cache.data()) + kv_off;
+                        void * dv_cache = static_cast<uint8_t *>(gpu_v_cache.data()) + kv_off;
+                        void * dks = (cfg.gpu_kv_dtype == KvDtype::Int8)
+                            ? static_cast<uint16_t *>(gpu_k_scales.data()) + attn_idx * n_ctx * (kv_stride / 32)
+                            : nullptr;
+                        void * dvs = (cfg.gpu_kv_dtype == KvDtype::Int8)
+                            ? static_cast<uint16_t *>(gpu_v_scales.data()) + attn_idx * n_ctx * (kv_stride / 32)
+                            : nullptr;
+                        gpu->write_kv_batch({dk_cache, dv_cache, pos0, m, n_ctx, n_head_kv, head_dim,
+                                             d_pk, d_pv, cfg.gpu_kv_dtype, dks, dvs});
+                        gpu->attn_prefill({d_pq, dk_cache, dv_cache, pos0, m, n_ctx, n_head, n_head_kv,
+                                           head_dim, scale, d_pattn, cfg.gpu_kv_dtype, dks, dvs});
+                    } else {
+                        gpu_pq.download(pq.data(), m * qw * sizeof(float));
+                        gpu_pk.download(pk.data(), m * kw * sizeof(float));
+                        gpu_pv.download(pv.data(), m * kw * sizeof(float));
+                        float * kbase = k_cache.data() + il * n_ctx * kv_stride;
+                        float * vbase = v_cache.data() + il * n_ctx * kv_stride;
+                        for (size_t r = 0; r < m; ++r) {
+                            write_kv_head_major(kbase, vbase, pos0 + r, n_ctx, n_head_kv, head_dim,
+                                                pk.data() + r * kw, pv.data() + r * kw);
+                            AttnArgs a{};
+                            a.q = pq.data() + r * qw;
+                            a.k_cache = kbase;
+                            a.v_cache = vbase;
+                            a.n_kv = pos0 + r + 1;
+                            a.stride_pos = head_dim;
+                            a.stride_head = n_ctx * head_dim;
+                            a.n_heads = n_head;
+                            a.n_kv_heads = n_head_kv;
+                            a.head_dim = head_dim;
+                            a.scale = scale;
+                            a.out = pattn.data() + r * qw;
+                            attention_decode_grouped_mt(a, attn_scratch.data(), pool);
+                        }
+                        gpu_pattn.upload(pattn.data(), m * qw * sizeof(float));
+                    }
+                    gemm_auto(gl.to, n_embd, qw, d_pattn, gl.wo.data(), d_pattn);
+                    ++attn_idx;
+                    pmark(pt_attn, t0);
+                } else {
+                    const auto t0 = pnow();
+                    gemm_auto(gl.t_in, 3 * n_embd, n_embd, d_pbcx, gl.in_proj.data(), d_pnorm);
+                    auto * dhist = static_cast<float *>(gpu_conv_state.data()) + il * d_conv * n_embd;
+                    gpu->shortconv_prefill({d_pbcx, dhist, static_cast<const float *>(gl.conv.data()),
+                                            m, d_conv, n_embd, d_pspr, d_hist_ring, hist_tok_stride, il});
+                    gemm_auto(gl.t_out, n_embd, n_embd, d_pattn, gl.out_proj.data(), d_pspr);
+                    pmark(pt_conv, t0);
+                }
+
+                gpu->vec_add({d_px, d_pattn, m * n_embd});
+                gpu->rms_norm({d_px, static_cast<const float *>(gl.ffn_norm.data()), d_pnorm, m, n_embd, eps});
+
+                if (!L.moe) {
+                    const auto t0 = pnow();
+                    if (gl.w_gu.valid() && (m >= 16 || gl.tg == GGML_TYPE_GPU_Q4_K || gl.tg == GGML_TYPE_GPU_Q6_K)) {
+                        gpu_gemm_f32(*gpu, gl.tg, m, 2 * n_ff, n_embd, d_pg, gl.w_gu.data(), d_pnorm, gpu_pw_f16.data());
+                        gpu->silu_mul_strided(d_pg, d_pu, m, n_ff);
+                        gemm_auto(gl.td, n_embd, n_ff, d_pout, gl.down.data(), d_pu);
+                    } else if (m >= 16 || gl.tg == GGML_TYPE_GPU_Q4_K || gl.tg == GGML_TYPE_GPU_Q6_K) {
+                        gpu_gemm_f32(*gpu, gl.tg, m, n_ff, n_embd, d_pg, gl.gate.data(), d_pnorm, gpu_pw_f16.data());
+                        gpu_gemm_f32(*gpu, gl.tu, m, n_ff, n_embd, d_pu, gl.up.data(), d_pnorm, gpu_pw_f16.data());
+                        gpu->silu_mul({d_pg, d_pu, d_pg, m * n_ff});
+                        gemm_auto(gl.td, n_embd, n_ff, d_pout, gl.down.data(), d_pg);
+                    } else {
+                        gpu->quantize_q8_K_rows(d_pnorm, d_paq, m, n_embd);
+                        gpu_gemm(*gpu, gl.tg, m, n_ff, n_embd, d_pg, gl.gate.data(), d_paq);
+                        gpu_gemm(*gpu, gl.tu, m, n_ff, n_embd, d_pu, gl.up.data(), d_paq);
+                        gpu->silu_mul({d_pg, d_pu, d_pg, m * n_ff});
+                        gemm_auto(gl.td, n_embd, n_ff, d_pout, gl.down.data(), d_pg);
+                    }
+                    pmark(pt_dense, t0);
+                } else if (gl.all_exp_on_gpu && placement.resolved.router == Device::Gpu &&
+                           gpu->supports_device_moe()) {
+                    const auto t0 = pnow();
+                    const size_t nu = n_expert_used;
+                    const size_t total_pairs = m * nu;
+                    gpu->gemm_f32({m, n_expert, n_embd,
+                                   static_cast<float *>(gpu_pmoe_logits.data()),
+                                   gl.gate_inp.data(), d_pnorm});
+
+                    auto * d_offs = static_cast<uint32_t *>(gpu_pmoe_offsets.data());
+                    auto * d_cnts = static_cast<uint32_t *>(gpu_pmoe_counts.data());
+                    auto * d_head = static_cast<uint32_t *>(gpu_pmoe_head.data());
+                    gpu->moe_prefill_route({m, n_expert, nu, sigmoid_gate,
+                                            static_cast<const float *>(gpu_pmoe_logits.data()),
+                                            static_cast<const float *>(gl.exp_probs_b.data()),
+                                            static_cast<uint32_t *>(gpu_pmoe_tok.data()),
+                                            static_cast<uint32_t *>(gpu_pmoe_pair_idx.data()),
+                                            static_cast<float *>(gpu_pmoe_pair_w.data()),
+                                            d_offs, d_cnts, d_head});
+
+                    pmark(pt_route, t0);
+                    const auto t1 = pnow();
+
+                    auto * d_mg = static_cast<float *>(gpu_pmoe_g.data());
+                    auto * d_mu = static_cast<float *>(gpu_pmoe_u.data());
+                    auto * d_mdown = static_cast<float *>(gpu_pmoe_down.data());
+                    const auto * d_tok = static_cast<const uint32_t *>(gpu_pmoe_tok.data());
+
+                    const size_t max_cnt = m;
+                    if (m >= 16 || gl.t_ge == GGML_TYPE_GPU_Q4_K || gl.t_ge == GGML_TYPE_GPU_Q6_K) {
+                        if (m >= 16 && gl.t_ge == 12 && gl.t_ue == 12 && gl.t_de == 14) {
+                            void * d_mx_f16 = gpu_pw_f16.data();
+                            gpu->moe_gather_f16(d_pnorm, d_mx_f16, d_tok, total_pairs, n_embd);
+                            gpu->moe_prefill_gate_up_silu({gl.t_ge, n_expert, max_cnt, n_ff_exp, n_embd,
+                                                           d_mg,
+                                                           static_cast<const void * const *>(gl.exp_gate_ptrs.data()),
+                                                           static_cast<const void * const *>(gl.exp_up_ptrs.data()),
+                                                           d_mx_f16, d_tok, d_offs, d_cnts, true, true});
+                            gpu->moe_prefill_gemm({gl.t_de, n_expert, max_cnt, n_embd, n_ff_exp,
+                                                   d_mdown, static_cast<const void * const *>(gl.exp_down_ptrs.data()),
+                                                   d_mg, d_offs, d_cnts, false, true, nullptr});
+                        } else {
+                            if ((gl.t_ge == 12 && gl.t_ue == 12) ||
+                                (gl.t_ge == GGML_TYPE_GPU_Q4_K && gl.t_ue == GGML_TYPE_GPU_Q4_K)) {
+                                gpu->moe_prefill_gate_up_silu({gl.t_ge, n_expert, max_cnt, n_ff_exp, n_embd,
+                                                               d_mg,
+                                                               static_cast<const void * const *>(gl.exp_gate_ptrs.data()),
+                                                               static_cast<const void * const *>(gl.exp_up_ptrs.data()),
+                                                               d_pnorm, d_tok, d_offs, d_cnts});
+                            } else {
+                                gpu->moe_prefill_gemm({gl.t_ge, n_expert, max_cnt, n_ff_exp, n_embd,
+                                                       d_mg, static_cast<const void * const *>(gl.exp_gate_ptrs.data()),
+                                                       d_pnorm, d_offs, d_cnts, true, false, d_tok});
+                                gpu->moe_prefill_gemm({gl.t_ue, n_expert, max_cnt, n_ff_exp, n_embd,
+                                                       d_mu, static_cast<const void * const *>(gl.exp_up_ptrs.data()),
+                                                       d_pnorm, d_offs, d_cnts, true, false, d_tok});
+                                gpu->silu_mul({d_mg, d_mu, d_mg, total_pairs * n_ff_exp});
+                            }
+                            gpu->moe_prefill_gemm({gl.t_de, n_expert, max_cnt, n_embd, n_ff_exp,
+                                                   d_mdown, static_cast<const void * const *>(gl.exp_down_ptrs.data()),
+                                                   d_mg, d_offs, d_cnts, true, false, nullptr});
+                        }
+                    } else {
+                        auto * d_maq_in = static_cast<block_q8_K *>(gpu_pmoe_aq_in.data());
+                        auto * d_maq_d = static_cast<block_q8_K *>(gpu_pmoe_aq_d.data());
+                        gpu->quantize_q8_K_rows(d_pnorm, d_paq, m, n_embd);
+                        gpu->moe_gather_q8_K(d_paq, d_maq_in, d_tok, total_pairs, n_embd);
+                        gpu->moe_prefill_gemm({gl.t_ge, n_expert, max_cnt, n_ff_exp, n_embd,
+                                               d_mg, static_cast<const void * const *>(gl.exp_gate_ptrs.data()),
+                                               d_maq_in, d_offs, d_cnts});
+                        gpu->moe_prefill_gemm({gl.t_ue, n_expert, max_cnt, n_ff_exp, n_embd,
+                                               d_mu, static_cast<const void * const *>(gl.exp_up_ptrs.data()),
+                                               d_maq_in, d_offs, d_cnts});
+                        gpu->silu_mul({d_mg, d_mu, d_mg, total_pairs * n_ff_exp});
+                        gpu->quantize_q8_K_rows(d_mg, d_maq_d, total_pairs, n_ff_exp);
+                        gpu->moe_prefill_gemm({gl.t_de, n_expert, max_cnt, n_embd, n_ff_exp,
+                                               d_mdown, static_cast<const void * const *>(gl.exp_down_ptrs.data()),
+                                               d_maq_d, d_offs, d_cnts});
+                    }
+                    gpu->moe_scatter_add(d_mdown, d_pout,
+                                         static_cast<const uint32_t *>(gpu_pmoe_pair_idx.data()),
+                                         static_cast<const float *>(gpu_pmoe_pair_w.data()),
+                                         m, nu, n_embd);
+                    pmark(pt_moe_g, t1);
+                } else {
+                    gpu_pnorm.download(pnorm.data(), m * n_embd * sizeof(float));
+                    moe_ffn_rows(il, L, m);
+                    gpu_pffn_out.upload(pffn_out.data(), m * n_embd * sizeof(float));
+                }
+
+                gpu->vec_add({d_px, d_pout, m * n_embd});
+            }
+            st.pos += m;
+            if (all_logits_out) {
+                for (size_t r = 0; r < m; ++r) {
+                    gpu->rms_norm_q8_K(d_px + r * n_embd, static_cast<const float *>(gpu_out_norm.data()),
+                                       nullptr, gpu_aq.data(), n_embd, eps);
+                    gpu_gemv(*gpu, gpu_t_tok_embd, n_vocab, n_embd,
+                             static_cast<float *>(gpu_logits.data()), gpu_tok_embd.data(), gpu_aq.data());
+                    gpu_logits.download(all_logits_out + (off + r) * n_vocab, n_vocab * sizeof(float));
+                }
+            }
+        }
+
+        if (all_logits_out) {
+            gpu->synchronize();
+            return all_logits_out;
+        }
+        const auto t_lm0 = pnow();
+        const float * d_last = d_px + (last_m - 1) * n_embd;
+        gpu->rms_norm_q8_K(d_last, static_cast<const float *>(gpu_out_norm.data()),
+                           nullptr, gpu_aq.data(), n_embd, eps);
+        gpu_gemv(*gpu, gpu_t_tok_embd, n_vocab, n_embd,
+                 static_cast<float *>(gpu_logits.data()), gpu_tok_embd.data(), gpu_aq.data());
+        gpu_logits.download(logits.data(), n_vocab * sizeof(float));
+        gpu->synchronize();
+        if (prof) {
+            pt_lm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lm0).count();
+            const double sum = pt_attn + pt_conv + pt_route + pt_moe_g + pt_dense + pt_lm;
+            std::fprintf(stderr,
+                         "[prefill-prof] sum %.2f ms | moe_gemm %.2f (%.1f%%) | moe_route %.2f | conv %.2f | attn %.2f | dense %.2f | lm %.2f\n",
+                         sum, pt_moe_g, 100.0 * pt_moe_g / sum, pt_route, pt_conv, pt_attn, pt_dense, pt_lm);
+        }
+        return logits.data();
+    }
+
     const float * prefill(const uint32_t * tokens, size_t n, ModelState & st) {
+        if (placement.resolved.fixed == Device::Gpu) {
+            return prefill_gpu(tokens, n, st);
+        }
         if (n == 0) throw std::runtime_error("kata: empty prefill");
         if (st.pos + n > n_ctx) throw std::runtime_error("kata: context full");
         for (size_t done = 0; done < n; done += ubatch) {
@@ -1156,7 +1855,363 @@ struct Model::Impl {
         return logits.data();
     }
 
+    void run_gpu_layers(size_t pos, const size_t * d_pos, size_t expert_used_override = 0) {
+        const Backend * gpu = gpu_backend();
+        const bool gprof = prof && (d_pos == nullptr);
+        double gt_norm = 0, gt_attn = 0, gt_conv = 0, gt_dense = 0, gt_moe = 0, gt_lm = 0;
+        auto mark = [&](double & acc, std::chrono::steady_clock::time_point t0) {
+            if (gprof) {
+                gpu->synchronize();
+                acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+        };
+        auto now_if = [&]() {
+            return gprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        };
+        auto * dx = static_cast<float *>(gpu_x.data());
+        auto * dnorm = static_cast<float *>(gpu_norm_out.data());
+        auto * dq = static_cast<float *>(gpu_q.data());
+        auto * dk = static_cast<float *>(gpu_k.data());
+        auto * dv = static_cast<float *>(gpu_v.data());
+        auto * dattn = static_cast<float *>(gpu_attn_out.data());
+        auto * dbcx = static_cast<float *>(gpu_bcx.data());
+        auto * dspr = static_cast<float *>(gpu_spr_out.data());
+        auto * dgate = static_cast<float *>(gpu_ffn_gate.data());
+        auto * dup = static_cast<float *>(gpu_ffn_up.data());
+        auto * ddown = static_cast<float *>(gpu_ffn_down.data());
+        auto * dlogits = static_cast<float *>(gpu_logits.data());
+        void * daq = gpu_aq.data();
+
+        const size_t kv_stride = n_head_kv * head_dim;
+        const size_t d_conv = l_cache - 1;
+        size_t attn_idx = 0;
+
+        if (n_layer > 0) {
+            const auto t0 = now_if();
+            const bool need_norm0 = !dump_dir.empty();
+            gpu->rms_norm_q8_K(dx, static_cast<const float *>(gpu_layers[0].attn_norm.data()),
+                               need_norm0 ? dnorm : nullptr, daq, n_embd, eps);
+            mark(gt_norm, t0);
+        }
+
+        for (size_t il = 0; il < n_layer; ++il) {
+            const Layer & L = layers[il];
+            const GpuLayer & gl = gpu_layers[il];
+
+            if (pos == dump_pos && !dump_dir.empty()) {
+                gpu_norm_out.download(norm_out.data(), n_embd * sizeof(float));
+                dump(("norm" + std::to_string(il)).c_str(), norm_out.data(), n_embd);
+            }
+
+            if (L.attn) {
+                const auto t0 = now_if();
+                const size_t qw = n_head * head_dim;
+                const size_t kw = kv_stride;
+                gpu_gemv(*gpu, gl.tq, qw, n_embd, dq, gl.wq.data(), daq);
+                gpu_gemv(*gpu, gl.tk, kw, n_embd, dk, gl.wk.data(), daq);
+                gpu_gemv(*gpu, gl.tv, kw, n_embd, dv, gl.wv.data(), daq);
+                gpu->rms_norm({dq, static_cast<const float *>(gl.q_norm.data()), dq, n_head, head_dim, eps});
+                gpu->rms_norm({dk, static_cast<const float *>(gl.k_norm.data()), dk, n_head_kv, head_dim, eps});
+                gpu->rope({dq, n_head, head_dim, pos, rope_base, false, d_pos});
+                gpu->rope({dk, n_head_kv, head_dim, pos, rope_base, false, d_pos});
+
+                const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+                if (placement.resolved.kv == Device::Gpu) {
+                    const size_t elem_bytes = (cfg.gpu_kv_dtype == KvDtype::Int8) ? 1
+                                            : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4);
+                    const size_t kv_off = attn_idx * n_ctx * kv_stride * elem_bytes;
+                    void * dk_cache = static_cast<uint8_t *>(gpu_k_cache.data()) + kv_off;
+                    void * dv_cache = static_cast<uint8_t *>(gpu_v_cache.data()) + kv_off;
+                    void * dks = (cfg.gpu_kv_dtype == KvDtype::Int8)
+                        ? static_cast<uint16_t *>(gpu_k_scales.data()) + attn_idx * n_ctx * (kv_stride / 32)
+                        : nullptr;
+                    void * dvs = (cfg.gpu_kv_dtype == KvDtype::Int8)
+                        ? static_cast<uint16_t *>(gpu_v_scales.data()) + attn_idx * n_ctx * (kv_stride / 32)
+                        : nullptr;
+                    gpu->write_kv({dk_cache, dv_cache, pos, n_ctx, n_head_kv, head_dim,
+                                   dk, dv, d_pos, cfg.gpu_kv_dtype, dks, dvs});
+                    gpu->attn_decode({dq, dk_cache, dv_cache, pos + 1, n_ctx, n_head, n_head_kv,
+                                      head_dim, scale, dattn, d_pos, cfg.gpu_kv_dtype, dks, dvs});
+                } else {
+                    gpu_q.download(q.data(), qw * sizeof(float));
+                    gpu_k.download(k.data(), kw * sizeof(float));
+                    gpu_v.download(v.data(), kw * sizeof(float));
+                    float * kbase = k_cache.data() + il * n_ctx * kv_stride;
+                    float * vbase = v_cache.data() + il * n_ctx * kv_stride;
+                    write_kv_head_major(kbase, vbase, pos, n_ctx, n_head_kv, head_dim, k.data(), v.data());
+                    AttnArgs a{};
+                    a.q = q.data();
+                    a.k_cache = kbase;
+                    a.v_cache = vbase;
+                    a.n_kv = pos + 1;
+                    a.stride_pos = head_dim;
+                    a.stride_head = n_ctx * head_dim;
+                    a.n_heads = n_head;
+                    a.n_kv_heads = n_head_kv;
+                    a.head_dim = head_dim;
+                    a.scale = scale;
+                    a.out = attn_out.data();
+                    attention_decode_grouped_mt(a, attn_scratch.data(), pool);
+                    gpu_attn_out.upload(attn_out.data(), qw * sizeof(float));
+                }
+                gpu_mm(*gpu, gl.to, n_embd, qw, dattn, gl.wo.data(), dattn, daq);
+                ++attn_idx;
+                mark(gt_attn, t0);
+            } else {
+                const auto t0 = now_if();
+                gpu_gemv(*gpu, gl.t_in, 3 * n_embd, n_embd, dbcx, gl.in_proj.data(), daq);
+                auto * dhist = static_cast<float *>(gpu_conv_state.data()) + il * d_conv * n_embd;
+                gpu->shortconv_step({dbcx, dbcx + n_embd, dbcx + 2 * n_embd, dhist,
+                                     static_cast<const float *>(gl.conv.data()), d_conv, n_embd, dspr});
+                gpu_mm(*gpu, gl.t_out, n_embd, n_embd, dattn, gl.out_proj.data(), dspr, daq);
+                mark(gt_conv, t0);
+            }
+
+            if (pos == dump_pos && !dump_dir.empty()) {
+                gpu_attn_out.download(attn_out.data(), n_embd * sizeof(float));
+                dump(("mixer" + std::to_string(il)).c_str(), attn_out.data(), n_embd);
+            }
+            const bool need_ffn_f32 = !dump_dir.empty() || L.moe;
+            {
+                const auto t0 = now_if();
+                gpu->add_rms_norm_q8_K(dx, dattn, static_cast<const float *>(gl.ffn_norm.data()),
+                                       need_ffn_f32 ? dnorm : nullptr, daq, n_embd, eps);
+                mark(gt_norm, t0);
+            }
+
+            if (L.moe) {
+                const auto t0 = now_if();
+                if (gl.all_exp_on_gpu && placement.resolved.router == Device::Gpu &&
+                    gpu->supports_device_moe()) {
+                    const size_t nu_eff = expert_used_override ? expert_used_override : n_expert_used;
+                    gpu->moe_gpu_layer({
+                        n_expert, nu_eff, n_embd, n_ff_exp,
+                        gl.t_ge, gl.t_ue, gl.t_de, sigmoid_gate, false,
+                        static_cast<const float *>(gl.gate_inp.data()),
+                        static_cast<const float *>(gl.exp_probs_b.data()),
+                        static_cast<const void * const *>(gl.exp_gate_ptrs.data()),
+                        static_cast<const void * const *>(gl.exp_up_ptrs.data()),
+                        static_cast<const void * const *>(gl.exp_down_ptrs.data()),
+                        dnorm, ddown, daq,
+                        static_cast<float *>(gpu_moe_gu.data()),
+                        static_cast<float *>(gpu_moe_down.data()),
+                        gpu_moe_aq_down.data(),
+                        gpu_moe_scratch.data()
+                    });
+                } else if (placement.resolved.experts != Device::Gpu) {
+                    gpu_norm_out.download(norm_out.data(), n_embd * sizeof(float));
+                    moe_ffn(il, L, norm_out, ffn_down);
+                    gpu_ffn_down.upload(ffn_down.data(), n_embd * sizeof(float));
+                } else {
+                    float * logits_e = d_logits.data();
+                    bool downloaded_norm = false;
+                    if (placement.resolved.router == Device::Gpu) {
+                        auto * d_moe_l = static_cast<float *>(gpu_moe_logits.data());
+                        gpu->gemv_f32({n_expert, n_embd, d_moe_l,
+                                       static_cast<const float *>(gl.gate_inp.data()), dnorm});
+                        gpu_moe_logits.download(logits_e, n_expert * sizeof(float));
+                    } else {
+                        gpu_norm_out.download(norm_out.data(), n_embd * sizeof(float));
+                        downloaded_norm = true;
+                        gemv_f32(n_expert, n_embd, logits_e,
+                                 static_cast<const float *>(L.gate_inp), norm_out.data());
+                    }
+
+                    float * probs = d_probs.data();
+                    for (size_t e = 0; e < n_expert; ++e) {
+                        probs[e] = sigmoid_gate ? 1.0f / (1.0f + std::exp(-logits_e[e])) : logits_e[e];
+                    }
+                    const float * bias = static_cast<const float *>(L.exp_probs_b);
+                    auto * sel = d_sel.data();
+                    for (size_t e = 0; e < n_expert; ++e) {
+                        sel[e] = {probs[e] + bias[e], static_cast<uint32_t>(e)};
+                    }
+                    const size_t nu = n_expert_used;
+                    std::partial_sort(sel, sel + nu, sel + n_expert,
+                                      [](const auto & a, const auto & b) { return a.first > b.first; });
+
+                    float w_all[16];
+                    float wsum = 0.0f;
+                    for (size_t i = 0; i < nu; ++i) {
+                        w_all[i] = probs[sel[i].second];
+                        wsum += w_all[i];
+                    }
+                    if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
+
+                    uint32_t gpu_idx[16], cpu_idx[16];
+                    float gpu_w[16], cpu_w[16];
+                    size_t n_gpu = 0, n_cpu = 0;
+                    for (size_t i = 0; i < nu; ++i) {
+                        const uint32_t e = sel[i].second;
+                        if (gl.exp_on_gpu[e]) {
+                            gpu_idx[n_gpu] = e;
+                            gpu_w[n_gpu] = w_all[i] / wsum;
+                            ++n_gpu;
+                        } else {
+                            cpu_idx[n_cpu] = e;
+                            cpu_w[n_cpu] = w_all[i];
+                            ++n_cpu;
+                        }
+                    }
+
+                    if (n_gpu > 0) {
+                        gpu->quantize_q8_K(dnorm, daq, n_embd);
+                        auto * dgu_base = static_cast<float *>(gpu_moe_gu.data());
+                        auto * ddown_base = static_cast<float *>(gpu_moe_down.data());
+                        auto * daq_d_base = static_cast<block_q8_K *>(gpu_moe_aq_down.data());
+
+                        float * out_g[16], * out_u[16], * out_d[16];
+                        const void * w_g[16], * w_u[16], * w_d[16];
+                        const void * x_in[16], * x_d[16];
+                        for (size_t i = 0; i < n_gpu; ++i) {
+                            const uint32_t e = gpu_idx[i];
+                            out_g[i] = dgu_base + (2 * i) * n_ff_exp;
+                            out_u[i] = dgu_base + (2 * i + 1) * n_ff_exp;
+                            w_g[i] = gl.exp_gate_dev[e];
+                            w_u[i] = gl.exp_up_dev[e];
+                            x_in[i] = daq;
+                            out_d[i] = ddown_base + i * n_embd;
+                            w_d[i] = gl.exp_down_dev[e];
+                            x_d[i] = daq_d_base + i * (n_ff_exp / QK_K);
+                        }
+                        gpu_mm_ptrs(*gpu, gl.t_ge, n_gpu, n_ff_exp, n_embd, out_g, w_g, x_in);
+                        gpu_mm_ptrs(*gpu, gl.t_ue, n_gpu, n_ff_exp, n_embd, out_u, w_u, x_in);
+                        for (size_t i = 0; i < n_gpu; ++i) {
+                            gpu->silu_mul({out_g[i], out_u[i], out_g[i], n_ff_exp});
+                            gpu->quantize_q8_K(out_g[i], const_cast<void *>(x_d[i]), n_ff_exp);
+                        }
+                        gpu_mm_ptrs(*gpu, gl.t_de, n_gpu, n_embd, n_ff_exp, out_d, w_d, x_d);
+                        gpu->moe_weighted_sum({n_gpu, n_embd, out_d, gpu_w, ddown, false});
+                    }
+
+                    if (n_cpu > 0) {
+                        if (!downloaded_norm) {
+                            gpu_norm_out.download(norm_out.data(), n_embd * sizeof(float));
+                        }
+                        const size_t sb_g = n_ff_exp * n_embd / QK_K * ggml_type_size(L.t_ge);
+                        const size_t sb_u = n_ff_exp * n_embd / QK_K * ggml_type_size(L.t_ue);
+                        const size_t sb_d = n_embd * n_ff_exp / QK_K * ggml_type_size(L.t_de);
+                        const auto * bg = static_cast<const uint8_t *>(L.gate_exps);
+                        const auto * bu = static_cast<const uint8_t *>(L.up_exps);
+                        const auto * bd = static_cast<const uint8_t *>(L.down_exps);
+
+                        quantize_row_q8_K(norm_out.data(), aq.data(), n_embd);
+                        for (size_t i = 0; i < n_cpu; ++i) {
+                            const uint32_t e = cpu_idx[i];
+                            d_wgu[2 * i] = bg + e * sb_g;
+                            d_wgu[2 * i + 1] = bu + e * sb_u;
+                            d_xgu[2 * i] = d_xgu[2 * i + 1] = aq.data();
+                        }
+                        if (L.t_ge == L.t_ue) {
+                            mm_batch(L.t_ge, 2 * n_cpu, n_ff_exp, n_embd, d_gu.data(), d_wgu.data(), d_xgu.data());
+                        } else {
+                            for (size_t i = 0; i < n_cpu; ++i) {
+                                mm(L.t_ge, n_ff_exp, n_embd, d_gu.data() + 2 * i * n_ff_exp, d_wgu[2 * i], norm_out.data());
+                                mm(L.t_ue, n_ff_exp, n_embd, d_gu.data() + (2 * i + 1) * n_ff_exp, d_wgu[2 * i + 1], norm_out.data());
+                            }
+                        }
+                        const size_t aq_d_blk = n_ff_exp / QK_K;
+                        for (size_t i = 0; i < n_cpu; ++i) {
+                            float * g_out = d_gu.data() + 2 * i * n_ff_exp;
+                            const float * u_out = d_gu.data() + (2 * i + 1) * n_ff_exp;
+                            silu_mul(g_out, u_out, n_ff_exp);
+                            block_q8_K * aqd = d_aq_down.data() + i * aq_d_blk;
+                            quantize_row_q8_K(g_out, aqd, n_ff_exp);
+                            d_wd[i] = bd + cpu_idx[i] * sb_d;
+                            d_xd[i] = aqd;
+                        }
+                        mm_batch(L.t_de, n_cpu, n_embd, n_ff_exp, d_down.data(), d_wd.data(), d_xd.data());
+                        moe_accumulate(ffn_down.data(), d_down.data(), n_cpu, n_embd, cpu_w, wsum);
+                        if (n_gpu > 0) {
+                            gpu_spr_out.upload(ffn_down.data(), n_embd * sizeof(float));
+                            gpu->vec_add({ddown, dspr, n_embd});
+                        } else {
+                            gpu_ffn_down.upload(ffn_down.data(), n_embd * sizeof(float));
+                        }
+                    }
+                }
+                mark(gt_moe, t0);
+            } else {
+                const auto t0 = now_if();
+                gpu_gemv(*gpu, gl.tg, n_ff, n_embd, dgate, gl.gate.data(), daq);
+                gpu_gemv(*gpu, gl.tu, n_ff, n_embd, dup, gl.up.data(), daq);
+                gpu->silu_mul({dgate, dup, dgate, n_ff});
+                gpu_mm(*gpu, gl.td, n_embd, n_ff, ddown, gl.down.data(), dgate, daq);
+                mark(gt_dense, t0);
+            }
+
+            const float * next_w = (il + 1 < n_layer)
+                ? static_cast<const float *>(gpu_layers[il + 1].attn_norm.data())
+                : static_cast<const float *>(gpu_out_norm.data());
+            const bool need_next_f32 = (il + 1 < n_layer) && !dump_dir.empty();
+            {
+                const auto t0 = now_if();
+                gpu->add_rms_norm_q8_K(dx, ddown, next_w,
+                                       need_next_f32 ? dnorm : nullptr, daq, n_embd, eps);
+                mark(gt_norm, t0);
+            }
+            if (pos == dump_pos && !dump_dir.empty()) {
+                gpu_ffn_down.download(ffn_down.data(), n_embd * sizeof(float));
+                dump(("ffn" + std::to_string(il)).c_str(), ffn_down.data(), n_embd);
+                gpu_x.download(x.data(), n_embd * sizeof(float));
+                dump(("out" + std::to_string(il)).c_str(), x.data(), n_embd);
+            }
+        }
+
+        {
+            const auto t0 = now_if();
+            gpu_gemv(*gpu, gpu_t_tok_embd, n_vocab, n_embd, dlogits, gpu_tok_embd.data(), daq);
+            mark(gt_lm, t0);
+        }
+        if (gprof) {
+            const double sum = gt_norm + gt_attn + gt_conv + gt_dense + gt_moe + gt_lm;
+            std::fprintf(stderr,
+                         "[gpu-prof] total %6.2f ms | moe %6.2f (%4.1f%%) | conv %6.2f (%4.1f%%) | "
+                         "attn %5.2f (%4.1f%%) | norm %5.2f (%4.1f%%) | lm %5.2f (%4.1f%%) | dense %4.2f\n",
+                         sum, gt_moe, 100.0 * gt_moe / sum, gt_conv, 100.0 * gt_conv / sum,
+                         gt_attn, 100.0 * gt_attn / sum, gt_norm, 100.0 * gt_norm / sum,
+                         gt_lm, 100.0 * gt_lm / sum, gt_dense);
+        }
+    }
+
+    const float * forward_gpu(uint32_t token, ModelState & st, bool draft_top1 = false) {
+        if (st.pos >= n_ctx) throw std::runtime_error("kata: context full");
+        const Backend * gpu = gpu_backend();
+        if (!gpu) throw std::runtime_error("kata: GPU forward requested without GPU backend");
+
+        const size_t pos = st.pos;
+        embed(token);
+        gpu_x.upload(x.data(), n_embd * sizeof(float));
+
+        const bool use_graph = (placement.resolved.fixed == Device::Gpu &&
+                                placement.resolved.kv == Device::Gpu &&
+                                placement.resolved.router == Device::Gpu &&
+                                all_moe_on_gpu && dump_dir.empty() && !prof &&
+                                gpu->supports_graph());
+        if (use_graph) {
+            gpu_pos.upload(&pos, sizeof(size_t));
+            DeviceGraph & g = draft_top1 ? gpu_graph_draft : gpu_graph;
+            const size_t nu_ov = draft_top1 ? 2 : 0;
+            if (!g.valid()) {
+                g = gpu->capture_graph([&]() {
+                    run_gpu_layers(pos, static_cast<const size_t *>(gpu_pos.data()), nu_ov);
+                });
+            }
+            gpu->launch_graph(g);
+        } else {
+            run_gpu_layers(pos, nullptr, draft_top1 ? 1 : 0);
+        }
+
+        gpu_logits.download(logits.data(), n_vocab * sizeof(float));
+        gpu->synchronize();
+        st.pos = pos + 1;
+        return logits.data();
+    }
+
     const float * forward(uint32_t token, ModelState & st) {
+        if (placement.resolved.fixed == Device::Gpu) {
+            return forward_gpu(token, st);
+        }
         if (st.pos >= n_ctx) throw std::runtime_error("kata: context full");
         // One record slot per MoE layer, appended as a zero row per step so a
         // partially-built step can still be identified and dropped.
@@ -1324,7 +2379,52 @@ void Model::load(const std::string & path, size_t n_ctx) {
     m.dump_dir = m.cfg.dump_dir;
     m.prof = m.cfg.profile;
     m.router_log = m.cfg.router_log;
+
+    // Compute exact byte footprint from GGUF tensor sizes and resolve placement
+    // loudly (ADR 0002 rule 2) before allocating caches.
+    ModelMemoryProfile mem_prof;
+    mem_prof.n_ctx = m.n_ctx;
+    mem_prof.n_moe_layers = m.n_moe_layer;
+    mem_prof.n_experts_per_layer = m.n_expert;
+    size_t n_attn_layers = 0;
+    for (const Layer & L : m.layers) {
+        if (L.attn) ++n_attn_layers;
+    }
+    const Backend * gpu_kv = gpu_backend();
+    const size_t kv_elem = (gpu_kv && m.cfg.gpu_kv_dtype == KvDtype::Int8) ? 1
+                         : ((gpu_kv && m.cfg.gpu_kv_dtype == KvDtype::Fp16) ? 2 : sizeof(float));
+    const size_t kv_scale_per_tok = (gpu_kv && m.cfg.gpu_kv_dtype == KvDtype::Int8)
+        ? (m.n_head_kv * m.head_dim / 32) * sizeof(uint16_t) : 0;
+    mem_prof.kv_bytes_per_token = n_attn_layers * 2 * (m.n_head_kv * m.head_dim * kv_elem + kv_scale_per_tok);
+    {
+        const size_t prefill_cap = std::min<size_t>(std::max<size_t>(m.ubatch ? m.ubatch : 512, 1), 512);
+        const size_t conv_bytes = m.n_layer * (m.l_cache > 1 ? m.l_cache - 1 : 0) * m.n_embd * sizeof(float);
+        const size_t decode_scratch = 16ULL * 1024 * 1024;
+        const size_t prefill_fixed = prefill_cap * (m.n_embd * 8 + m.n_head * m.head_dim * 2 +
+                                                    2 * m.n_head_kv * m.head_dim + 2 * m.n_ff) * sizeof(float);
+        const size_t prefill_moe = (m.n_moe_layer > 0)
+            ? prefill_cap * m.n_expert_used * (m.n_ff_exp * 2 + m.n_embd * 2) * sizeof(float)
+            : 0;
+        mem_prof.scratch_bytes = conv_bytes + decode_scratch + prefill_fixed + prefill_moe;
+    }
+    const Backend * gpu = gpu_backend();
+    for (const GgufTensor & t : f.tensors()) {
+        const size_t t_bytes = gpu ? m.repacked_type_bytes(*gpu, t.type, t.n_bytes) : t.n_bytes;
+        const bool is_exp = t.name.find("ffn_gate_exps.weight") != std::string::npos ||
+                            t.name.find("ffn_up_exps.weight") != std::string::npos ||
+                            t.name.find("ffn_down_exps.weight") != std::string::npos;
+        if (is_exp) {
+            if (m.n_expert > 0) mem_prof.expert_bytes += t_bytes / m.n_expert;
+        } else {
+            mem_prof.fixed_bytes += t_bytes;
+        }
+    }
+    if (m.n_moe_layer > 0) mem_prof.expert_bytes /= m.n_moe_layer;
+    const DeviceCaps caps = gpu ? gpu->device_caps() : DeviceCaps{};
+    m.placement = resolve_placement(m.cfg.placement, mem_prof, caps);
+
     m.alloc();
+    m.alloc_gpu();
     n_vocab_ = m.n_vocab;
     n_embd_ = m.n_embd;
     n_layer_ = m.n_layer;
@@ -1338,9 +2438,13 @@ void Model::reset() {
     std::fill(m.v_q.begin(), m.v_q.end(), 0);
     std::fill(m.v_scale.begin(), m.v_scale.end(), 0);
     std::fill(m.conv_state.begin(), m.conv_state.end(), 0.0f);
+    if (m.gpu_k_cache.valid()) m.gpu_k_cache.zero();
+    if (m.gpu_v_cache.valid()) m.gpu_v_cache.zero();
+    if (m.gpu_conv_state.valid()) m.gpu_conv_state.zero();
 }
 
 const float * Model::forward(uint32_t token, ModelState & st) { return p_->forward(token, st); }
+std::string Model::placement_summary() const { return p_->placement.describe(); }
 
 void Model::heatmap_start() {
     Impl & m = *p_;
@@ -1465,6 +2569,85 @@ void Model::truncate(ModelState & st, size_t pos) {
         throw std::runtime_error("kata: truncate outside the last chunk is unsupported");
     }
     st.pos = pos;
+}
+
+const float * Model::speculative_step(uint32_t last_token, ModelState & st, size_t k_draft,
+                                      std::vector<uint32_t> & accepted_out,
+                                      size_t * drafted_total,
+                                      size_t * accepted_drafts) {
+    Impl & m = *p_;
+    auto argmax_fn = [&](const float * lp) -> uint32_t {
+        size_t best = 0;
+        for (size_t v = 1; v < m.n_vocab; ++v) {
+            if (lp[v] > lp[best]) best = v;
+        }
+        return static_cast<uint32_t>(best);
+    };
+
+    const Backend * gpu = gpu_backend();
+    const bool can_gpu_spec = (m.placement.resolved.fixed == Device::Gpu &&
+                               m.placement.resolved.kv == Device::Gpu &&
+                               m.placement.resolved.router == Device::Gpu &&
+                               m.all_moe_on_gpu && gpu && k_draft > 0 &&
+                               st.pos + k_draft + 1 <= m.n_ctx);
+    if (!can_gpu_spec) {
+        const float * lp = forward(last_token, st);
+        accepted_out.push_back(argmax_fn(lp));
+        return lp;
+    }
+
+    const size_t pos0 = st.pos;
+    const size_t conv_bytes = m.n_layer * (m.l_cache - 1) * m.n_embd * sizeof(float);
+    gpu->copy_d2d(m.gpu_conv_snap.data(), m.gpu_conv_state.data(), conv_bytes);
+
+    std::vector<uint32_t> drafts(k_draft);
+    uint32_t cur = last_token;
+    for (size_t d = 0; d < k_draft; ++d) {
+        const float * dl = m.forward_gpu(cur, st, true);
+        cur = argmax_fn(dl);
+        drafts[d] = cur;
+    }
+    if (drafted_total) *drafted_total += k_draft;
+
+    // Rewind conv state & pos for batched top-4 verification.
+    gpu->copy_d2d(m.gpu_conv_state.data(), m.gpu_conv_snap.data(), conv_bytes);
+    st.pos = pos0;
+
+    const size_t b = k_draft + 1;
+    if (m.gpu_conv_ring_cap < b) {
+        m.gpu_conv_ring = gpu->alloc_buffer(b * conv_bytes);
+        m.gpu_conv_ring_cap = b;
+    }
+
+    std::vector<uint32_t> verify_toks(b);
+    verify_toks[0] = last_token;
+    for (size_t d = 0; d < k_draft; ++d) verify_toks[1 + d] = drafts[d];
+
+    std::vector<float> verify_logits(b * m.n_vocab);
+    prefill_logits(verify_toks.data(), b, st, verify_logits.data());
+
+    size_t acc = 0;
+    for (size_t i = 0; i <= k_draft; ++i) {
+        const uint32_t target = argmax_fn(verify_logits.data() + i * m.n_vocab);
+        accepted_out.push_back(target);
+        if (i == k_draft || target != drafts[i]) {
+            acc = i;
+            break;
+        }
+        acc = i + 1;
+    }
+    if (accepted_drafts) *accepted_drafts += acc;
+
+    if (acc < k_draft) {
+        gpu->copy_d2d(m.gpu_conv_state.data(),
+                      static_cast<const char *>(m.gpu_conv_ring.data()) + acc * conv_bytes,
+                      conv_bytes);
+        gpu->synchronize();
+        st.pos = pos0 + acc + 1;
+    }
+
+    std::memcpy(m.logits.data(), verify_logits.data() + acc * m.n_vocab, m.n_vocab * sizeof(float));
+    return m.logits.data();
 }
 
 } // namespace kata

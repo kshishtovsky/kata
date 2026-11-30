@@ -14,12 +14,14 @@
 #include "kata/model.h"
 #include "kata/sampler.h"
 
-int main(int argc, char ** argv) {
+int main(int argc, char ** argv) try {
     if (argc < 3) {
         std::fprintf(stderr, "usage: kata_run <model.gguf> <tok,tok,...> [--n-ctx N] [--dump F]\n"
                              "       kata_run <model.gguf> --tokens-file F [--n-ctx N]\n"
                              "execution: --threads N --ubatch N --kv-int8 POS --spin US\n"
-                             "           --profile --router-log\n");
+                             "           --profile --router-log\n"
+                             "placement: --gpu-auto --vram-mb N --gpu-fixed --gpu-kv\n"
+                             "           --gpu-experts N --gpu-experts-pct P --gpu-router\n");
         return 2;
     }
     std::string model = argv[1];
@@ -36,6 +38,7 @@ int main(int argc, char ** argv) {
     size_t n_ctx = 64;
     size_t greedy = 0;   // argmax decode in the old sense: is set by --greedy N
     size_t gen = 0;
+    size_t spec_k = 0;
     const char * dump = nullptr;
     bool serial = false;   // decode the prompt one token at a time (the old path)
 
@@ -75,6 +78,25 @@ int main(int argc, char ** argv) {
         else if (!std::strcmp(argv[i], "--spin")) xcfg.spin_us = (unsigned)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--profile")) xcfg.profile = true;
         else if (!std::strcmp(argv[i], "--router-log")) xcfg.router_log = true;
+        else if (!std::strcmp(argv[i], "--gpu-auto")) xcfg.placement.auto_place = true;
+        else if (!std::strcmp(argv[i], "--vram-mb")) xcfg.placement.vram_budget_bytes = std::strtoull(argv[++i], nullptr, 10) * 1024ULL * 1024ULL;
+        else if (!std::strcmp(argv[i], "--gpu-fixed")) xcfg.placement.fixed = kata::Device::Gpu;
+        else if (!std::strcmp(argv[i], "--gpu-kv")) xcfg.placement.kv = kata::Device::Gpu;
+        else if (!std::strcmp(argv[i], "--gpu-experts")) {
+            xcfg.placement.experts = kata::Device::Gpu;
+            xcfg.placement.experts_on_gpu = std::strtoul(argv[++i], nullptr, 10);
+        } else if (!std::strcmp(argv[i], "--gpu-experts-pct")) {
+            xcfg.placement.experts = kata::Device::Gpu;
+            xcfg.placement.gpu_experts_pct = std::strtod(argv[++i], nullptr);
+        } else if (!std::strcmp(argv[i], "--gpu-router")) xcfg.placement.router = kata::Device::Gpu;
+        else if (!std::strcmp(argv[i], "--kv-type")) {
+            const char * kt = argv[++i];
+            if (!std::strcmp(kt, "int8")) xcfg.gpu_kv_dtype = kata::KvDtype::Int8;
+            else if (!std::strcmp(kt, "fp16")) xcfg.gpu_kv_dtype = kata::KvDtype::Fp16;
+            else if (!std::strcmp(kt, "fp32")) xcfg.gpu_kv_dtype = kata::KvDtype::Fp32;
+            else { std::fprintf(stderr, "error: unknown --kv-type %s (use int8|fp16|fp32)\n", kt); return 2; }
+        }
+        else if (!std::strcmp(argv[i], "--spec")) spec_k = std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--tokens-file")) {
             FILE * f = std::fopen(argv[++i], "rb");
             if (!f) { std::perror("tokens-file"); return 2; }
@@ -97,6 +119,7 @@ int main(int argc, char ** argv) {
     kata::Model m(xcfg);
     m.load(model, n_ctx);
     std::fprintf(stderr, "config: %s\n", kata::describe(kata::resolve_config(xcfg)).c_str());
+    std::fprintf(stderr, "placement: %s\n", m.placement_summary().c_str());
     std::fprintf(stderr, "loaded: n_vocab=%zu n_embd=%zu n_layer=%zu\n", m.n_vocab(), m.n_embd(), m.n_layer());
 
     kata::ModelState st;
@@ -117,15 +140,42 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "prefill %zu tok in %.2f ms = %.1f tok/s\n",
                      toks.size(), prefill_ms, 1000.0 * toks.size() / prefill_ms);
     double gen_ms = 0.0;
+    size_t actual_gen = 0;
+    size_t spec_drafted = 0, spec_accepted = 0;
     if (gen) {
         const auto g0 = std::chrono::steady_clock::now();
-        for (size_t i = 0; i < gen; ++i) {
-            const uint32_t t = smp.sample(logits, m.n_vocab(), history);
-            if (t == eos || t == 124895) { std::printf("<eog:%u> ", t); std::fflush(stdout); break; }
-            std::printf("%u ", t);
+        if (spec_k > 0 && cfg.temp == 0.0f) {
+            uint32_t first_tok = smp.sample(logits, m.n_vocab(), history);
+            while (actual_gen < gen) {
+                if (first_tok == eos || first_tok == 124895) { std::printf("<eog:%u> ", first_tok); std::fflush(stdout); break; }
+                std::printf("%u ", first_tok);
+                history.push_back(first_tok);
+                ++actual_gen;
+                if (actual_gen >= gen) break;
+                std::vector<uint32_t> acc;
+                logits = m.speculative_step(first_tok, st, std::min(spec_k, gen - actual_gen),
+                                            acc, &spec_drafted, &spec_accepted);
+                for (size_t j = 0; j + 1 < acc.size() && actual_gen < gen; ++j) {
+                    const uint32_t t = acc[j];
+                    if (t == eos || t == 124895) { std::printf("<eog:%u> ", t); first_tok = eos; break; }
+                    std::printf("%u ", t);
+                    history.push_back(t);
+                    ++actual_gen;
+                }
+                if (first_tok == eos || actual_gen >= gen) break;
+                first_tok = acc.back();
+            }
             std::fflush(stdout);
-            history.push_back(t);
-            logits = m.forward(t, st);
+        } else {
+            for (size_t i = 0; i < gen; ++i) {
+                const uint32_t t = smp.sample(logits, m.n_vocab(), history);
+                if (t == eos || t == 124895) { std::printf("<eog:%u> ", t); std::fflush(stdout); break; }
+                std::printf("%u ", t);
+                std::fflush(stdout);
+                history.push_back(t);
+                logits = m.forward(t, st);
+                ++actual_gen;
+            }
         }
         gen_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g0).count();
         std::printf("\n");
@@ -154,7 +204,17 @@ int main(int argc, char ** argv) {
     size_t best = 0;
     for (size_t i = 1; i < m.n_vocab(); ++i) if (logits[i] > logits[best]) best = i;
     std::printf("argmax=%zu logit=%.5f  prefilled %zu tokens\n", best, logits[best], toks.size());
-    if (gen || greedy) std::printf("generated %zu tokens in %.2f ms = %.2f ms/token, %.2f tok/s\n",
-                         gen ? gen : greedy, gen_ms, gen_ms / (gen ? gen : greedy), (gen ? gen : greedy) * 1000.0 / gen_ms);
+    if (gen || greedy) {
+        const size_t n_tok_gen = gen ? actual_gen : greedy;
+        std::printf("generated %zu tokens in %.2f ms = %.2f ms/token, %.2f tok/s\n",
+                    n_tok_gen, gen_ms, gen_ms / n_tok_gen, n_tok_gen * 1000.0 / gen_ms);
+        if (spec_drafted > 0) {
+            std::printf("[spec] drafted %zu, accepted %zu (%.1f%%)\n",
+                        spec_drafted, spec_accepted, 100.0 * spec_accepted / spec_drafted);
+        }
+    }
     return 0;
+} catch (const std::exception & e) {
+    std::fprintf(stderr, "error: %s\n", e.what());
+    return 1;
 }

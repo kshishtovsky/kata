@@ -48,6 +48,14 @@ public:
     // silently corrupts the continuation.
     void truncate(ModelState & st, size_t pos);
 
+    // Self-speculative MoE decoding (EXP-0100): drafts up to `k_draft` tokens
+    // using top-1 expert per layer, then verifies `[last_token, drafts...]` in
+    // one batched top-4 pass. Appends accepted tokens (1..k_draft+1) to `accepted_out`.
+    const float * speculative_step(uint32_t last_token, ModelState & st, size_t k_draft,
+                                   std::vector<uint32_t> & accepted_out,
+                                   size_t * drafted_total = nullptr,
+                                   size_t * accepted_drafts = nullptr);
+
     // Teacher-forced negative log-likelihood over tokens[1 .. n-1], each chunk
     // of n_ctx tokens scored in a fresh context (the llama.cpp perplexity
     // convention, so the two are comparable). Returns the mean of
@@ -78,6 +86,7 @@ public:
     void routing_record_start();
     std::vector<TokenRouting> routing_record_take();
     size_t n_moe_layer_count() const { return n_moe_layer_; }
+    std::string placement_summary() const;
 
 private:
     struct Impl;

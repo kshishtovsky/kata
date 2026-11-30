@@ -1,9 +1,14 @@
 #include "kata/gguf.h"
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <cstring>
 #include <stdexcept>
@@ -191,10 +196,32 @@ const char * ggml_type_name(uint32_t type) {
 }
 
 GgufFile::~GgufFile() {
+#ifdef _WIN32
+    if (map_) UnmapViewOfFile(map_);
+#else
     if (map_) munmap(map_, size_);
+#endif
 }
 
 void GgufFile::open(const std::string & path) {
+#ifdef _WIN32
+    HANDLE fh = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) throw std::runtime_error("gguf: cannot open " + path);
+
+    LARGE_INTEGER fsize {};
+    if (!GetFileSizeEx(fh, &fsize)) {
+        CloseHandle(fh);
+        throw std::runtime_error("gguf: GetFileSizeEx failed");
+    }
+    size_ = static_cast<size_t>(fsize.QuadPart);
+    HANDLE mh = CreateFileMappingA(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    CloseHandle(fh);
+    if (!mh) throw std::runtime_error("gguf: CreateFileMappingA failed");
+    map_ = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(mh);
+    if (!map_) throw std::runtime_error("gguf: MapViewOfFile failed");
+#else
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) throw std::runtime_error("gguf: cannot open " + path);
 
@@ -204,6 +231,7 @@ void GgufFile::open(const std::string & path) {
     map_ = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
     ::close(fd);
     if (map_ == MAP_FAILED) { map_ = nullptr; throw std::runtime_error("gguf: mmap failed"); }
+#endif
 
     Reader r{(const uint8_t *)map_, (const uint8_t *)map_ + size_};
 

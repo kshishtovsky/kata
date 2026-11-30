@@ -1,0 +1,102 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+#include <cstddef>
+
+#include "kata/backend.h"
+
+namespace kata::hip_kernels {
+
+void rms_norm(hipStream_t stream, const float * x, const float * w, float * out,
+              size_t rows, size_t cols, float eps);
+
+void rope(hipStream_t stream, float * x, size_t n_heads, size_t head_dim,
+          size_t pos, float theta_base, bool interleaved, const size_t * d_pos = nullptr);
+
+void silu_mul(hipStream_t stream, const float * gate, const float * up,
+              float * out, size_t n);
+
+void vec_add(hipStream_t stream, float * dst, const float * src, size_t n);
+
+void quantize_q8_K(hipStream_t stream, const float * src, void * dst_q8_K, size_t cols);
+
+void rms_norm_q8_K(hipStream_t stream, const float * x, const float * w,
+                   float * out_f32, void * out_q8_K, size_t cols, float eps);
+void add_rms_norm_q8_K(hipStream_t stream, float * x_inout, const float * add_src, const float * w,
+                       float * out_f32, void * out_q8_K, size_t cols, float eps);
+
+void shortconv_step(hipStream_t stream, const float * b, const float * c, const float * x,
+                    float * hist, const float * kern, size_t d_conv, size_t nc, float * out);
+
+void write_kv(hipStream_t stream, void * k_cache, void * v_cache, size_t pos, size_t n_ctx,
+              size_t n_kv_heads, size_t head_dim, const float * src_k, const float * src_v,
+              const size_t * d_pos = nullptr, kata::KvDtype kv_dtype = kata::KvDtype::Fp32,
+              void * k_scales = nullptr, void * v_scales = nullptr);
+
+void attn_decode(hipStream_t stream, const float * q, const void * k_cache,
+                 const void * v_cache, size_t n_kv, size_t n_ctx, size_t n_heads,
+                 size_t n_kv_heads, size_t head_dim, float scale, float * out,
+                 const size_t * d_pos = nullptr, float * split_scratch = nullptr,
+                 kata::KvDtype kv_dtype = kata::KvDtype::Fp32,
+                 const void * k_scales = nullptr, const void * v_scales = nullptr);
+
+void gemv_f32(hipStream_t stream, size_t rows, size_t cols, float * out,
+              const float * w, const float * x);
+
+void moe_weighted_sum(hipStream_t stream, size_t count, size_t cols,
+                      const float * const * src_ptrs, const float * weights,
+                      float * dst, bool add_to_dst);
+
+void moe_gpu_layer(hipStream_t stream, const kata::MoeGpuLayerArgs & a);
+
+void quantize_q8_K_rows(hipStream_t stream, const float * src, void * dst_q8_K,
+                        size_t m, size_t cols);
+
+void gemm_q4_K_q8_K(hipStream_t stream, const kata::GemmArgs & a);
+void gemm_q6_K_q8_K(hipStream_t stream, const kata::GemmArgs & a);
+void gemm_q4_K_f32(hipStream_t stream, const kata::GemmArgs & a);
+void gemm_q6_K_f32(hipStream_t stream, const kata::GemmArgs & a);
+void gemm_gpu_q4_K_f32(hipStream_t stream, const kata::GemmArgs & a);
+void gemm_gpu_q6_K_f32(hipStream_t stream, const kata::GemmArgs & a);
+void dequant_q4_K_f16(hipStream_t stream, const void * w, void * out_f16, size_t rows, size_t cols);
+void dequant_q6_K_f16(hipStream_t stream, const void * w, void * out_f16, size_t rows, size_t cols);
+void float_to_f16(hipStream_t stream, const float * src, void * dst_f16, size_t n);
+void split_qkv_rows(hipStream_t stream, const float * qkv, float * q, float * k, float * v,
+                    size_t m, size_t qw, size_t kw);
+void silu_mul_strided(hipStream_t stream, const float * gu, float * out, size_t m, size_t n_ff);
+void moe_prefill_route(hipStream_t stream, const kata::MoePrefillRouteArgs & a);
+void moe_prefill_gemm(hipStream_t stream, const kata::MoePrefillGemmArgs & a);
+void moe_prefill_gate_up_silu(hipStream_t stream, const kata::MoePrefillGateUpArgs & a);
+void gemm_f32(hipStream_t stream, const kata::GemmArgs & a);
+void moe_gather_q8_K(hipStream_t stream, const void * src_q8_K, void * dst_q8_K,
+                     const uint32_t * d_tok_idx, size_t n_pairs, size_t cols);
+void moe_gather_f16(hipStream_t stream, const float * src, void * dst_f16,
+                    const uint32_t * d_tok_idx, size_t n_pairs, size_t cols);
+void moe_scatter_add(hipStream_t stream, const float * src_down, float * dst,
+                     const uint32_t * d_tok_pair_idx, const float * d_tok_pair_w,
+                     size_t m, size_t nu, size_t cols);
+void rope_batch(hipStream_t stream, const kata::RopeBatchArgs & a);
+void write_kv_batch(hipStream_t stream, const kata::WriteKvBatchArgs & a);
+void attn_prefill(hipStream_t stream, const kata::AttnPrefillArgs & a);
+void shortconv_prefill(hipStream_t stream, const kata::ShortconvPrefillArgs & a);
+
+struct GemvPtrBatch16 {
+    float * out[16];
+    const void * w[16];
+    const void * x[16];
+};
+
+void gemv_q4_K_q8_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t cols,
+                         const GemvPtrBatch16 & batch);
+
+void gemv_q6_K_q8_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t cols,
+                         const GemvPtrBatch16 & batch);
+
+void repack_q4_K(hipStream_t stream, const void * src, void * dst, size_t n_blocks);
+void repack_q6_K(hipStream_t stream, const void * src, void * dst, size_t n_blocks);
+void gemv_gpu_q4_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t cols,
+                        const GemvPtrBatch16 & batch);
+void gemv_gpu_q6_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t cols,
+                        const GemvPtrBatch16 & batch);
+
+} // namespace kata::hip_kernels

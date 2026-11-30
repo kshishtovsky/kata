@@ -1,0 +1,553 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include "kata/backend.h"
+#include "kata/quant.h"
+
+namespace {
+
+TEST(HipKernels, RmsNormAndRopeMatchCpu) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const kata::Backend & cpu = kata::cpu_backend();
+
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+
+    const size_t rows = 4, cols = 2048;
+    std::vector<float> x(rows * cols), w(cols), want(rows * cols), got(rows * cols);
+    for (float & v : x) v = dist(rng);
+    for (float & v : w) v = dist(rng);
+
+    cpu.rms_norm({x.data(), w.data(), want.data(), rows, cols, 1e-5f});
+
+    auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
+    auto dw = gpu->alloc_buffer(w.size() * sizeof(float));
+    auto dout = gpu->alloc_buffer(got.size() * sizeof(float));
+    dx.upload(x.data(), x.size() * sizeof(float));
+    dw.upload(w.data(), w.size() * sizeof(float));
+    gpu->rms_norm({static_cast<const float *>(dx.data()),
+                   static_cast<const float *>(dw.data()),
+                   static_cast<float *>(dout.data()), rows, cols, 1e-5f});
+    gpu->synchronize();
+    dout.download(got.data(), got.size() * sizeof(float));
+
+    for (size_t i = 0; i < got.size(); ++i) {
+        EXPECT_NEAR(got[i], want[i], 1e-5f);
+    }
+
+    // RoPE (non-interleaved neox layout, LFM2.5)
+    const size_t n_heads = 32, head_dim = 64, pos = 17;
+    std::vector<float> rx(n_heads * head_dim);
+    for (float & v : rx) v = dist(rng);
+    std::vector<float> rwant = rx, rgot(rx.size());
+    cpu.rope({rwant.data(), n_heads, head_dim, pos, 1e7f, false});
+
+    auto drx = gpu->alloc_buffer(rx.size() * sizeof(float));
+    drx.upload(rx.data(), rx.size() * sizeof(float));
+    gpu->rope({static_cast<float *>(drx.data()), n_heads, head_dim, pos, 1e7f, false});
+    gpu->synchronize();
+    drx.download(rgot.data(), rgot.size() * sizeof(float));
+
+    for (size_t i = 0; i < rgot.size(); ++i) {
+        EXPECT_NEAR(rgot[i], rwant[i], 1e-5f);
+    }
+}
+
+TEST(HipKernels, SiluMulAndVecAddMatchCpu) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const kata::Backend & cpu = kata::cpu_backend();
+
+    const size_t n = 1536;
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+    std::vector<float> gate(n), up(n), want(n), got(n);
+    for (size_t i = 0; i < n; ++i) {
+        gate[i] = dist(rng);
+        up[i] = dist(rng);
+    }
+
+    cpu.silu_mul({gate.data(), up.data(), want.data(), n});
+    auto dgate = gpu->alloc_buffer(n * sizeof(float));
+    auto dup = gpu->alloc_buffer(n * sizeof(float));
+    auto dout = gpu->alloc_buffer(n * sizeof(float));
+    dgate.upload(gate.data(), n * sizeof(float));
+    dup.upload(up.data(), n * sizeof(float));
+    gpu->silu_mul({static_cast<const float *>(dgate.data()),
+                   static_cast<const float *>(dup.data()),
+                   static_cast<float *>(dout.data()), n});
+    gpu->synchronize();
+    dout.download(got.data(), n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) EXPECT_NEAR(got[i], want[i], 1e-5f);
+
+    cpu.vec_add({want.data(), up.data(), n});
+    gpu->vec_add({static_cast<float *>(dout.data()),
+                  static_cast<const float *>(dup.data()), n});
+    gpu->synchronize();
+    dout.download(got.data(), n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) EXPECT_NEAR(got[i], want[i], 1e-5f);
+}
+
+TEST(HipKernels, GemvQ4KAndQ6KPtrsMatchCpu) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const kata::Backend & cpu = kata::cpu_backend();
+
+    const size_t rows = 64, cols = 2048;
+    const size_t nb = cols / kata::QK_K;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    std::vector<float> xf(cols);
+    for (float & v : xf) v = dist(rng);
+    std::vector<kata::block_q8_K> xq(nb);
+    kata::quantize_row_q8_K(xf.data(), xq.data(), cols);
+
+    // Deterministic q4_K and q6_K weight blocks.
+    std::vector<kata::block_q4_K> w4(rows * nb);
+    std::vector<kata::block_q6_K> w6(rows * nb);
+    for (size_t i = 0; i < rows * nb; ++i) {
+        w4[i].d = 0x3800;     // 0.5
+        w4[i].dmin = 0x3400;  // 0.25
+        for (size_t k = 0; k < 12; ++k) w4[i].scales[k] = static_cast<uint8_t>((i + k) & 63);
+        for (size_t k = 0; k < 128; ++k) w4[i].qs[k] = static_cast<uint8_t>((i * 7 + k) & 0xff);
+
+        w6[i].d = 0x3800;
+        for (size_t k = 0; k < 16; ++k) w6[i].scales[k] = static_cast<int8_t>((int(i + k) % 15) - 7);
+        for (size_t k = 0; k < 128; ++k) w6[i].ql[k] = static_cast<uint8_t>((i * 5 + k) & 0xff);
+        for (size_t k = 0; k < 64; ++k) w6[i].qh[k] = static_cast<uint8_t>((i * 3 + k) & 0xff);
+    }
+
+    std::vector<float> want4(rows), got4(rows), want6(rows), got6(rows);
+    cpu.gemv_q4_K_q8_K({rows, cols, want4.data(), w4.data(), xq.data()});
+    cpu.gemv_q6_K_q8_K({rows, cols, want6.data(), w6.data(), xq.data()});
+
+    auto dx = gpu->alloc_buffer(xq.size() * sizeof(kata::block_q8_K));
+    auto dw4 = gpu->alloc_buffer(w4.size() * sizeof(kata::block_q4_K));
+    auto dw6 = gpu->alloc_buffer(w6.size() * sizeof(kata::block_q6_K));
+    auto do4 = gpu->alloc_buffer(rows * sizeof(float));
+    auto do6 = gpu->alloc_buffer(rows * sizeof(float));
+    dx.upload(xq.data(), dx.bytes());
+    dw4.upload(w4.data(), dw4.bytes());
+    dw6.upload(w6.data(), dw6.bytes());
+
+    gpu->gemv_q4_K_q8_K({rows, cols, static_cast<float *>(do4.data()), dw4.data(), dx.data()});
+    gpu->gemv_q6_K_q8_K({rows, cols, static_cast<float *>(do6.data()), dw6.data(), dx.data()});
+    do4.download(got4.data(), rows * sizeof(float));
+    do6.download(got6.data(), rows * sizeof(float));
+
+    for (size_t r = 0; r < rows; ++r) {
+        EXPECT_NEAR(got4[r], want4[r], 1e-3f * std::max(1.0f, std::fabs(want4[r])));
+        EXPECT_NEAR(got6[r], want6[r], 1e-3f * std::max(1.0f, std::fabs(want6[r])));
+    }
+
+    // Also test nb > 32 (cols = 11776, dense_ffn down shape) for q6_K.
+    {
+        const size_t d_rows = 16, d_cols = 11776, d_nb = d_cols / kata::QK_K;
+        std::vector<float> dxf(d_cols);
+        for (float & v : dxf) v = dist(rng);
+        std::vector<kata::block_q8_K> dxq(d_nb);
+        kata::quantize_row_q8_K(dxf.data(), dxq.data(), d_cols);
+        std::vector<kata::block_q6_K> dw6_big(d_rows * d_nb);
+        for (size_t i = 0; i < d_rows * d_nb; ++i) {
+            dw6_big[i].d = 0x3800;
+            for (size_t k = 0; k < 16; ++k) dw6_big[i].scales[k] = static_cast<int8_t>((int(i + k) % 15) - 7);
+            for (size_t k = 0; k < 128; ++k) dw6_big[i].ql[k] = static_cast<uint8_t>((i * 5 + k) & 0xff);
+            for (size_t k = 0; k < 64; ++k) dw6_big[i].qh[k] = static_cast<uint8_t>((i * 3 + k) & 0xff);
+        }
+        std::vector<float> w_big(d_rows), g_big(d_rows);
+        cpu.gemv_q6_K_q8_K({d_rows, d_cols, w_big.data(), dw6_big.data(), dxq.data()});
+        auto b_x = gpu->alloc_buffer(dxq.size() * sizeof(kata::block_q8_K));
+        auto b_w = gpu->alloc_buffer(dw6_big.size() * sizeof(kata::block_q6_K));
+        auto b_o = gpu->alloc_buffer(d_rows * sizeof(float));
+        b_x.upload(dxq.data(), b_x.bytes());
+        b_w.upload(dw6_big.data(), b_w.bytes());
+        gpu->gemv_q6_K_q8_K({d_rows, d_cols, static_cast<float *>(b_o.data()), b_w.data(), b_x.data()});
+        b_o.download(g_big.data(), d_rows * sizeof(float));
+        for (size_t r = 0; r < d_rows; ++r) {
+            EXPECT_NEAR(g_big[r], w_big[r], 1e-3f * std::max(1.0f, std::fabs(w_big[r])));
+        }
+    }
+}
+
+TEST(HipKernels, QuantizeQ8KMatchesCpu) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const kata::Backend & cpu = kata::cpu_backend();
+
+    const size_t cols = 2048;
+    const size_t nb = cols / kata::QK_K;
+    std::mt19937 rng(123);
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+    std::vector<float> x(cols);
+    for (float & v : x) v = dist(rng);
+
+    std::vector<kata::block_q8_K> want(nb), got(nb);
+    cpu.quantize_q8_K(x.data(), want.data(), cols);
+
+    auto dx = gpu->alloc_buffer(cols * sizeof(float));
+    auto dq = gpu->alloc_buffer(nb * sizeof(kata::block_q8_K));
+    dx.upload(x.data(), dx.bytes());
+    gpu->quantize_q8_K(static_cast<const float *>(dx.data()), dq.data(), cols);
+    gpu->synchronize();
+    dq.download(got.data(), dq.bytes());
+
+    for (size_t b = 0; b < nb; ++b) {
+        EXPECT_NEAR(got[b].d, want[b].d, 1e-6f);
+        for (int j = 0; j < 16; ++j) EXPECT_EQ(got[b].bsums[j], want[b].bsums[j]);
+        for (int j = 0; j < kata::QK_K; ++j) EXPECT_EQ(got[b].qs[j], want[b].qs[j]);
+    }
+}
+
+TEST(HipKernels, ShortconvStepAndAttnDecodeMatchCpu) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const kata::Backend & cpu = kata::cpu_backend();
+
+    std::mt19937 rng(555);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    // 1. Shortconv step
+    const size_t nc = 512, d_conv = 2;
+    std::vector<float> b(nc), c(nc), x(nc), kern(nc * (d_conv + 1));
+    std::vector<float> hist_cpu(d_conv * nc), hist_gpu(d_conv * nc);
+    for (float & v : b) v = dist(rng);
+    for (float & v : c) v = dist(rng);
+    for (float & v : x) v = dist(rng);
+    for (float & v : kern) v = dist(rng);
+    for (size_t i = 0; i < hist_cpu.size(); ++i) hist_cpu[i] = hist_gpu[i] = dist(rng);
+
+    std::vector<float> sc_want(nc), sc_got(nc);
+    cpu.shortconv_step({b.data(), c.data(), x.data(), hist_cpu.data(), kern.data(), d_conv, nc, sc_want.data()});
+
+    auto db = gpu->alloc_buffer(nc * sizeof(float));
+    auto dc = gpu->alloc_buffer(nc * sizeof(float));
+    auto dx = gpu->alloc_buffer(nc * sizeof(float));
+    auto dhist = gpu->alloc_buffer(hist_gpu.size() * sizeof(float));
+    auto dkern = gpu->alloc_buffer(kern.size() * sizeof(float));
+    auto dsc_out = gpu->alloc_buffer(nc * sizeof(float));
+    db.upload(b.data(), db.bytes());
+    dc.upload(c.data(), dc.bytes());
+    dx.upload(x.data(), dx.bytes());
+    dhist.upload(hist_gpu.data(), dhist.bytes());
+    dkern.upload(kern.data(), dkern.bytes());
+
+    gpu->shortconv_step({static_cast<const float *>(db.data()), static_cast<const float *>(dc.data()),
+                         static_cast<const float *>(dx.data()), static_cast<float *>(dhist.data()),
+                         static_cast<const float *>(dkern.data()), d_conv, nc,
+                         static_cast<float *>(dsc_out.data())});
+    gpu->synchronize();
+    dsc_out.download(sc_got.data(), dsc_out.bytes());
+    for (size_t i = 0; i < nc; ++i) EXPECT_NEAR(sc_got[i], sc_want[i], 1e-5f);
+
+    // 2. Write KV + Attention decode (GQA: 32 q heads, 8 kv heads, head_dim=64)
+    const size_t n_heads = 32, n_kv_heads = 8, head_dim = 64, n_ctx = 32, n_kv = 12;
+    const size_t kv_size = n_kv_heads * n_ctx * head_dim;
+    std::vector<float> k_cpu(kv_size, 0.0f), v_cpu(kv_size, 0.0f);
+    std::vector<float> q(n_heads * head_dim), out_want(n_heads * head_dim), out_got(n_heads * head_dim);
+    for (float & v : q) v = dist(rng);
+
+    auto dk = gpu->alloc_buffer(kv_size * sizeof(float));
+    auto dv = gpu->alloc_buffer(kv_size * sizeof(float));
+    auto dq = gpu->alloc_buffer(q.size() * sizeof(float));
+    auto dsk = gpu->alloc_buffer(n_kv_heads * head_dim * sizeof(float));
+    auto dsv = gpu->alloc_buffer(n_kv_heads * head_dim * sizeof(float));
+    auto dout = gpu->alloc_buffer(out_got.size() * sizeof(float));
+    dk.zero();
+    dv.zero();
+    dq.upload(q.data(), dq.bytes());
+
+    for (size_t pos = 0; pos < n_kv; ++pos) {
+        std::vector<float> sk(n_kv_heads * head_dim), sv(n_kv_heads * head_dim);
+        for (float & v : sk) v = dist(rng);
+        for (float & v : sv) v = dist(rng);
+        cpu.write_kv({k_cpu.data(), v_cpu.data(), pos, n_ctx, n_kv_heads, head_dim, sk.data(), sv.data()});
+        dsk.upload(sk.data(), dsk.bytes());
+        dsv.upload(sv.data(), dsv.bytes());
+        gpu->write_kv({static_cast<float *>(dk.data()), static_cast<float *>(dv.data()),
+                       pos, n_ctx, n_kv_heads, head_dim,
+                       static_cast<const float *>(dsk.data()),
+                       static_cast<const float *>(dsv.data())});
+    }
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    cpu.attn_decode({q.data(), k_cpu.data(), v_cpu.data(), n_kv, n_ctx, n_heads, n_kv_heads, head_dim, scale, out_want.data()});
+    gpu->attn_decode({static_cast<const float *>(dq.data()),
+                      static_cast<const float *>(dk.data()),
+                      static_cast<const float *>(dv.data()),
+                      n_kv, n_ctx, n_heads, n_kv_heads, head_dim, scale,
+                      static_cast<float *>(dout.data())});
+    gpu->synchronize();
+    dout.download(out_got.data(), dout.bytes());
+
+    for (size_t i = 0; i < out_want.size(); ++i) {
+        EXPECT_NEAR(out_got[i], out_want[i], 1e-5f);
+    }
+}
+
+TEST(HipKernels, GemvF32AndMoeWeightedSumMatchCpu) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const kata::Backend & cpu = kata::cpu_backend();
+
+    std::mt19937 rng(888);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    const size_t rows = 64, cols = 2048;
+    std::vector<float> w(rows * cols), x(cols), want(rows), got(rows);
+    for (float & v : w) v = dist(rng);
+    for (float & v : x) v = dist(rng);
+
+    cpu.gemv_f32({rows, cols, want.data(), w.data(), x.data()});
+
+    auto dw = gpu->alloc_buffer(w.size() * sizeof(float));
+    auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
+    auto dout = gpu->alloc_buffer(rows * sizeof(float));
+    dw.upload(w.data(), dw.bytes());
+    dx.upload(x.data(), dx.bytes());
+    gpu->gemv_f32({rows, cols, static_cast<float *>(dout.data()),
+                   static_cast<const float *>(dw.data()),
+                   static_cast<const float *>(dx.data())});
+    gpu->synchronize();
+    dout.download(got.data(), dout.bytes());
+    for (size_t r = 0; r < rows; ++r) {
+        EXPECT_NEAR(got[r], want[r], 1e-4f * std::max(1.0f, std::fabs(want[r])));
+    }
+
+    // moe_weighted_sum (4 experts)
+    const size_t count = 4;
+    std::vector<std::vector<float>> srcs(count, std::vector<float>(cols));
+    std::vector<float> weights = {0.4f, 0.3f, 0.2f, 0.1f};
+    std::vector<kata::DeviceBuffer> dsrcs;
+    std::vector<const float *> cpu_ptrs(count), gpu_ptrs(count);
+    for (size_t i = 0; i < count; ++i) {
+        for (float & v : srcs[i]) v = dist(rng);
+        cpu_ptrs[i] = srcs[i].data();
+        auto b = gpu->alloc_buffer(cols * sizeof(float));
+        b.upload(srcs[i].data(), b.bytes());
+        gpu_ptrs[i] = static_cast<const float *>(b.data());
+        dsrcs.push_back(std::move(b));
+    }
+
+    std::vector<float> wsum_want(cols), wsum_got(cols);
+    cpu.moe_weighted_sum({count, cols, cpu_ptrs.data(), weights.data(), wsum_want.data(), false});
+    auto ddst = gpu->alloc_buffer(cols * sizeof(float));
+    gpu->moe_weighted_sum({count, cols, gpu_ptrs.data(), weights.data(),
+                           static_cast<float *>(ddst.data()), false});
+    gpu->synchronize();
+    ddst.download(wsum_got.data(), ddst.bytes());
+    for (size_t c = 0; c < cols; ++c) {
+        EXPECT_NEAR(wsum_got[c], wsum_want[c], 1e-5f);
+    }
+}
+
+TEST(HipKernels, GemmQ4KAndQ6KTiled32MatchCpu) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const kata::Backend & cpu = kata::cpu_backend();
+
+    const size_t m = 37, rows = 48, cols = 512;
+    const size_t nb = cols / kata::QK_K;
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+
+    std::vector<kata::block_q4_K> w4(rows * nb);
+    std::vector<kata::block_q6_K> w6(rows * nb);
+    std::fill(reinterpret_cast<uint8_t *>(w4.data()), reinterpret_cast<uint8_t *>(w4.data() + w4.size()), 0);
+    std::fill(reinterpret_cast<uint8_t *>(w6.data()), reinterpret_cast<uint8_t *>(w6.data() + w6.size()), 0);
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t b = 0; b < nb; ++b) {
+            auto & b4 = w4[r * nb + b];
+            b4.d = 0x3400; // 0.25
+            b4.dmin = 0x3000; // 0.125
+            for (int i = 0; i < 12; ++i) b4.scales[i] = static_cast<uint8_t>((r + b + i) % 60);
+            for (int i = 0; i < 128; ++i) b4.qs[i] = static_cast<uint8_t>((r * 7 + b * 13 + i) & 0xff);
+
+            auto & b6 = w6[r * nb + b];
+            b6.d = 0x3400;
+            for (int i = 0; i < 16; ++i) b6.scales[i] = static_cast<int8_t>(((r + b + i) % 20) - 10);
+            for (int i = 0; i < 128; ++i) b6.ql[i] = static_cast<uint8_t>((r * 5 + b * 11 + i) & 0xff);
+            for (int i = 0; i < 64; ++i) b6.qh[i] = static_cast<uint8_t>((r * 3 + i) & 0xff);
+        }
+    }
+
+    std::vector<float> xf(m * cols);
+    for (float & v : xf) v = dist(rng);
+    std::vector<kata::block_q8_K> xq(m * nb);
+    for (size_t t = 0; t < m; ++t) cpu.quantize_q8_K(xf.data() + t * cols, xq.data() + t * nb, cols);
+
+    auto dw4 = gpu->alloc_buffer(w4.size() * sizeof(kata::block_q4_K));
+    auto dw6 = gpu->alloc_buffer(w6.size() * sizeof(kata::block_q6_K));
+    auto dxq = gpu->alloc_buffer(xq.size() * sizeof(kata::block_q8_K));
+    auto dout = gpu->alloc_buffer(m * rows * sizeof(float));
+    dw4.upload(w4.data(), dw4.bytes());
+    dw6.upload(w6.data(), dw6.bytes());
+    dxq.upload(xq.data(), dxq.bytes());
+
+    std::vector<float> want(rows), got(m * rows);
+
+    // q4_K tiled32
+    gpu->gemm_q4_K_q8_K({m, rows, cols, static_cast<float *>(dout.data()), dw4.data(), dxq.data()});
+    gpu->synchronize();
+    dout.download(got.data(), dout.bytes());
+    for (size_t t = 0; t < m; ++t) {
+        cpu.gemv_q4_K_q8_K({rows, cols, want.data(), w4.data(), xq.data() + t * nb});
+        for (size_t r = 0; r < rows; ++r) {
+            EXPECT_NEAR(got[t * rows + r], want[r], 1e-3f * std::max(1.0f, std::fabs(want[r])));
+        }
+    }
+
+    // q6_K tiled32
+    gpu->gemm_q6_K_q8_K({m, rows, cols, static_cast<float *>(dout.data()), dw6.data(), dxq.data()});
+    gpu->synchronize();
+    dout.download(got.data(), dout.bytes());
+    for (size_t t = 0; t < m; ++t) {
+        cpu.gemv_q6_K_q8_K({rows, cols, want.data(), w6.data(), xq.data() + t * nb});
+        for (size_t r = 0; r < rows; ++r) {
+            EXPECT_NEAR(got[t * rows + r], want[r], 1e-3f * std::max(1.0f, std::fabs(want[r])));
+        }
+    }
+
+    // q4_K and q6_K WMMA f32 against exact dequantized fp32 dot product
+    auto dxf = gpu->alloc_buffer(xf.size() * sizeof(float));
+    dxf.upload(xf.data(), dxf.bytes());
+    std::vector<float> w_deq(cols);
+
+    gpu->gemm_q4_K_f32({m, rows, cols, static_cast<float *>(dout.data()), dw4.data(), dxf.data()});
+    gpu->synchronize();
+    dout.download(got.data(), dout.bytes());
+    for (size_t r = 0; r < rows; ++r) {
+        kata::dequantize_row_q4_K(w4.data() + r * nb, w_deq.data(), cols);
+        for (size_t t = 0; t < m; ++t) {
+            float ref = 0.0f;
+            for (size_t c = 0; c < cols; ++c) ref += w_deq[c] * xf[t * cols + c];
+            EXPECT_NEAR(got[t * rows + r], ref, 2e-2f * std::max(1.0f, std::fabs(ref)) + 0.5f);
+        }
+    }
+
+    gpu->gemm_q6_K_f32({m, rows, cols, static_cast<float *>(dout.data()), dw6.data(), dxf.data()});
+    gpu->synchronize();
+    dout.download(got.data(), dout.bytes());
+    for (size_t r = 0; r < rows; ++r) {
+        kata::dequantize_row_q6_K(w6.data() + r * nb, w_deq.data(), cols);
+        for (size_t t = 0; t < m; ++t) {
+            float ref = 0.0f;
+            for (size_t c = 0; c < cols; ++c) ref += w_deq[c] * xf[t * cols + c];
+            EXPECT_NEAR(got[t * rows + r], ref, 2e-2f * std::max(1.0f, std::fabs(ref)) + 0.5f);
+        }
+    }
+}
+
+TEST(HipKernels, RepackedGpuQ4KAndQ6KGemvAndGemmMatchCpu) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    if (!gpu->supports_repack()) GTEST_SKIP() << "GPU backend does not support repack";
+    const kata::Backend & cpu = kata::cpu_backend();
+
+    const size_t m = 64, rows = 64, cols = 1024;
+    const size_t nb = cols / kata::QK_K;
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    std::vector<float> xf(m * cols);
+    for (float & v : xf) v = dist(rng);
+    std::vector<kata::block_q8_K> xq(m * nb);
+    for (size_t t = 0; t < m; ++t) {
+        kata::quantize_row_q8_K(xf.data() + t * cols, xq.data() + t * nb, cols);
+    }
+
+    std::vector<kata::block_q4_K> w4(rows * nb);
+    std::vector<kata::block_q6_K> w6(rows * nb);
+    for (size_t i = 0; i < rows * nb; ++i) {
+        w4[i].d = 0x3800;     // 0.5
+        w4[i].dmin = 0x3400;  // 0.25
+        for (size_t k = 0; k < 12; ++k) w4[i].scales[k] = static_cast<uint8_t>((i + k) & 63);
+        for (size_t k = 0; k < 128; ++k) w4[i].qs[k] = static_cast<uint8_t>((i * 7 + k) & 0xff);
+
+        w6[i].d = 0x3800;
+        for (size_t k = 0; k < 16; ++k) w6[i].scales[k] = static_cast<int8_t>((int(i + k) % 15) - 7);
+        for (size_t k = 0; k < 128; ++k) w6[i].ql[k] = static_cast<uint8_t>((i * 5 + k) & 0xff);
+        for (size_t k = 0; k < 64; ++k) w6[i].qh[k] = static_cast<uint8_t>((i * 3 + k) & 0xff);
+    }
+
+    auto dw4_raw = gpu->alloc_buffer(w4.size() * sizeof(kata::block_q4_K));
+    auto dw6_raw = gpu->alloc_buffer(w6.size() * sizeof(kata::block_q6_K));
+    auto dw4_rep = gpu->alloc_buffer(w4.size() * sizeof(kata::GpuQ4KBlock));
+    auto dw6_rep = gpu->alloc_buffer(w6.size() * sizeof(kata::GpuQ6KBlock));
+    dw4_raw.upload(w4.data(), dw4_raw.bytes());
+    dw6_raw.upload(w6.data(), dw6_raw.bytes());
+    gpu->repack_q4_K(dw4_raw.data(), dw4_rep.data(), w4.size());
+    gpu->repack_q6_K(dw6_raw.data(), dw6_rep.data(), w6.size());
+    gpu->synchronize();
+
+    auto dxq = gpu->alloc_buffer(nb * sizeof(kata::block_q8_K));
+    dxq.upload(xq.data(), dxq.bytes());
+    auto do4 = gpu->alloc_buffer(rows * sizeof(float));
+    auto do6 = gpu->alloc_buffer(rows * sizeof(float));
+
+    std::vector<float> want(rows), got(rows);
+    {
+        float * out_p = static_cast<float *>(do4.data());
+        const void * w_p = dw4_rep.data();
+        const void * x_p = dxq.data();
+        gpu->gemv_gpu_q4_K_ptrs({1, rows, cols, &out_p, &w_p, &x_p});
+        gpu->synchronize();
+        do4.download(got.data(), rows * sizeof(float));
+        cpu.gemv_q4_K_q8_K({rows, cols, want.data(), w4.data(), xq.data()});
+        for (size_t r = 0; r < rows; ++r) {
+            EXPECT_NEAR(got[r], want[r], 5e-3f * std::max(1.0f, std::fabs(want[r])) + 0.05f);
+        }
+    }
+    {
+        float * out_p = static_cast<float *>(do6.data());
+        const void * w_p = dw6_rep.data();
+        const void * x_p = dxq.data();
+        gpu->gemv_gpu_q6_K_ptrs({1, rows, cols, &out_p, &w_p, &x_p});
+        gpu->synchronize();
+        do6.download(got.data(), rows * sizeof(float));
+        cpu.gemv_q6_K_q8_K({rows, cols, want.data(), w6.data(), xq.data()});
+        for (size_t r = 0; r < rows; ++r) {
+            EXPECT_NEAR(got[r], want[r], 5e-3f * std::max(1.0f, std::fabs(want[r])) + 0.05f);
+        }
+    }
+
+    auto dxf = gpu->alloc_buffer(xf.size() * sizeof(float));
+    auto dout = gpu->alloc_buffer(m * rows * sizeof(float));
+    dxf.upload(xf.data(), dxf.bytes());
+    std::vector<float> got_m(m * rows), w_deq(cols);
+
+    for (size_t mm : {size_t(16), m}) {
+        gpu->gemm_gpu_q4_K_f32({mm, rows, cols, static_cast<float *>(dout.data()), dw4_rep.data(), dxf.data()});
+        gpu->synchronize();
+        dout.download(got_m.data(), mm * rows * sizeof(float));
+        for (size_t r = 0; r < rows; ++r) {
+            kata::dequantize_row_q4_K(w4.data() + r * nb, w_deq.data(), cols);
+            for (size_t t = 0; t < mm; ++t) {
+                float ref = 0.0f;
+                for (size_t c = 0; c < cols; ++c) ref += w_deq[c] * xf[t * cols + c];
+                EXPECT_NEAR(got_m[t * rows + r], ref, 2e-2f * std::max(1.0f, std::fabs(ref)) + 1.0f);
+            }
+        }
+
+        gpu->gemm_gpu_q6_K_f32({mm, rows, cols, static_cast<float *>(dout.data()), dw6_rep.data(), dxf.data()});
+        gpu->synchronize();
+        dout.download(got_m.data(), mm * rows * sizeof(float));
+        for (size_t r = 0; r < rows; ++r) {
+            kata::dequantize_row_q6_K(w6.data() + r * nb, w_deq.data(), cols);
+            for (size_t t = 0; t < mm; ++t) {
+                float ref = 0.0f;
+                for (size_t c = 0; c < cols; ++c) ref += w_deq[c] * xf[t * cols + c];
+                EXPECT_NEAR(got_m[t * rows + r], ref, 2e-2f * std::max(1.0f, std::fabs(ref)) + 1.0f);
+            }
+        }
+    }
+}
+
+} // namespace
