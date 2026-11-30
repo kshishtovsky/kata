@@ -775,6 +775,9 @@ int run_openai_server(Model & model, const Tokenizer & tok, const ServerConfig &
 
         const auto p0 = std::chrono::steady_clock::now();
         const size_t to_prefill = prompt_toks.size() - prefix_hit;
+        std::fprintf(stderr, "\033[90m[REQ #%zu] prefilling %zu tok (cached=%zu/%zu)...\033[0m\n",
+                     req_seq, to_prefill, prefix_hit, prompt_toks.size());
+        std::fflush(stderr);
         const float * logits = model.prefill(prompt_toks.data() + prefix_hit, to_prefill, st);
         const double prefill_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - p0).count();
@@ -838,19 +841,39 @@ int run_openai_server(Model & model, const Tokenizer & tok, const ServerConfig &
             if (!send_str(cli, d.str())) client_alive = false;
         };
 
+        bool holding_tool_buf = false;
+        std::string tool_stream_buf;
         auto flush_text = [&](std::string text, bool force_flush) {
             if (text.empty()) return;
             if (in_think) {
                 full_reasoning += text;
                 emit_delta("", text, "", nullptr);
-            } else {
-                if (!known_tools.empty() && !force_flush) {
-                    // Hold back if we might be inside `[tool(...)]` or `<|tool_call_start|>...`
-                    full_content += text;
-                    return;
+                return;
+            }
+            full_content += text;
+            if (known_tools.empty() || force_flush) {
+                if (!tool_stream_buf.empty()) {
+                    emit_delta(tool_stream_buf, "", "", nullptr);
+                    tool_stream_buf.clear();
+                    holding_tool_buf = false;
                 }
-                full_content += text;
                 emit_delta(text, "", "", nullptr);
+                return;
+            }
+            // Stream normal text immediately; only buffer if `[` or `<|tool_call_start|>` starts.
+            if (!holding_tool_buf) {
+                auto br = text.find('[');
+                auto tc = text.find("<|tool_call_start|>");
+                size_t cut = std::min(br, tc);
+                if (cut == std::string::npos) {
+                    emit_delta(text, "", "", nullptr);
+                } else {
+                    if (cut > 0) emit_delta(text.substr(0, cut), "", "", nullptr);
+                    tool_stream_buf = text.substr(cut);
+                    holding_tool_buf = true;
+                }
+            } else {
+                tool_stream_buf += text;
             }
         };
 
@@ -953,8 +976,10 @@ int run_openai_server(Model & model, const Tokenizer & tok, const ServerConfig &
 
         if (stream) {
             if (client_alive) {
-                if (!known_tools.empty() && !full_content.empty()) {
-                    emit_delta(full_content, "", "", nullptr);
+                if (holding_tool_buf && !tool_stream_buf.empty()) {
+                    std::vector<ParsedToolCall> tmp_calls;
+                    std::string rem = extract_tool_calls(tool_stream_buf, known_tools, tmp_calls);
+                    if (!rem.empty()) emit_delta(rem, "", "", nullptr);
                 }
                 if (!tool_calls.empty()) {
                     std::ostringstream tc;
