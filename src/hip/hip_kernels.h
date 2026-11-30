@@ -87,6 +87,19 @@ void gemm_typed_f32(hipStream_t stream, uint32_t ggml_type, const kata::GemmArgs
 void float_to_f16(hipStream_t stream, const float * src, void * dst_f16, size_t n);
 void split_qkv_rows(hipStream_t stream, const float * qkv, float * q, float * k, float * v,
                     size_t m, size_t qw, size_t kw);
+void split_q_gate_rows(hipStream_t stream, const float * qg, float * q, float * gate,
+                       size_t m, size_t n_heads, size_t head_dim);
+void rms_norm_heads(hipStream_t stream, const float * x, const float * w, float * out,
+                    size_t n_vecs, size_t head_dim, float eps);
+void rope_partial_neox(hipStream_t stream, float * x, size_t m, size_t n_heads, size_t head_dim,
+                       size_t rotary_dim, size_t pos0, float theta_base, const size_t * d_pos);
+void sigmoid_mul(hipStream_t stream, float * out, const float * gate, size_t n);
+void gdn_conv_silu(hipStream_t stream, const float * qkv, float * conv_hist, const float * conv_w,
+                   float * qkv_out, size_t m, size_t conv_dim, size_t d_conv);
+void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, const float * beta,
+               const float * dt_bias, const float * ssm_a, const float * z,
+               const float * ssm_norm, float * state, float * out,
+               size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps);
 void silu_mul_strided(hipStream_t stream, const float * gu, float * out, size_t m, size_t n_ff);
 void moe_prefill_route(hipStream_t stream, const kata::MoePrefillRouteArgs & a);
 void moe_prefill_gemm(hipStream_t stream, const kata::MoePrefillGemmArgs & a);

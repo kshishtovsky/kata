@@ -42,6 +42,7 @@ namespace {
 struct Layer {
     bool attn = false;
     bool moe = false;
+    bool is_gdn = false;
     const void * attn_norm = nullptr;
     const void * ffn_norm = nullptr;
     // attention
@@ -52,6 +53,11 @@ struct Layer {
     const void * conv = nullptr, * in_proj = nullptr, * out_proj = nullptr;
     std::vector<float> conv_soa;
     uint32_t t_in = 0, t_out = 0;
+    // qwen35 gated delta net
+    const void * gdn_qkv = nullptr, * gdn_gate = nullptr;
+    const void * ssm_conv1d = nullptr, * ssm_dt_bias = nullptr, * ssm_a = nullptr, * ssm_norm = nullptr;
+    const void * ssm_alpha = nullptr, * ssm_beta = nullptr, * ssm_out = nullptr;
+    uint32_t t_gdn_qkv = 0, t_gdn_gate = 0, t_ssm_alpha = 0, t_ssm_beta = 0, t_ssm_out = 0;
     // dense ffn
     const void * gate = nullptr, * up = nullptr, * down = nullptr;
     uint32_t tg = 0, tu = 0, td = 0;
@@ -190,7 +196,10 @@ struct Model::Impl {
     GgufFile file;
     size_t n_ctx = 0;
     size_t n_embd = 0, n_vocab = 0, n_layer = 0;
-    size_t n_head = 0, n_head_kv = 0, head_dim = 0;
+    size_t n_head = 0, n_head_kv = 0, head_dim = 0, rotary_dim = 0;
+    bool is_qwen35 = false;
+    size_t ssm_d_conv = 4, ssm_d_state = 128, ssm_n_group = 16, ssm_dt_rank = 48, ssm_d_inner = 6144;
+    size_t full_attn_interval = 4;
     size_t n_ff = 0, n_ff_exp = 0;
     size_t n_expert = 0, n_expert_used = 0;
     size_t n_moe_layer = 0;   // MoE layers actually present (38 for LFM2.5)
@@ -201,6 +210,8 @@ struct Model::Impl {
     std::vector<Layer> layers;
     const void * tok_embd = nullptr;
     uint32_t t_tok_embd = 0;
+    const void * out_w = nullptr;
+    uint32_t t_out_w = 0;
     const void * out_norm = nullptr;
 
     // Per-layer attention slabs, then everything else, all float32.
@@ -271,6 +282,7 @@ struct Model::Impl {
         DeviceBuffer attn_norm, ffn_norm;
         DeviceBuffer wq, wk, wv, wqkv, wo, q_norm, k_norm;
         DeviceBuffer conv, in_proj, out_proj;
+        DeviceBuffer gdn_qkv, gdn_gate, ssm_conv1d, ssm_dt_bias, ssm_a, ssm_norm, ssm_alpha, ssm_beta, ssm_out;
         DeviceBuffer gate, up, w_gu, down;
         DeviceBuffer gate_inp, exp_probs_b;
         DeviceBuffer exp_gate_ptrs, exp_up_ptrs, exp_down_ptrs;
@@ -280,12 +292,15 @@ struct Model::Impl {
         bool all_exp_on_gpu = false;
         uint32_t tq = 0, tk = 0, tv = 0, to = 0;
         uint32_t t_in = 0, t_out = 0;
+        uint32_t t_gdn_qkv = 0, t_gdn_gate = 0, t_ssm_alpha = 0, t_ssm_beta = 0, t_ssm_out = 0;
         uint32_t tg = 0, tu = 0, td = 0;
         uint32_t t_ge = 0, t_ue = 0, t_de = 0;
     };
     uint32_t gpu_t_tok_embd = 0;
     std::vector<GpuLayer> gpu_layers;
     DeviceBuffer gpu_tok_embd, gpu_out_norm;
+    DeviceBuffer gpu_gdn_conv_hist, gpu_gdn_state, gpu_gdn_z, gpu_gdn_alpha, gpu_gdn_beta, gpu_q_gate;
+    DeviceBuffer gpu_pgdn_z, gpu_pgdn_alpha, gpu_pgdn_beta, gpu_pq_gate;
     DeviceBuffer gpu_k_cache, gpu_v_cache, gpu_k_scales, gpu_v_scales, gpu_conv_state;
     DeviceBuffer gpu_rope_cos, gpu_rope_sin;
     DeviceBuffer gpu_x, gpu_norm_out, gpu_q, gpu_k, gpu_v, gpu_attn_out, gpu_bcx, gpu_spr_out;
@@ -552,18 +567,29 @@ struct Model::Impl {
         }
 
         if (placement.resolved.fixed == Device::Gpu) {
-            gpu_tok_embd = upload_tensor_repack(*gpu, file, "token_embd.weight", gpu_t_tok_embd);
-            gpu_out_norm = upload_tensor(*gpu, file, "token_embd_norm.weight");
-            gpu_conv_state = gpu->alloc_buffer(n_layer * (l_cache - 1) * n_embd * sizeof(float));
-            gpu_conv_state.zero();
-            gpu_conv_snap = gpu->alloc_buffer(n_layer * (l_cache - 1) * n_embd * sizeof(float));
-            {
-                const size_t rope_bytes = n_ctx * (head_dim >> 1) * sizeof(float);
-                gpu_rope_cos = gpu->alloc_buffer(rope_bytes);
-                gpu_rope_sin = gpu->alloc_buffer(rope_bytes);
-                gpu->precompute_rope_table(static_cast<float *>(gpu_rope_cos.data()),
-                                           static_cast<float *>(gpu_rope_sin.data()),
-                                           n_ctx, head_dim, rope_base);
+            const char * lm_name = file.find("output.weight") ? "output.weight" : "token_embd.weight";
+            gpu_tok_embd = upload_tensor_repack(*gpu, file, lm_name, gpu_t_tok_embd);
+            gpu_out_norm = upload_tensor(*gpu, file, file.find("output_norm.weight") ? "output_norm.weight" : "token_embd_norm.weight");
+            if (is_qwen35) {
+                size_t n_gdn = 0;
+                for (const Layer & L : layers) if (L.is_gdn) ++n_gdn;
+                const size_t conv_dim = 2 * ssm_n_group * ssm_d_state + ssm_d_inner;
+                gpu_gdn_conv_hist = gpu->alloc_buffer(n_gdn * (ssm_d_conv - 1) * conv_dim * sizeof(float));
+                gpu_gdn_state = gpu->alloc_buffer(n_gdn * ssm_dt_rank * ssm_d_state * ssm_d_state * sizeof(float));
+                gpu_gdn_conv_hist.zero();
+                gpu_gdn_state.zero();
+            } else {
+                gpu_conv_state = gpu->alloc_buffer(n_layer * (l_cache - 1) * n_embd * sizeof(float));
+                gpu_conv_state.zero();
+                gpu_conv_snap = gpu->alloc_buffer(n_layer * (l_cache - 1) * n_embd * sizeof(float));
+                {
+                    const size_t rope_bytes = n_ctx * (head_dim >> 1) * sizeof(float);
+                    gpu_rope_cos = gpu->alloc_buffer(rope_bytes);
+                    gpu_rope_sin = gpu->alloc_buffer(rope_bytes);
+                    gpu->precompute_rope_table(static_cast<float *>(gpu_rope_cos.data()),
+                                               static_cast<float *>(gpu_rope_sin.data()),
+                                               n_ctx, head_dim, rope_base);
+                }
             }
 
             gpu_layers.resize(n_layer);
@@ -572,12 +598,12 @@ struct Model::Impl {
                 GpuLayer & gl = gpu_layers[il];
                 const std::string p = "blk." + std::to_string(il) + ".";
                 gl.attn_norm = upload_tensor(*gpu, file, p + "attn_norm.weight");
-                gl.ffn_norm = upload_tensor(*gpu, file, p + "ffn_norm.weight");
+                gl.ffn_norm = upload_tensor(*gpu, file, p + (is_qwen35 ? "post_attention_norm.weight" : "ffn_norm.weight"));
                 if (L.attn) {
                     gl.wq = upload_tensor_repack(*gpu, file, p + "attn_q.weight", gl.tq);
                     gl.wk = upload_tensor_repack(*gpu, file, p + "attn_k.weight", gl.tk);
                     gl.wv = upload_tensor_repack(*gpu, file, p + "attn_v.weight", gl.tv);
-                    if (gl.tq == gl.tk && gl.tk == gl.tv) {
+                    if (!is_qwen35 && gl.tq == gl.tk && gl.tk == gl.tv) {
                         const GgufTensor * tq = file.find(p + "attn_q.weight");
                         const GgufTensor * tk = file.find(p + "attn_k.weight");
                         const GgufTensor * tv = file.find(p + "attn_v.weight");
@@ -592,6 +618,16 @@ struct Model::Impl {
                     gl.wo = upload_tensor_repack(*gpu, file, p + "attn_output.weight", gl.to);
                     gl.q_norm = upload_tensor(*gpu, file, p + "attn_q_norm.weight");
                     gl.k_norm = upload_tensor(*gpu, file, p + "attn_k_norm.weight");
+                } else if (L.is_gdn) {
+                    gl.gdn_qkv = upload_tensor(*gpu, file, p + "attn_qkv.weight"); gl.t_gdn_qkv = L.t_gdn_qkv;
+                    gl.gdn_gate = upload_tensor(*gpu, file, p + "attn_gate.weight"); gl.t_gdn_gate = L.t_gdn_gate;
+                    gl.ssm_conv1d = upload_tensor(*gpu, file, p + "ssm_conv1d.weight");
+                    gl.ssm_dt_bias = upload_tensor(*gpu, file, p + "ssm_dt.bias");
+                    gl.ssm_a = upload_tensor(*gpu, file, p + "ssm_a");
+                    gl.ssm_norm = upload_tensor(*gpu, file, p + "ssm_norm.weight");
+                    gl.ssm_alpha = upload_tensor(*gpu, file, p + "ssm_alpha.weight"); gl.t_ssm_alpha = L.t_ssm_alpha;
+                    gl.ssm_beta = upload_tensor(*gpu, file, p + "ssm_beta.weight"); gl.t_ssm_beta = L.t_ssm_beta;
+                    gl.ssm_out = upload_tensor(*gpu, file, p + "ssm_out.weight"); gl.t_ssm_out = L.t_ssm_out;
                 } else {
                     gl.conv = upload_tensor(*gpu, file, p + "shortconv.conv.weight");
                     gl.in_proj = upload_tensor_repack(*gpu, file, p + "shortconv.in_proj.weight", gl.t_in);
@@ -600,7 +636,7 @@ struct Model::Impl {
                 if (!L.moe) {
                     gl.gate = upload_tensor_repack(*gpu, file, p + "ffn_gate.weight", gl.tg);
                     gl.up = upload_tensor_repack(*gpu, file, p + "ffn_up.weight", gl.tu);
-                    if (gl.tg == gl.tu) {
+                    if (!is_qwen35 && gl.tg == gl.tu) {
                         const GgufTensor * tg = file.find(p + "ffn_gate.weight");
                         const GgufTensor * tu = file.find(p + "ffn_up.weight");
                         const size_t ng = repacked_type_bytes(*gpu, tg->type, tg->n_bytes);
@@ -722,15 +758,23 @@ struct Model::Impl {
             gpu_moe_scratch = gpu->alloc_buffer(4096);
         }
 
-        const size_t max_q_cols = std::max(std::max(n_embd, n_head * head_dim), n_ff);
+        const size_t conv_dim = is_qwen35 ? (2 * ssm_n_group * ssm_d_state + ssm_d_inner) : (3 * n_embd);
+        const size_t qw_max = (is_qwen35 ? 2 : 1) * n_head * head_dim;
+        const size_t max_q_cols = std::max({n_embd, qw_max, n_ff, is_qwen35 ? ssm_d_inner : 0});
         gpu_x = gpu->alloc_buffer(n_embd * sizeof(float));
         gpu_norm_out = gpu->alloc_buffer(n_embd * sizeof(float));
         gpu_q = gpu->alloc_buffer(n_head * head_dim * sizeof(float));
         gpu_k = gpu->alloc_buffer(kv * sizeof(float));
         gpu_v = gpu->alloc_buffer(kv * sizeof(float));
-        gpu_attn_out = gpu->alloc_buffer(std::max(n_embd, n_head * head_dim) * sizeof(float));
-        gpu_bcx = gpu->alloc_buffer(3 * n_embd * sizeof(float));
-        gpu_spr_out = gpu->alloc_buffer(n_embd * sizeof(float));
+        gpu_attn_out = gpu->alloc_buffer(std::max({n_embd, n_head * head_dim, is_qwen35 ? ssm_d_inner : 0}) * sizeof(float));
+        gpu_bcx = gpu->alloc_buffer(conv_dim * sizeof(float));
+        gpu_spr_out = gpu->alloc_buffer(std::max(n_embd, conv_dim) * sizeof(float));
+        if (is_qwen35) {
+            gpu_q_gate = gpu->alloc_buffer(2 * n_head * head_dim * sizeof(float));
+            gpu_gdn_z = gpu->alloc_buffer(ssm_d_inner * sizeof(float));
+            gpu_gdn_alpha = gpu->alloc_buffer(ssm_dt_rank * sizeof(float));
+            gpu_gdn_beta = gpu->alloc_buffer(ssm_dt_rank * sizeof(float));
+        }
         gpu_ffn_gate = gpu->alloc_buffer(n_ff * sizeof(float));
         gpu_ffn_up = gpu->alloc_buffer(n_ff * sizeof(float));
         gpu_ffn_down = gpu->alloc_buffer(n_embd * sizeof(float));
@@ -769,20 +813,29 @@ struct Model::Impl {
         const Backend * gpu = gpu_backend();
         if (!gpu) throw std::runtime_error("kata: GPU prefill requested without GPU backend");
         const size_t kv = n_head_kv * head_dim;
-        const size_t max_q_cols = std::max(std::max(n_embd, n_head * head_dim), n_ff);
+        const size_t conv_dim = is_qwen35 ? (2 * ssm_n_group * ssm_d_state + ssm_d_inner) : (3 * n_embd);
+        const size_t max_q_cols = std::max({n_embd, n_head * head_dim, n_ff, is_qwen35 ? ssm_d_inner : 0});
         gpu_px = gpu->alloc_buffer(cap * n_embd * sizeof(float));
         gpu_pnorm = gpu->alloc_buffer(cap * n_embd * sizeof(float));
         gpu_pq = gpu->alloc_buffer(cap * n_head * head_dim * sizeof(float));
         gpu_pk = gpu->alloc_buffer(cap * kv * sizeof(float));
         gpu_pv = gpu->alloc_buffer(cap * kv * sizeof(float));
-        gpu_pattn = gpu->alloc_buffer(cap * std::max(n_embd, n_head * head_dim) * sizeof(float));
-        gpu_pbcx = gpu->alloc_buffer(cap * 3 * n_embd * sizeof(float));
-        gpu_pspr = gpu->alloc_buffer(cap * n_embd * sizeof(float));
+        gpu_pattn = gpu->alloc_buffer(cap * std::max({n_embd, n_head * head_dim, is_qwen35 ? ssm_d_inner : 0}) * sizeof(float));
+        gpu_pbcx = gpu->alloc_buffer(cap * conv_dim * sizeof(float));
+        gpu_pspr = gpu->alloc_buffer(cap * std::max(n_embd, conv_dim) * sizeof(float));
         gpu_pffn_g = gpu->alloc_buffer(cap * 2 * n_ff * sizeof(float));
         gpu_pffn_u = gpu->alloc_buffer(cap * n_ff * sizeof(float));
         gpu_pffn_out = gpu->alloc_buffer(cap * n_embd * sizeof(float));
         gpu_paq = gpu->alloc_buffer(cap * (max_q_cols / QK_K) * sizeof(block_q8_K));
-        const size_t max_w_elems = std::max({3 * n_embd * n_embd, 2 * n_ff * n_embd, n_head * head_dim * n_embd});
+        if (is_qwen35) {
+            gpu_pq_gate = gpu->alloc_buffer(cap * 2 * n_head * head_dim * sizeof(float));
+            gpu_pgdn_z = gpu->alloc_buffer(cap * ssm_d_inner * sizeof(float));
+            gpu_pgdn_alpha = gpu->alloc_buffer(cap * ssm_dt_rank * sizeof(float));
+            gpu_pgdn_beta = gpu->alloc_buffer(cap * ssm_dt_rank * sizeof(float));
+        }
+        const size_t max_w_elems = std::max({3 * n_embd * n_embd, 2 * n_ff * n_embd,
+                                             (is_qwen35 ? 2 : 1) * n_head * head_dim * n_embd,
+                                             is_qwen35 ? (conv_dim * n_embd) : 0});
         gpu_pw_f16 = gpu->alloc_buffer((max_w_elems + cap * max_q_cols) * sizeof(uint16_t));
         if (n_moe_layer > 0) {
             const size_t max_pairs = cap * n_expert_used;
@@ -817,7 +870,7 @@ struct Model::Impl {
         else if (type == 14) gpu.gemm_q6_K_f32(args);
         else if (type == GGML_TYPE_GPU_Q4_K) gpu.gemm_gpu_q4_K_f32(args);
         else if (type == GGML_TYPE_GPU_Q6_K) gpu.gemm_gpu_q6_K_f32(args);
-        else throw std::runtime_error("kata: unsupported weight type in GPU f32 gemm: " + std::to_string(type));
+        else gpu.gemm_typed_f32(type, args);
     }
 
     static void gpu_gemv(const Backend & gpu, uint32_t type, size_t rows, size_t cols,
@@ -831,8 +884,12 @@ struct Model::Impl {
 
     static void gpu_mm(const Backend & gpu, uint32_t type, size_t rows, size_t cols,
                        float * d_out, const void * d_w, const float * d_in, void * d_aq) {
-        gpu.quantize_q8_K(d_in, d_aq, cols);
-        gpu_gemv(gpu, type, rows, cols, d_out, d_w, d_aq);
+        if (type == 12 || type == 14 || type == GGML_TYPE_GPU_Q4_K || type == GGML_TYPE_GPU_Q6_K) {
+            gpu.quantize_q8_K(d_in, d_aq, cols);
+            gpu_gemv(gpu, type, rows, cols, d_out, d_w, d_aq);
+        } else {
+            gpu.gemv_typed(type, {rows, cols, d_out, d_w, d_in});
+        }
     }
 
     // Quantises the activation block and runs one quantised matvec.
@@ -876,10 +933,9 @@ struct Model::Impl {
     void embed(uint32_t token) {
         if (token >= n_vocab)
             throw std::runtime_error("kata: token id out of vocabulary range: " + std::to_string(token));
-        if (t_tok_embd != 14) throw std::runtime_error("kata: token_embd must be q6_K");
-        const size_t nb = n_embd / QK_K;
-        const uint8_t * base = static_cast<const uint8_t *>(tok_embd) + token * nb * sizeof(block_q6_K);
-        dequantize_row_q6_K(reinterpret_cast<const block_q6_K *>(base), x.data(), n_embd);
+        const size_t row_bytes = (n_embd / ggml_type_block_size(t_tok_embd)) * ggml_type_size(t_tok_embd);
+        const uint8_t * base = static_cast<const uint8_t *>(tok_embd) + token * row_bytes;
+        dequantize_row(t_tok_embd, base, x.data(), n_embd);
     }
 
     void shortconv(size_t il, const Layer & L, const std::vector<float> & in, std::vector<float> & out) {
@@ -1210,26 +1266,23 @@ struct Model::Impl {
     }
 
     void embed_rows(const uint32_t * tokens, size_t m) {
-        if (t_tok_embd != 14) throw std::runtime_error("kata: token_embd must be q6_K");
         for (size_t i = 0; i < m; ++i) {
             if (tokens[i] >= n_vocab)
                 throw std::runtime_error("kata: token id out of vocabulary range: " + std::to_string(tokens[i]));
         }
-        const size_t nb = n_embd / QK_K;
         const uint8_t * base = static_cast<const uint8_t *>(tok_embd);
-        const size_t row_bytes = nb * sizeof(block_q6_K);
+        const size_t row_bytes = (n_embd / ggml_type_block_size(t_tok_embd)) * ggml_type_size(t_tok_embd);
         if (m <= 4 || pool.size() <= 1) {
             for (size_t i = 0; i < m; ++i)
-                dequantize_row_q6_K(reinterpret_cast<const block_q6_K *>(base + tokens[i] * row_bytes),
-                                    px.data() + i * n_embd, n_embd);
+                dequantize_row(t_tok_embd, base + tokens[i] * row_bytes, px.data() + i * n_embd, n_embd);
         } else {
             const unsigned nw = std::min<unsigned>(pool.size(), m);
             const size_t per = (m + nw - 1) / nw;
             pool.run([&](unsigned w) {
                 const size_t lo = std::min(m, w * per), hi = std::min(m, lo + per);
                 for (size_t i = lo; i < hi; ++i)
-                    dequantize_row_q6_K(reinterpret_cast<const block_q6_K *>(base + tokens[i] * row_bytes),
-                                        px.data() + i * n_embd, n_embd);
+                    dequantize_row(t_tok_embd, base + tokens[i] * row_bytes,
+                                   px.data() + i * n_embd, n_embd);
             });
         }
     }
@@ -1530,13 +1583,17 @@ struct Model::Impl {
             gpu_px.upload(px.data(), m * n_embd * sizeof(float));
 
             size_t attn_idx = 0;
+            size_t gdn_idx = 0;
             const size_t hist_tok_stride = n_layer * d_conv * n_embd;
             float * d_hist_ring = (all_logits_out && gpu_conv_ring.valid())
                 ? static_cast<float *>(gpu_conv_ring.data()) + off * hist_tok_stride
                 : nullptr;
+            auto is_q4k_q6k = [](uint32_t t) {
+                return t == 12 || t == 14 || t == GGML_TYPE_GPU_Q4_K || t == GGML_TYPE_GPU_Q6_K;
+            };
             auto gemm_auto = [&](uint32_t type, size_t rows, size_t cols,
                                  float * d_out, const void * d_w, const float * d_in) {
-                if (m >= 16 || type == GGML_TYPE_GPU_Q4_K || type == GGML_TYPE_GPU_Q6_K) {
+                if (m >= 16 || !is_q4k_q6k(type) || type == GGML_TYPE_GPU_Q4_K || type == GGML_TYPE_GPU_Q6_K) {
                     gpu_gemm_f32(*gpu, type, m, rows, cols, d_out, d_w, d_in, gpu_pw_f16.data());
                 } else {
                     gpu->quantize_q8_K_rows(d_in, d_paq, m, cols);
@@ -1553,27 +1610,39 @@ struct Model::Impl {
                     const auto t0 = pnow();
                     const size_t qw = n_head * head_dim;
                     const size_t kw = kv_stride;
-                    if (gl.wqkv.valid() && (m >= 16 || gl.tq == GGML_TYPE_GPU_Q4_K || gl.tq == GGML_TYPE_GPU_Q6_K)) {
-                        gpu_gemm_f32(*gpu, gl.tq, m, qw + 2 * kw, n_embd, d_pg, gl.wqkv.data(), d_pnorm, gpu_pw_f16.data());
-                        gpu->split_qkv_rows(d_pg, d_pq, d_pk, d_pv, m, qw, kw);
-                    } else if (m >= 16 || gl.tq == GGML_TYPE_GPU_Q4_K || gl.tq == GGML_TYPE_GPU_Q6_K) {
-                        gpu_gemm_f32(*gpu, gl.tq, m, qw, n_embd, d_pq, gl.wq.data(), d_pnorm, gpu_pw_f16.data());
-                        gpu_gemm_f32(*gpu, gl.tk, m, kw, n_embd, d_pk, gl.wk.data(), d_pnorm, gpu_pw_f16.data());
-                        gpu_gemm_f32(*gpu, gl.tv, m, kw, n_embd, d_pv, gl.wv.data(), d_pnorm, gpu_pw_f16.data());
+                    if (is_qwen35) {
+                        gemm_auto(gl.tq, 2 * qw, n_embd, static_cast<float *>(gpu_pq_gate.data()), gl.wq.data(), d_pnorm);
+                        gpu->split_q_gate_rows(static_cast<const float *>(gpu_pq_gate.data()), d_pq, d_pg, m, n_head, head_dim);
+                        gemm_auto(gl.tk, kw, n_embd, d_pk, gl.wk.data(), d_pnorm);
+                        gemm_auto(gl.tv, kw, n_embd, d_pv, gl.wv.data(), d_pnorm);
+                        gpu->rms_norm_heads(d_pq, static_cast<const float *>(gl.q_norm.data()), d_pq, m * n_head, head_dim, eps);
+                        gpu->rms_norm_heads(d_pk, static_cast<const float *>(gl.k_norm.data()), d_pk, m * n_head_kv, head_dim, eps);
+                        gpu->rope_partial_neox(d_pq, m, n_head, head_dim, rotary_dim, pos0, rope_base);
+                        gpu->rope_partial_neox(d_pk, m, n_head_kv, head_dim, rotary_dim, pos0, rope_base);
                     } else {
-                        gpu->quantize_q8_K_rows(d_pnorm, d_paq, m, n_embd);
-                        gpu_gemm(*gpu, gl.tq, m, qw, n_embd, d_pq, gl.wq.data(), d_paq);
-                        gpu_gemm(*gpu, gl.tk, m, kw, n_embd, d_pk, gl.wk.data(), d_paq);
-                        gpu_gemm(*gpu, gl.tv, m, kw, n_embd, d_pv, gl.wv.data(), d_paq);
+                        if (gl.wqkv.valid() && (m >= 16 || gl.tq == GGML_TYPE_GPU_Q4_K || gl.tq == GGML_TYPE_GPU_Q6_K)) {
+                            gpu_gemm_f32(*gpu, gl.tq, m, qw + 2 * kw, n_embd, d_pg, gl.wqkv.data(), d_pnorm, gpu_pw_f16.data());
+                            gpu->split_qkv_rows(d_pg, d_pq, d_pk, d_pv, m, qw, kw);
+                        } else if (m >= 16 || (gl.tq != 12 && gl.tq != 14) || (gl.tk != 12 && gl.tk != 14) ||
+                                   (gl.tv != 12 && gl.tv != 14)) {
+                            gpu_gemm_f32(*gpu, gl.tq, m, qw, n_embd, d_pq, gl.wq.data(), d_pnorm, gpu_pw_f16.data());
+                            gpu_gemm_f32(*gpu, gl.tk, m, kw, n_embd, d_pk, gl.wk.data(), d_pnorm, gpu_pw_f16.data());
+                            gpu_gemm_f32(*gpu, gl.tv, m, kw, n_embd, d_pv, gl.wv.data(), d_pnorm, gpu_pw_f16.data());
+                        } else {
+                            gpu->quantize_q8_K_rows(d_pnorm, d_paq, m, n_embd);
+                            gpu_gemm(*gpu, gl.tq, m, qw, n_embd, d_pq, gl.wq.data(), d_paq);
+                            gpu_gemm(*gpu, gl.tk, m, kw, n_embd, d_pk, gl.wk.data(), d_paq);
+                            gpu_gemm(*gpu, gl.tv, m, kw, n_embd, d_pv, gl.wv.data(), d_paq);
+                        }
+                        gpu->rms_norm({d_pq, static_cast<const float *>(gl.q_norm.data()), d_pq, m * n_head, head_dim, eps});
+                        gpu->rms_norm({d_pk, static_cast<const float *>(gl.k_norm.data()), d_pk, m * n_head_kv, head_dim, eps});
+                        gpu->rope_batch({d_pq, m, n_head, head_dim, pos0, rope_base, false,
+                                         static_cast<const float *>(gpu_rope_cos.data()),
+                                         static_cast<const float *>(gpu_rope_sin.data())});
+                        gpu->rope_batch({d_pk, m, n_head_kv, head_dim, pos0, rope_base, false,
+                                         static_cast<const float *>(gpu_rope_cos.data()),
+                                         static_cast<const float *>(gpu_rope_sin.data())});
                     }
-                    gpu->rms_norm({d_pq, static_cast<const float *>(gl.q_norm.data()), d_pq, m * n_head, head_dim, eps});
-                    gpu->rms_norm({d_pk, static_cast<const float *>(gl.k_norm.data()), d_pk, m * n_head_kv, head_dim, eps});
-                    gpu->rope_batch({d_pq, m, n_head, head_dim, pos0, rope_base, false,
-                                     static_cast<const float *>(gpu_rope_cos.data()),
-                                     static_cast<const float *>(gpu_rope_sin.data())});
-                    gpu->rope_batch({d_pk, m, n_head_kv, head_dim, pos0, rope_base, false,
-                                     static_cast<const float *>(gpu_rope_cos.data()),
-                                     static_cast<const float *>(gpu_rope_sin.data())});
 
                     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
                     if (placement.resolved.kv == Device::Gpu) {
@@ -1618,20 +1687,42 @@ struct Model::Impl {
                         }
                         gpu_pattn.upload(pattn.data(), m * qw * sizeof(float));
                     }
-                    gemm_auto(gl.to, n_embd, qw, d_pattn, gl.wo.data(), d_pattn);
+                    if (is_qwen35) gpu->sigmoid_mul(d_pattn, d_pg, m * qw);
+                    gemm_auto(gl.to, n_embd, qw, d_pout, gl.wo.data(), d_pattn);
                     ++attn_idx;
                     pmark(pt_attn, t0);
+                } else if (L.is_gdn) {
+                    const auto t0 = pnow();
+                    const size_t conv_dim = 2 * ssm_n_group * ssm_d_state + ssm_d_inner;
+                    gemm_auto(gl.t_gdn_qkv, conv_dim, n_embd, d_pbcx, gl.gdn_qkv.data(), d_pnorm);
+                    gemm_auto(gl.t_gdn_gate, ssm_d_inner, n_embd, static_cast<float *>(gpu_pgdn_z.data()), gl.gdn_gate.data(), d_pnorm);
+                    gemm_auto(gl.t_ssm_alpha, ssm_dt_rank, n_embd, static_cast<float *>(gpu_pgdn_alpha.data()), gl.ssm_alpha.data(), d_pnorm);
+                    gemm_auto(gl.t_ssm_beta, ssm_dt_rank, n_embd, static_cast<float *>(gpu_pgdn_beta.data()), gl.ssm_beta.data(), d_pnorm);
+                    float * dhist = static_cast<float *>(gpu_gdn_conv_hist.data()) + gdn_idx * (ssm_d_conv - 1) * conv_dim;
+                    float * dstate = static_cast<float *>(gpu_gdn_state.data()) + gdn_idx * ssm_dt_rank * ssm_d_state * ssm_d_state;
+                    gpu->gdn_conv_silu(d_pbcx, dhist, static_cast<const float *>(gl.ssm_conv1d.data()), d_pspr, m, conv_dim, ssm_d_conv - 1);
+                    gpu->gdn_delta(d_pspr,
+                                   static_cast<const float *>(gpu_pgdn_alpha.data()),
+                                   static_cast<const float *>(gpu_pgdn_beta.data()),
+                                   static_cast<const float *>(gl.ssm_dt_bias.data()),
+                                   static_cast<const float *>(gl.ssm_a.data()),
+                                   static_cast<const float *>(gpu_pgdn_z.data()),
+                                   static_cast<const float *>(gl.ssm_norm.data()),
+                                   dstate, d_pattn, m, ssm_n_group, ssm_dt_rank, ssm_d_state, eps);
+                    gemm_auto(gl.t_ssm_out, n_embd, ssm_d_inner, d_pout, gl.ssm_out.data(), d_pattn);
+                    ++gdn_idx;
+                    pmark(pt_conv, t0);
                 } else {
                     const auto t0 = pnow();
                     gemm_auto(gl.t_in, 3 * n_embd, n_embd, d_pbcx, gl.in_proj.data(), d_pnorm);
                     auto * dhist = static_cast<float *>(gpu_conv_state.data()) + il * d_conv * n_embd;
                     gpu->shortconv_prefill({d_pbcx, dhist, static_cast<const float *>(gl.conv.data()),
                                             m, d_conv, n_embd, d_pspr, d_hist_ring, hist_tok_stride, il});
-                    gemm_auto(gl.t_out, n_embd, n_embd, d_pattn, gl.out_proj.data(), d_pspr);
+                    gemm_auto(gl.t_out, n_embd, n_embd, d_pout, gl.out_proj.data(), d_pspr);
                     pmark(pt_conv, t0);
                 }
 
-                gpu->vec_add({d_px, d_pattn, m * n_embd});
+                gpu->vec_add({d_px, d_pout, m * n_embd});
                 gpu->rms_norm({d_px, static_cast<const float *>(gl.ffn_norm.data()), d_pnorm, m, n_embd, eps});
 
                 if (!L.moe) {
@@ -1640,7 +1731,7 @@ struct Model::Impl {
                         gpu_gemm_f32(*gpu, gl.tg, m, 2 * n_ff, n_embd, d_pg, gl.w_gu.data(), d_pnorm, gpu_pw_f16.data());
                         gpu->silu_mul_strided(d_pg, d_pu, m, n_ff);
                         gemm_auto(gl.td, n_embd, n_ff, d_pout, gl.down.data(), d_pu);
-                    } else if (m >= 16 || gl.tg == GGML_TYPE_GPU_Q4_K || gl.tg == GGML_TYPE_GPU_Q6_K) {
+                    } else if (m >= 16 || (gl.tg != 12 && gl.tg != 14) || (gl.tu != 12 && gl.tu != 14)) {
                         gpu_gemm_f32(*gpu, gl.tg, m, n_ff, n_embd, d_pg, gl.gate.data(), d_pnorm, gpu_pw_f16.data());
                         gpu_gemm_f32(*gpu, gl.tu, m, n_ff, n_embd, d_pu, gl.up.data(), d_pnorm, gpu_pw_f16.data());
                         gpu->silu_mul({d_pg, d_pu, d_pg, m * n_ff});
@@ -1925,10 +2016,11 @@ struct Model::Impl {
         const size_t kv_stride = n_head_kv * head_dim;
         const size_t d_conv = l_cache - 1;
         size_t attn_idx = 0;
+        size_t gdn_idx = 0;
 
         if (n_layer > 0) {
             const auto t0 = now_if();
-            const bool need_norm0 = !dump_dir.empty();
+            const bool need_norm0 = !dump_dir.empty() || is_qwen35;
             gpu->rms_norm_q8_K(dx, static_cast<const float *>(gpu_layers[0].attn_norm.data()),
                                need_norm0 ? dnorm : nullptr, daq, n_embd, eps);
             mark(gt_norm, t0);
@@ -1947,17 +2039,28 @@ struct Model::Impl {
                 const auto t0 = now_if();
                 const size_t qw = n_head * head_dim;
                 const size_t kw = kv_stride;
-                gpu_gemv(*gpu, gl.tq, qw, n_embd, dq, gl.wq.data(), daq);
-                gpu_gemv(*gpu, gl.tk, kw, n_embd, dk, gl.wk.data(), daq);
-                gpu_gemv(*gpu, gl.tv, kw, n_embd, dv, gl.wv.data(), daq);
-                gpu->rms_norm({dq, static_cast<const float *>(gl.q_norm.data()), dq, n_head, head_dim, eps});
-                gpu->rms_norm({dk, static_cast<const float *>(gl.k_norm.data()), dk, n_head_kv, head_dim, eps});
-                gpu->rope({dq, n_head, head_dim, pos, rope_base, false, d_pos,
-                           static_cast<const float *>(gpu_rope_cos.data()),
-                           static_cast<const float *>(gpu_rope_sin.data())});
-                gpu->rope({dk, n_head_kv, head_dim, pos, rope_base, false, d_pos,
-                           static_cast<const float *>(gpu_rope_cos.data()),
-                           static_cast<const float *>(gpu_rope_sin.data())});
+                if (is_qwen35) {
+                    gpu_mm(*gpu, gl.tq, 2 * qw, n_embd, static_cast<float *>(gpu_q_gate.data()), gl.wq.data(), dnorm, daq);
+                    gpu->split_q_gate_rows(static_cast<const float *>(gpu_q_gate.data()), dq, dgate, 1, n_head, head_dim);
+                    gpu_mm(*gpu, gl.tk, kw, n_embd, dk, gl.wk.data(), dnorm, daq);
+                    gpu_mm(*gpu, gl.tv, kw, n_embd, dv, gl.wv.data(), dnorm, daq);
+                    gpu->rms_norm_heads(dq, static_cast<const float *>(gl.q_norm.data()), dq, n_head, head_dim, eps);
+                    gpu->rms_norm_heads(dk, static_cast<const float *>(gl.k_norm.data()), dk, n_head_kv, head_dim, eps);
+                    gpu->rope_partial_neox(dq, 1, n_head, head_dim, rotary_dim, pos, rope_base, d_pos);
+                    gpu->rope_partial_neox(dk, 1, n_head_kv, head_dim, rotary_dim, pos, rope_base, d_pos);
+                } else {
+                    gpu_gemv(*gpu, gl.tq, qw, n_embd, dq, gl.wq.data(), daq);
+                    gpu_gemv(*gpu, gl.tk, kw, n_embd, dk, gl.wk.data(), daq);
+                    gpu_gemv(*gpu, gl.tv, kw, n_embd, dv, gl.wv.data(), daq);
+                    gpu->rms_norm({dq, static_cast<const float *>(gl.q_norm.data()), dq, n_head, head_dim, eps});
+                    gpu->rms_norm({dk, static_cast<const float *>(gl.k_norm.data()), dk, n_head_kv, head_dim, eps});
+                    gpu->rope({dq, n_head, head_dim, pos, rope_base, false, d_pos,
+                               static_cast<const float *>(gpu_rope_cos.data()),
+                               static_cast<const float *>(gpu_rope_sin.data())});
+                    gpu->rope({dk, n_head_kv, head_dim, pos, rope_base, false, d_pos,
+                               static_cast<const float *>(gpu_rope_cos.data()),
+                               static_cast<const float *>(gpu_rope_sin.data())});
+                }
 
                 const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
                 if (placement.resolved.kv == Device::Gpu) {
@@ -1999,27 +2102,49 @@ struct Model::Impl {
                     attention_decode_grouped_mt(a, attn_scratch.data(), pool);
                     gpu_attn_out.upload(attn_out.data(), qw * sizeof(float));
                 }
-                gpu_mm(*gpu, gl.to, n_embd, qw, dattn, gl.wo.data(), dattn, daq);
+                if (is_qwen35) gpu->sigmoid_mul(dattn, dgate, qw);
+                gpu_mm(*gpu, gl.to, n_embd, qw, ddown, gl.wo.data(), dattn, daq);
                 ++attn_idx;
                 mark(gt_attn, t0);
+            } else if (L.is_gdn) {
+                const auto t0 = now_if();
+                const size_t conv_dim = 2 * ssm_n_group * ssm_d_state + ssm_d_inner;
+                gpu_mm(*gpu, gl.t_gdn_qkv, conv_dim, n_embd, dbcx, gl.gdn_qkv.data(), dnorm, daq);
+                gpu_mm(*gpu, gl.t_gdn_gate, ssm_d_inner, n_embd, static_cast<float *>(gpu_gdn_z.data()), gl.gdn_gate.data(), dnorm, daq);
+                gpu_mm(*gpu, gl.t_ssm_alpha, ssm_dt_rank, n_embd, static_cast<float *>(gpu_gdn_alpha.data()), gl.ssm_alpha.data(), dnorm, daq);
+                gpu_mm(*gpu, gl.t_ssm_beta, ssm_dt_rank, n_embd, static_cast<float *>(gpu_gdn_beta.data()), gl.ssm_beta.data(), dnorm, daq);
+                float * dhist = static_cast<float *>(gpu_gdn_conv_hist.data()) + gdn_idx * (ssm_d_conv - 1) * conv_dim;
+                float * dstate = static_cast<float *>(gpu_gdn_state.data()) + gdn_idx * ssm_dt_rank * ssm_d_state * ssm_d_state;
+                gpu->gdn_conv_silu(dbcx, dhist, static_cast<const float *>(gl.ssm_conv1d.data()), dspr, 1, conv_dim, ssm_d_conv - 1);
+                gpu->gdn_delta(dspr,
+                               static_cast<const float *>(gpu_gdn_alpha.data()),
+                               static_cast<const float *>(gpu_gdn_beta.data()),
+                               static_cast<const float *>(gl.ssm_dt_bias.data()),
+                               static_cast<const float *>(gl.ssm_a.data()),
+                               static_cast<const float *>(gpu_gdn_z.data()),
+                               static_cast<const float *>(gl.ssm_norm.data()),
+                               dstate, dattn, 1, ssm_n_group, ssm_dt_rank, ssm_d_state, eps);
+                gpu_mm(*gpu, gl.t_ssm_out, n_embd, ssm_d_inner, ddown, gl.ssm_out.data(), dattn, daq);
+                ++gdn_idx;
+                mark(gt_conv, t0);
             } else {
                 const auto t0 = now_if();
                 gpu_gemv(*gpu, gl.t_in, 3 * n_embd, n_embd, dbcx, gl.in_proj.data(), daq);
                 auto * dhist = static_cast<float *>(gpu_conv_state.data()) + il * d_conv * n_embd;
                 gpu->shortconv_step({dbcx, dbcx + n_embd, dbcx + 2 * n_embd, dhist,
                                      static_cast<const float *>(gl.conv.data()), d_conv, n_embd, dspr});
-                gpu_mm(*gpu, gl.t_out, n_embd, n_embd, dattn, gl.out_proj.data(), dspr, daq);
+                gpu_mm(*gpu, gl.t_out, n_embd, n_embd, ddown, gl.out_proj.data(), dspr, daq);
                 mark(gt_conv, t0);
             }
 
             if (pos == dump_pos && !dump_dir.empty()) {
-                gpu_attn_out.download(attn_out.data(), n_embd * sizeof(float));
+                gpu_ffn_down.download(attn_out.data(), n_embd * sizeof(float));
                 dump(("mixer" + std::to_string(il)).c_str(), attn_out.data(), n_embd);
             }
-            const bool need_ffn_f32 = !dump_dir.empty() || L.moe;
+            const bool need_ffn_f32 = !dump_dir.empty() || L.moe || is_qwen35;
             {
                 const auto t0 = now_if();
-                gpu->add_rms_norm_q8_K(dx, dattn, static_cast<const float *>(gl.ffn_norm.data()),
+                gpu->add_rms_norm_q8_K(dx, ddown, static_cast<const float *>(gl.ffn_norm.data()),
                                        need_ffn_f32 ? dnorm : nullptr, daq, n_embd, eps);
                 mark(gt_norm, t0);
             }
@@ -2182,8 +2307,13 @@ struct Model::Impl {
                 mark(gt_moe, t0);
             } else {
                 const auto t0 = now_if();
-                gpu_gemv(*gpu, gl.tg, n_ff, n_embd, dgate, gl.gate.data(), daq);
-                gpu_gemv(*gpu, gl.tu, n_ff, n_embd, dup, gl.up.data(), daq);
+                if (is_qwen35) {
+                    gpu_mm(*gpu, gl.tg, n_ff, n_embd, dgate, gl.gate.data(), dnorm, daq);
+                    gpu_mm(*gpu, gl.tu, n_ff, n_embd, dup, gl.up.data(), dnorm, daq);
+                } else {
+                    gpu_gemv(*gpu, gl.tg, n_ff, n_embd, dgate, gl.gate.data(), daq);
+                    gpu_gemv(*gpu, gl.tu, n_ff, n_embd, dup, gl.up.data(), daq);
+                }
                 gpu->silu_mul({dgate, dup, dgate, n_ff});
                 gpu_mm(*gpu, gl.td, n_embd, n_ff, ddown, gl.down.data(), dgate, daq);
                 mark(gt_dense, t0);
@@ -2192,7 +2322,7 @@ struct Model::Impl {
             const float * next_w = (il + 1 < n_layer)
                 ? static_cast<const float *>(gpu_layers[il + 1].attn_norm.data())
                 : static_cast<const float *>(gpu_out_norm.data());
-            const bool need_next_f32 = (il + 1 < n_layer) && !dump_dir.empty();
+            const bool need_next_f32 = ((il + 1 < n_layer) && !dump_dir.empty()) || is_qwen35;
             {
                 const auto t0 = now_if();
                 gpu->add_rms_norm_q8_K(dx, ddown, next_w,
@@ -2209,7 +2339,11 @@ struct Model::Impl {
 
         {
             const auto t0 = now_if();
-            gpu_gemv(*gpu, gpu_t_tok_embd, n_vocab, n_embd, dlogits, gpu_tok_embd.data(), daq);
+            if (is_qwen35) {
+                gpu_mm(*gpu, gpu_t_tok_embd, n_vocab, n_embd, dlogits, gpu_tok_embd.data(), dnorm, daq);
+            } else {
+                gpu_gemv(*gpu, gpu_t_tok_embd, n_vocab, n_embd, dlogits, gpu_tok_embd.data(), daq);
+            }
             mark(gt_lm, t0);
         }
         if (gprof) {
@@ -2366,52 +2500,83 @@ void Model::load(const std::string & path, size_t n_ctx) {
     m.file.open(path);
     m.n_ctx = n_ctx;
     const GgufFile & f = m.file;
-    m.n_embd = f.u32("lfm2moe.embedding_length");
-    m.n_layer = f.u32("lfm2moe.block_count");
-    m.n_head = f.u32("lfm2moe.attention.head_count");
-    m.n_ff = f.u32("lfm2moe.feed_forward_length");
-    m.n_expert = f.u32("lfm2moe.expert_count");
-    m.n_expert_used = f.u32("lfm2moe.expert_used_count");
-    m.n_ff_exp = f.u32("lfm2moe.expert_feed_forward_length");
-    m.eps = f.f32("lfm2moe.attention.layer_norm_rms_epsilon");
-    m.rope_base = f.f32("lfm2moe.rope.freq_base");
-    if (f.has_key("lfm2moe.shortconv.l_cache")) m.l_cache = f.u32("lfm2moe.shortconv.l_cache");
-    if (f.has_key("lfm2moe.expert_gating_func")) m.sigmoid_gate = f.u32("lfm2moe.expert_gating_func") == 2;
+    const std::string arch = f.architecture();
+    if (arch == "qwen35") {
+        m.is_qwen35 = true;
+        m.n_embd = f.u32("qwen35.embedding_length");
+        const uint32_t total_blks = f.u32("qwen35.block_count");
+        const uint32_t mtp = f.has_key("qwen35.nextn_predict_layers") ? f.u32("qwen35.nextn_predict_layers") : 0;
+        m.n_layer = total_blks > mtp ? (total_blks - mtp) : total_blks;
+        m.n_head = f.u32("qwen35.attention.head_count");
+        m.n_head_kv = f.u32("qwen35.attention.head_count_kv");
+        m.n_ff = f.u32("qwen35.feed_forward_length");
+        m.head_dim = f.u32("qwen35.attention.key_length");
+        m.rotary_dim = f.has_key("qwen35.rope.dimension_count") ? f.u32("qwen35.rope.dimension_count") : 64;
+        m.eps = f.f32("qwen35.attention.layer_norm_rms_epsilon");
+        m.rope_base = f.f32("qwen35.rope.freq_base");
+        m.ssm_d_conv = f.u32("qwen35.ssm.conv_kernel");
+        m.ssm_d_state = f.u32("qwen35.ssm.state_size");
+        m.ssm_n_group = f.u32("qwen35.ssm.group_count");
+        m.ssm_dt_rank = f.u32("qwen35.ssm.time_step_rank");
+        m.ssm_d_inner = f.u32("qwen35.ssm.inner_size");
+        m.full_attn_interval = f.has_key("qwen35.full_attention_interval") ? f.u32("qwen35.full_attention_interval") : 4;
+        m.l_cache = m.ssm_d_conv;
+        m.n_expert = 0; m.n_expert_used = 0; m.n_ff_exp = 0;
+        if (m.head_dim > 64 && (m.cfg.gpu_kv_dtype == KvDtype::Int4 || m.cfg.gpu_kv_dtype == KvDtype::Int8)) {
+            m.cfg.gpu_kv_dtype = KvDtype::Fp16;
+        }
+    } else {
+        m.n_embd = f.u32("lfm2moe.embedding_length");
+        m.n_layer = f.u32("lfm2moe.block_count");
+        m.n_head = f.u32("lfm2moe.attention.head_count");
+        m.n_ff = f.u32("lfm2moe.feed_forward_length");
+        m.n_expert = f.u32("lfm2moe.expert_count");
+        m.n_expert_used = f.u32("lfm2moe.expert_used_count");
+        m.n_ff_exp = f.u32("lfm2moe.expert_feed_forward_length");
+        m.eps = f.f32("lfm2moe.attention.layer_norm_rms_epsilon");
+        m.rope_base = f.f32("lfm2moe.rope.freq_base");
+        if (f.has_key("lfm2moe.shortconv.l_cache")) m.l_cache = f.u32("lfm2moe.shortconv.l_cache");
+        if (f.has_key("lfm2moe.expert_gating_func")) m.sigmoid_gate = f.u32("lfm2moe.expert_gating_func") == 2;
 
-    if (m.l_cache == 0) throw std::runtime_error("kata: l_cache must be positive");
-    if (m.n_expert_used == 0 || m.n_expert_used > m.n_expert)
-        throw std::runtime_error("kata: invalid n_expert_used: " + std::to_string(m.n_expert_used));
-    if (m.n_expert_used > 16)
-        throw std::runtime_error("kata: n_expert_used exceeds supported maximum (16): " + std::to_string(m.n_expert_used));
-    if (m.n_head == 0 || m.n_embd % m.n_head != 0)
-        throw std::runtime_error("kata: n_embd must be divisible by n_head");
-    m.head_dim = m.n_embd / m.n_head;
+        if (m.l_cache == 0) throw std::runtime_error("kata: l_cache must be positive");
+        if (m.n_expert_used == 0 || m.n_expert_used > m.n_expert)
+            throw std::runtime_error("kata: invalid n_expert_used: " + std::to_string(m.n_expert_used));
+        if (m.n_expert_used > 16)
+            throw std::runtime_error("kata: n_expert_used exceeds supported maximum (16): " + std::to_string(m.n_expert_used));
+        if (m.n_head == 0 || m.n_embd % m.n_head != 0)
+            throw std::runtime_error("kata: n_embd must be divisible by n_head");
+        m.head_dim = m.n_embd / m.n_head;
+        m.rotary_dim = m.head_dim;
+    }
 
     const GgufTensor * te = f.find("token_embd.weight");
     if (!te) throw std::runtime_error("kata: missing token_embd.weight");
     m.tok_embd = f.data(*te);
     m.t_tok_embd = te->type;
     m.n_vocab = te->dims[1];
-    m.out_norm = require(f, "token_embd_norm.weight");
-    // k/v projections are the only place the kv-head count shows up as a shape.
-    for (size_t il = 0; il < m.n_layer; ++il) {
-        if (const GgufTensor * t = f.find("blk." + std::to_string(il) + ".attn_k.weight")) {
-            if (t->dims[1] % m.head_dim != 0)
-                throw std::runtime_error("kata: attn_k dim not divisible by head_dim");
-            m.n_head_kv = t->dims[1] / m.head_dim;
-            break;
+    m.out_norm = f.find("output_norm.weight") ? require(f, "output_norm.weight") : require(f, "token_embd_norm.weight");
+    if (!m.is_qwen35) {
+        // k/v projections are the only place the kv-head count shows up as a shape.
+        for (size_t il = 0; il < m.n_layer; ++il) {
+            if (const GgufTensor * t = f.find("blk." + std::to_string(il) + ".attn_k.weight")) {
+                if (t->dims[1] % m.head_dim != 0)
+                    throw std::runtime_error("kata: attn_k dim not divisible by head_dim");
+                m.n_head_kv = t->dims[1] / m.head_dim;
+                break;
+            }
         }
+        if (m.n_head_kv == 0) throw std::runtime_error("kata: no attention layer found");
     }
-    if (m.n_head_kv == 0) throw std::runtime_error("kata: no attention layer found");
 
     m.layers.resize(m.n_layer);
     for (size_t il = 0; il < m.n_layer; ++il) {
         Layer & L = m.layers[il];
         const std::string p = "blk." + std::to_string(il) + ".";
         L.attn_norm = require(f, p + "attn_norm.weight");
-        L.ffn_norm = require(f, p + "ffn_norm.weight");
-        L.attn = f.find(p + "attn_q.weight") != nullptr;
-        L.moe = f.find(p + "ffn_gate_inp.weight") != nullptr;
+        L.ffn_norm = require(f, p + (m.is_qwen35 ? "post_attention_norm.weight" : "ffn_norm.weight"));
+        L.attn = m.is_qwen35 ? (((il + 1) % m.full_attn_interval) == 0) : (f.find(p + "attn_q.weight") != nullptr);
+        L.is_gdn = m.is_qwen35 && !L.attn;
+        L.moe = !m.is_qwen35 && (f.find(p + "ffn_gate_inp.weight") != nullptr);
         if (L.attn) {
             L.wq = require(f, p + "attn_q.weight"); L.tq = type_of(f, p + "attn_q.weight");
             L.wk = require(f, p + "attn_k.weight"); L.tk = type_of(f, p + "attn_k.weight");
@@ -2419,6 +2584,16 @@ void Model::load(const std::string & path, size_t n_ctx) {
             L.wo = require(f, p + "attn_output.weight"); L.to = type_of(f, p + "attn_output.weight");
             L.q_norm = require(f, p + "attn_q_norm.weight");
             L.k_norm = require(f, p + "attn_k_norm.weight");
+        } else if (L.is_gdn) {
+            L.gdn_qkv = require(f, p + "attn_qkv.weight"); L.t_gdn_qkv = type_of(f, p + "attn_qkv.weight");
+            L.gdn_gate = require(f, p + "attn_gate.weight"); L.t_gdn_gate = type_of(f, p + "attn_gate.weight");
+            L.ssm_conv1d = require(f, p + "ssm_conv1d.weight");
+            L.ssm_dt_bias = require(f, p + "ssm_dt.bias");
+            L.ssm_a = require(f, p + "ssm_a");
+            L.ssm_norm = require(f, p + "ssm_norm.weight");
+            L.ssm_alpha = require(f, p + "ssm_alpha.weight"); L.t_ssm_alpha = type_of(f, p + "ssm_alpha.weight");
+            L.ssm_beta = require(f, p + "ssm_beta.weight"); L.t_ssm_beta = type_of(f, p + "ssm_beta.weight");
+            L.ssm_out = require(f, p + "ssm_out.weight"); L.t_ssm_out = type_of(f, p + "ssm_out.weight");
         } else {
             L.conv = require(f, p + "shortconv.conv.weight");
             {
@@ -2520,6 +2695,8 @@ void Model::reset() {
     if (m.gpu_k_cache.valid()) m.gpu_k_cache.zero();
     if (m.gpu_v_cache.valid()) m.gpu_v_cache.zero();
     if (m.gpu_conv_state.valid()) m.gpu_conv_state.zero();
+    if (m.gpu_gdn_conv_hist.valid()) m.gpu_gdn_conv_hist.zero();
+    if (m.gpu_gdn_state.valid()) m.gpu_gdn_state.zero();
 }
 
 std::vector<float> Model::save_conv_state() const {

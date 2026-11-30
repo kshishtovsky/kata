@@ -349,6 +349,40 @@ public:
         hip_kernels::split_qkv_rows(stream_, qkv, q, k, v, m, qw, kw);
     }
 
+    void split_q_gate_rows(const float * qg, float * q, float * gate,
+                           size_t m, size_t n_heads, size_t head_dim) const override {
+        hip_kernels::split_q_gate_rows(stream_, qg, q, gate, m, n_heads, head_dim);
+    }
+
+    void rms_norm_heads(const float * x, const float * w, float * out,
+                        size_t n_vecs, size_t head_dim, float eps) const override {
+        hip_kernels::rms_norm_heads(stream_, x, w, out, n_vecs, head_dim, eps);
+    }
+
+    void rope_partial_neox(float * x, size_t m, size_t n_heads, size_t head_dim,
+                           size_t rotary_dim, size_t pos0, float theta_base,
+                           const size_t * d_pos) const override {
+        hip_kernels::rope_partial_neox(stream_, x, m, n_heads, head_dim, rotary_dim, pos0, theta_base, d_pos);
+    }
+
+    void sigmoid_mul(float * out, const float * gate, size_t n) const override {
+        hip_kernels::sigmoid_mul(stream_, out, gate, n);
+    }
+
+    void gdn_conv_silu(const float * qkv, float * conv_hist, const float * conv_w,
+                       float * qkv_out, size_t m, size_t conv_dim, size_t d_conv) const override {
+        hip_kernels::gdn_conv_silu(stream_, qkv, conv_hist, conv_w, qkv_out, m, conv_dim, d_conv);
+    }
+
+    void gdn_delta(const float * qkv_conv, const float * alpha, const float * beta,
+                   const float * dt_bias, const float * ssm_a, const float * z,
+                   const float * ssm_norm, float * state, float * out,
+                   size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim,
+                   float eps) const override {
+        hip_kernels::gdn_delta(stream_, qkv_conv, alpha, beta, dt_bias, ssm_a, z, ssm_norm,
+                               state, out, m, n_k_heads, n_v_heads, head_dim, eps);
+    }
+
     void silu_mul_strided(const float * gu, float * out, size_t m, size_t n_ff) const override {
         hip_kernels::silu_mul_strided(stream_, gu, out, m, n_ff);
     }

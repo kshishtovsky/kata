@@ -311,6 +311,21 @@ public:
     virtual void silu_mul(const SiluMulArgs &) const = 0;
     virtual void split_qkv_rows(const float * qkv, float * q, float * k, float * v,
                                 size_t m, size_t qw, size_t kw) const {}
+    virtual void split_q_gate_rows(const float * qg, float * q, float * gate,
+                                   size_t m, size_t n_heads, size_t head_dim) const {}
+    virtual void rms_norm_heads(const float * x, const float * w, float * out,
+                                size_t n_vecs, size_t head_dim, float eps) const {}
+    virtual void rope_partial_neox(float * x, size_t m, size_t n_heads, size_t head_dim,
+                                   size_t rotary_dim, size_t pos0, float theta_base,
+                                   const size_t * d_pos = nullptr) const {}
+    virtual void sigmoid_mul(float * out, const float * gate, size_t n) const {}
+    virtual void gdn_conv_silu(const float * qkv, float * conv_hist, const float * conv_w,
+                               float * qkv_out, size_t m, size_t conv_dim, size_t d_conv) const {}
+    virtual void gdn_delta(const float * qkv_conv, const float * alpha, const float * beta,
+                           const float * dt_bias, const float * ssm_a, const float * z,
+                           const float * ssm_norm, float * state, float * out,
+                           size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim,
+                           float eps) const {}
     virtual void silu_mul_strided(const float * gu, float * out, size_t m, size_t n_ff) const {}
     virtual void vec_add(const VecAddArgs &) const = 0;
     virtual void quantize_q8_K(const float * src, void * dst_q8_K, size_t cols) const = 0;

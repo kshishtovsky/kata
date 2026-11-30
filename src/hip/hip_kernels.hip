@@ -442,9 +442,10 @@ __global__ void write_kv_kernel(void * __restrict__ k_cache,
 
 // GQA-grouped decode attention (EXP-0075 / EXP-0090): all `group` query heads
 // sharing a KV head read K[t] and V[t] once together, cutting KV traffic 4x.
+template <bool IsFp16 = false>
 __global__ void attn_decode_gqa_kernel(const float * __restrict__ q,
-                                       const float * __restrict__ k_cache,
-                                       const float * __restrict__ v_cache,
+                                       const void * __restrict__ k_cache,
+                                       const void * __restrict__ v_cache,
                                        size_t n_kv, const size_t * __restrict__ d_pos,
                                        size_t n_ctx, size_t n_heads, size_t n_kv_heads,
                                        size_t head_dim, float scale,
@@ -456,8 +457,7 @@ __global__ void attn_decode_gqa_kernel(const float * __restrict__ q,
     const size_t tid = threadIdx.x;
     const size_t qh0 = kvh * group;
 
-    const float * k_head = k_cache + kvh * n_ctx * head_dim;
-    const float * v_head = v_cache + kvh * n_ctx * head_dim;
+    const size_t head_off = kvh * n_ctx * head_dim;
 
     float q_reg[8] = {};
     float acc[8] = {};
@@ -471,8 +471,16 @@ __global__ void attn_decode_gqa_kernel(const float * __restrict__ q,
 
     __shared__ float s_red[8][256];
     for (size_t t = 0; t < kv_len; ++t) {
-        const float k_val = (tid < head_dim) ? k_head[t * head_dim + tid] : 0.0f;
-        const float v_val = (tid < head_dim) ? v_head[t * head_dim + tid] : 0.0f;
+        float k_val = 0.0f, v_val = 0.0f;
+        if (tid < head_dim) {
+            if constexpr (IsFp16) {
+                k_val = static_cast<float>(static_cast<const _Float16 *>(k_cache)[head_off + t * head_dim + tid]);
+                v_val = static_cast<float>(static_cast<const _Float16 *>(v_cache)[head_off + t * head_dim + tid]);
+            } else {
+                k_val = static_cast<const float *>(k_cache)[head_off + t * head_dim + tid];
+                v_val = static_cast<const float *>(v_cache)[head_off + t * head_dim + tid];
+            }
+        }
         for (size_t g = 0; g < group && g < 8; ++g) {
             s_red[g][tid] = q_reg[g] * k_val;
         }
@@ -1722,10 +1730,15 @@ void attn_decode(hipStream_t stream, const float * q, const void * k_cache,
     }
     unsigned int threads = 64;
     while (threads < head_dim && threads < 256) threads <<= 1;
-    hipLaunchKernelGGL(attn_decode_gqa_kernel, dim3(static_cast<unsigned int>(n_kv_heads)),
-                       dim3(threads), 0, stream, q, static_cast<const float *>(k_cache),
-                       static_cast<const float *>(v_cache), n_kv, d_pos, n_ctx,
-                       n_heads, n_kv_heads, head_dim, scale, out);
+    if (kv_dtype == kata::KvDtype::Fp16) {
+        hipLaunchKernelGGL((attn_decode_gqa_kernel<true>), dim3(static_cast<unsigned int>(n_kv_heads)),
+                           dim3(threads), 0, stream, q, k_cache, v_cache, n_kv, d_pos, n_ctx,
+                           n_heads, n_kv_heads, head_dim, scale, out);
+    } else {
+        hipLaunchKernelGGL((attn_decode_gqa_kernel<false>), dim3(static_cast<unsigned int>(n_kv_heads)),
+                           dim3(threads), 0, stream, q, k_cache, v_cache, n_kv, d_pos, n_ctx,
+                           n_heads, n_kv_heads, head_dim, scale, out);
+    }
 }
 
 void gemv_f32(hipStream_t stream, size_t rows, size_t cols, float * out,
@@ -2771,9 +2784,10 @@ __global__ void write_kv_batch_kernel(void * __restrict__ k_cache,
     }
 }
 
+template <bool IsFp16 = false>
 __global__ void attn_prefill_gqa_kernel(const float * __restrict__ q,
-                                        const float * __restrict__ k_cache,
-                                        const float * __restrict__ v_cache,
+                                        const void * __restrict__ k_cache,
+                                        const void * __restrict__ v_cache,
                                         size_t pos0, size_t n_ctx,
                                         size_t n_heads, size_t n_kv_heads,
                                         size_t head_dim, float scale,
@@ -2788,8 +2802,7 @@ __global__ void attn_prefill_gqa_kernel(const float * __restrict__ q,
     const float * q_row = q + tok * n_heads * head_dim;
     float * out_row = out + tok * n_heads * head_dim;
 
-    const float * k_head = k_cache + kvh * n_ctx * head_dim;
-    const float * v_head = v_cache + kvh * n_ctx * head_dim;
+    const size_t head_off = kvh * n_ctx * head_dim;
 
     float q_reg[8] = {};
     float acc[8] = {};
@@ -2803,8 +2816,16 @@ __global__ void attn_prefill_gqa_kernel(const float * __restrict__ q,
 
     __shared__ float s_red[8][256];
     for (size_t t = 0; t < kv_len; ++t) {
-        const float k_val = (tid < head_dim) ? k_head[t * head_dim + tid] : 0.0f;
-        const float v_val = (tid < head_dim) ? v_head[t * head_dim + tid] : 0.0f;
+        float k_val = 0.0f, v_val = 0.0f;
+        if (tid < head_dim) {
+            if constexpr (IsFp16) {
+                k_val = static_cast<float>(static_cast<const _Float16 *>(k_cache)[head_off + t * head_dim + tid]);
+                v_val = static_cast<float>(static_cast<const _Float16 *>(v_cache)[head_off + t * head_dim + tid]);
+            } else {
+                k_val = static_cast<const float *>(k_cache)[head_off + t * head_dim + tid];
+                v_val = static_cast<const float *>(v_cache)[head_off + t * head_dim + tid];
+            }
+        }
         for (size_t g = 0; g < group && g < 8; ++g) s_red[g][tid] = q_reg[g] * k_val;
         __syncthreads();
         for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {
@@ -5447,11 +5468,19 @@ void attn_prefill(hipStream_t stream, const kata::AttnPrefillArgs & a) {
     }
     unsigned int threads = 64;
     while (threads < a.head_dim && threads < 256) threads <<= 1;
-    hipLaunchKernelGGL(attn_prefill_gqa_kernel,
-                       dim3(static_cast<unsigned int>(a.n_kv_heads), static_cast<unsigned int>(a.m)),
-                       dim3(threads), 0, stream,
-                       a.q, static_cast<const float *>(a.k_cache), static_cast<const float *>(a.v_cache),
-                       a.pos0, a.n_ctx, a.n_heads, a.n_kv_heads, a.head_dim, a.scale, a.out);
+    if (a.kv_dtype == kata::KvDtype::Fp16) {
+        hipLaunchKernelGGL((attn_prefill_gqa_kernel<true>),
+                           dim3(static_cast<unsigned int>(a.n_kv_heads), static_cast<unsigned int>(a.m)),
+                           dim3(threads), 0, stream,
+                           a.q, a.k_cache, a.v_cache,
+                           a.pos0, a.n_ctx, a.n_heads, a.n_kv_heads, a.head_dim, a.scale, a.out);
+    } else {
+        hipLaunchKernelGGL((attn_prefill_gqa_kernel<false>),
+                           dim3(static_cast<unsigned int>(a.n_kv_heads), static_cast<unsigned int>(a.m)),
+                           dim3(threads), 0, stream,
+                           a.q, a.k_cache, a.v_cache,
+                           a.pos0, a.n_ctx, a.n_heads, a.n_kv_heads, a.head_dim, a.scale, a.out);
+    }
 }
 
 void shortconv_prefill(hipStream_t stream, const kata::ShortconvPrefillArgs & a) {
@@ -5941,6 +5970,312 @@ void gemm_typed_f32(hipStream_t stream, uint32_t ggml_type, const kata::GemmArgs
         case 29: launch(std::integral_constant<int, 29>{}); break;
         default: break;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Qwen3.5 / Gated DeltaNet kernels
+// ---------------------------------------------------------------------------
+namespace {
+
+__global__ void split_q_gate_rows_kernel(const float * __restrict__ qg,
+                                         float * __restrict__ q,
+                                         float * __restrict__ gate,
+                                         size_t m, size_t n_heads, size_t head_dim) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = m * n_heads * head_dim;
+    if (idx >= total) return;
+    const size_t d = idx % head_dim;
+    const size_t vh = idx / head_dim;
+    const size_t tok = vh / n_heads;
+    const size_t h = vh % n_heads;
+    const size_t src = (tok * n_heads + h) * (2 * head_dim) + d;
+    q[idx] = qg[src];
+    gate[idx] = qg[src + head_dim];
+}
+
+__global__ void rms_norm_heads_kernel(const float * __restrict__ x,
+                                      const float * __restrict__ w,
+                                      float * __restrict__ out,
+                                      size_t n_vecs, size_t head_dim, float eps) {
+    const size_t v = blockIdx.x;
+    if (v >= n_vecs) return;
+    const size_t tid = threadIdx.x;
+    const float * xv = x + v * head_dim;
+    float * ov = out + v * head_dim;
+    float ss = 0.0f;
+    for (size_t i = tid; i < head_dim; i += blockDim.x) {
+        const float val = xv[i];
+        ss += val * val;
+    }
+    __shared__ float sdata[256];
+    sdata[tid] = ss;
+    __syncthreads();
+    for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sdata[0] / static_cast<float>(head_dim) + eps);
+    for (size_t i = tid; i < head_dim; i += blockDim.x) {
+        ov[i] = xv[i] * inv * w[i];
+    }
+}
+
+__global__ void rope_partial_neox_kernel(float * __restrict__ x,
+                                         size_t m, size_t n_heads, size_t head_dim,
+                                         size_t rotary_dim, size_t pos0,
+                                         float theta_base, const size_t * __restrict__ d_pos) {
+    const size_t half = rotary_dim >> 1;
+    const size_t total = m * n_heads * half;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const size_t i = idx % half;
+    const size_t vh = idx / half;
+    const size_t tok = vh / n_heads;
+    const size_t h = vh % n_heads;
+    const size_t p = d_pos ? (*d_pos + tok) : (pos0 + tok);
+    const float freq = powf(theta_base, -2.0f * static_cast<float>(i) / static_cast<float>(rotary_dim));
+    const float ang = static_cast<float>(p) * freq;
+    float s, c;
+    sincosf(ang, &s, &c);
+    float * xh = x + (tok * n_heads + h) * head_dim;
+    const float x0 = xh[i];
+    const float x1 = xh[i + half];
+    xh[i] = x0 * c - x1 * s;
+    xh[i + half] = x0 * s + x1 * c;
+}
+
+__global__ void sigmoid_mul_kernel(float * __restrict__ out, const float * __restrict__ gate, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float g = gate[i];
+        out[i] *= 1.0f / (1.0f + expf(-g));
+    }
+}
+
+__global__ void gdn_conv_silu_kernel(const float * __restrict__ qkv,
+                                     float * __restrict__ conv_hist,
+                                     const float * __restrict__ conv_w,
+                                     float * __restrict__ qkv_out,
+                                     size_t m, size_t conv_dim, size_t d_conv) {
+    const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    const size_t kw = d_conv + 1;
+    const float * w = conv_w + c * kw;
+    float h0 = conv_hist[0 * conv_dim + c];
+    float h1 = (d_conv > 1) ? conv_hist[1 * conv_dim + c] : 0.0f;
+    float h2 = (d_conv > 2) ? conv_hist[2 * conv_dim + c] : 0.0f;
+    for (size_t tok = 0; tok < m; ++tok) {
+        const float x = qkv[tok * conv_dim + c];
+        float sum = w[d_conv] * x;
+        if (d_conv == 3) {
+            sum += w[0] * h0 + w[1] * h1 + w[2] * h2;
+            h0 = h1; h1 = h2; h2 = x;
+        } else {
+            sum += w[0] * h0 + w[1] * h1;
+            h0 = h1; h1 = x;
+        }
+        qkv_out[tok * conv_dim + c] = sum / (1.0f + expf(-sum));
+    }
+    conv_hist[0 * conv_dim + c] = h0;
+    if (d_conv > 1) conv_hist[1 * conv_dim + c] = h1;
+    if (d_conv > 2) conv_hist[2 * conv_dim + c] = h2;
+}
+
+__global__ void gdn_l2_norm_qk_kernel(float * __restrict__ qkv_conv,
+                                      size_t m, size_t conv_dim,
+                                      size_t n_k_heads, size_t head_dim, float eps) {
+    const size_t v = blockIdx.x; // 0 .. m * 2 * n_k_heads - 1
+    const size_t n_vecs = m * 2 * n_k_heads;
+    if (v >= n_vecs) return;
+    const size_t tok = v / (2 * n_k_heads);
+    const size_t hk = v % (2 * n_k_heads);
+    float * vec = qkv_conv + tok * conv_dim + hk * head_dim;
+    const size_t tid = threadIdx.x;
+    float ss = 0.0f;
+    for (size_t i = tid; i < head_dim; i += blockDim.x) {
+        const float val = vec[i];
+        ss += val * val;
+    }
+    __shared__ float sdata[128];
+    sdata[tid] = ss;
+    __syncthreads();
+    for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sdata[0] + eps);
+    for (size_t i = tid; i < head_dim; i += blockDim.x) {
+        vec[i] *= inv;
+    }
+}
+
+__global__ void gdn_delta_kernel(const float * __restrict__ qkv_conv,
+                                 const float * __restrict__ alpha,
+                                 const float * __restrict__ beta,
+                                 const float * __restrict__ dt_bias,
+                                 const float * __restrict__ ssm_a,
+                                 float * __restrict__ state,
+                                 float * __restrict__ out,
+                                 size_t m, size_t n_k_heads, size_t n_v_heads,
+                                 size_t head_dim, float q_scale) {
+    const size_t vh = blockIdx.x;
+    const size_t j0 = static_cast<size_t>(blockIdx.y) * 8;
+    if (vh >= n_v_heads || j0 >= head_dim) return;
+    const size_t tid = threadIdx.x; // 0..127 (head_dim == 128)
+    const size_t wave = tid >> 5;
+    const size_t lane = tid & 31;
+
+    const size_t key_dim = n_k_heads * head_dim;
+    const size_t conv_dim = 2 * key_dim + n_v_heads * head_dim;
+    const size_t kh = vh % n_k_heads;
+
+    float * s_head = state + vh * head_dim * head_dim;
+    float s[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        s[r] = (tid < head_dim) ? s_head[(j0 + r) * head_dim + tid] : 0.0f;
+    }
+
+    const float dt_b = dt_bias[vh];
+    const float a_val = ssm_a[vh];
+    __shared__ float red[4];
+
+    for (size_t tok = 0; tok < m; ++tok) {
+        const float * row = qkv_conv + tok * conv_dim;
+        const float q_i = (tid < head_dim) ? (row[kh * head_dim + tid] * q_scale) : 0.0f;
+        const float k_i = (tid < head_dim) ? row[key_dim + kh * head_dim + tid] : 0.0f;
+        const float * v_row = row + 2 * key_dim + vh * head_dim;
+
+        const float al = alpha[tok * n_v_heads + vh] + dt_b;
+        const float sp = (al > 20.0f) ? al : log1pf(expf(al));
+        const float g = expf(a_val * sp);
+        const float b = 1.0f / (1.0f + expf(-beta[tok * n_v_heads + vh]));
+
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s[r] *= g;
+            float vp = s[r] * k_i;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) vp += __shfl_xor_sync(0xffffffffull, vp, off, 32);
+            if (lane == 0) red[wave] = vp;
+            __syncthreads();
+            const float v_pred = red[0] + red[1] + red[2] + red[3];
+            const float delta = b * (v_row[j0 + r] - v_pred);
+            s[r] += k_i * delta;
+            float o_val = s[r] * q_i;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) o_val += __shfl_xor_sync(0xffffffffull, o_val, off, 32);
+            if (lane == 0) red[wave] = o_val;
+            __syncthreads();
+            if (tid == 0) {
+                out[(tok * n_v_heads + vh) * head_dim + j0 + r] = red[0] + red[1] + red[2] + red[3];
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < head_dim) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s_head[(j0 + r) * head_dim + tid] = s[r];
+        }
+    }
+}
+
+__global__ void gdn_norm_gated_kernel(float * __restrict__ out,
+                                      const float * __restrict__ z,
+                                      const float * __restrict__ w,
+                                      size_t n_vecs, size_t head_dim, float eps) {
+    const size_t v = blockIdx.x;
+    if (v >= n_vecs) return;
+    const size_t tid = threadIdx.x;
+    float * ov = out + v * head_dim;
+    const float * zv = z + v * head_dim;
+    float ss = 0.0f;
+    for (size_t i = tid; i < head_dim; i += blockDim.x) {
+        const float val = ov[i];
+        ss += val * val;
+    }
+    __shared__ float sdata[128];
+    sdata[tid] = ss;
+    __syncthreads();
+    for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sdata[0] / static_cast<float>(head_dim) + eps);
+    for (size_t i = tid; i < head_dim; i += blockDim.x) {
+        const float zv_i = zv[i];
+        const float silu_z = zv_i / (1.0f + expf(-zv_i));
+        ov[i] = ov[i] * inv * w[i] * silu_z;
+    }
+}
+
+} // namespace
+
+void split_q_gate_rows(hipStream_t stream, const float * qg, float * q, float * gate,
+                       size_t m, size_t n_heads, size_t head_dim) {
+    const size_t total = m * n_heads * head_dim;
+    if (total == 0) return;
+    const unsigned int threads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + threads - 1) / threads);
+    hipLaunchKernelGGL(split_q_gate_rows_kernel, dim3(blocks), dim3(threads), 0, stream,
+                       qg, q, gate, m, n_heads, head_dim);
+}
+
+void rms_norm_heads(hipStream_t stream, const float * x, const float * w, float * out,
+                    size_t n_vecs, size_t head_dim, float eps) {
+    if (n_vecs == 0 || head_dim == 0) return;
+    hipLaunchKernelGGL(rms_norm_heads_kernel, dim3(static_cast<unsigned int>(n_vecs)),
+                       dim3(256), 0, stream, x, w, out, n_vecs, head_dim, eps);
+}
+
+void rope_partial_neox(hipStream_t stream, float * x, size_t m, size_t n_heads, size_t head_dim,
+                       size_t rotary_dim, size_t pos0, float theta_base, const size_t * d_pos) {
+    const size_t total = m * n_heads * (rotary_dim >> 1);
+    if (total == 0) return;
+    const unsigned int threads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + threads - 1) / threads);
+    hipLaunchKernelGGL(rope_partial_neox_kernel, dim3(blocks), dim3(threads), 0, stream,
+                       x, m, n_heads, head_dim, rotary_dim, pos0, theta_base, d_pos);
+}
+
+void sigmoid_mul(hipStream_t stream, float * out, const float * gate, size_t n) {
+    if (n == 0) return;
+    const unsigned int threads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((n + threads - 1) / threads);
+    hipLaunchKernelGGL(sigmoid_mul_kernel, dim3(blocks), dim3(threads), 0, stream, out, gate, n);
+}
+
+void gdn_conv_silu(hipStream_t stream, const float * qkv, float * conv_hist, const float * conv_w,
+                   float * qkv_out, size_t m, size_t conv_dim, size_t d_conv) {
+    if (m == 0 || conv_dim == 0) return;
+    const unsigned int threads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((conv_dim + threads - 1) / threads);
+    hipLaunchKernelGGL(gdn_conv_silu_kernel, dim3(blocks), dim3(threads), 0, stream,
+                       qkv, conv_hist, conv_w, qkv_out, m, conv_dim, d_conv);
+}
+
+void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, const float * beta,
+               const float * dt_bias, const float * ssm_a, const float * z,
+               const float * ssm_norm, float * state, float * out,
+               size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps) {
+    if (m == 0 || n_v_heads == 0 || head_dim == 0) return;
+    const size_t conv_dim = 2 * n_k_heads * head_dim + n_v_heads * head_dim;
+    hipLaunchKernelGGL(gdn_l2_norm_qk_kernel,
+                       dim3(static_cast<unsigned int>(m * 2 * n_k_heads)),
+                       dim3(128), 0, stream,
+                       const_cast<float *>(qkv_conv), m, conv_dim, n_k_heads, head_dim, eps);
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const dim3 grid(static_cast<unsigned int>(n_v_heads),
+                    static_cast<unsigned int>((head_dim + 7) / 8));
+    hipLaunchKernelGGL(gdn_delta_kernel, grid, dim3(128), 0, stream,
+                       qkv_conv, alpha, beta, dt_bias, ssm_a, state, out,
+                       m, n_k_heads, n_v_heads, head_dim, q_scale);
+    hipLaunchKernelGGL(gdn_norm_gated_kernel,
+                       dim3(static_cast<unsigned int>(m * n_v_heads)),
+                       dim3(128), 0, stream,
+                       out, z, ssm_norm, m * n_v_heads, head_dim, eps);
 }
 
 } // namespace kata::hip_kernels
