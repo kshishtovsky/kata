@@ -2711,7 +2711,7 @@ __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
     const size_t kvh = blockIdx.x;
     const size_t wave = threadIdx.x >> 5;
     const size_t lane = threadIdx.x & 31;
-    const size_t tok0 = static_cast<size_t>(blockIdx.y) * 4;
+    const size_t tok0 = static_cast<size_t>(blockIdx.y) * 8;   // P4: 8 tokens/block
     const size_t tok = tok0 + wave;
     if (kvh >= n_kv_heads) return;
 
@@ -2723,7 +2723,7 @@ __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
     const bool has1 = d1 < head_dim;
     const bool active_tok = (tok < m);
     const size_t kv_len = active_tok ? (pos0 + tok + 1) : 0;
-    const size_t max_kv_len = pos0 + ((tok0 + 4 < m) ? (tok0 + 4) : m);
+    const size_t max_kv_len = pos0 + ((tok0 + 8 < m) ? (tok0 + 8) : m);
 
     const float * q_row = active_tok ? (q + tok * n_heads * head_dim) : nullptr;
     float * out_row = active_tok ? (out + tok * n_heads * head_dim) : nullptr;
@@ -2744,10 +2744,10 @@ __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
 
     __shared__ float sk[32][68];
     __shared__ float sv[32][68];
-    const size_t tid = threadIdx.x; // 0..127
+    const size_t tid = threadIdx.x; // 0..255
 
     for (size_t t0 = 0; t0 < max_kv_len; t0 += 32) {
-        for (size_t idx = tid; idx < 32 * head_dim; idx += 128) {
+        for (size_t idx = tid; idx < 32 * head_dim; idx += 256) {
             const size_t r = idx / head_dim;
             const size_t d = idx % head_dim;
             if (t0 + r < max_kv_len) {
@@ -5123,25 +5123,25 @@ void write_kv_batch(hipStream_t stream, const kata::WriteKvBatchArgs & a) {
 void attn_prefill(hipStream_t stream, const kata::AttnPrefillArgs & a) {
     if (a.m == 0 || a.n_heads == 0 || a.head_dim == 0) return;
     if (a.head_dim <= 64) {
-        const unsigned int gy = static_cast<unsigned int>((a.m + 3) / 4);
+        const unsigned int gy = static_cast<unsigned int>((a.m + 7) / 8);
         if (a.kv_dtype == kata::KvDtype::Int8) {
             hipLaunchKernelGGL(attn_prefill_wave32_kernel<kata::KvDtype::Int8>,
                                dim3(static_cast<unsigned int>(a.n_kv_heads), gy),
-                               dim3(128), 0, stream,
+                               dim3(256), 0, stream,
                                a.q, a.k_cache, a.v_cache, a.pos0, a.m, a.n_ctx,
                                a.n_heads, a.n_kv_heads, a.head_dim, a.scale, a.out,
                                a.k_scales, a.v_scales);
         } else if (a.kv_dtype == kata::KvDtype::Fp16) {
             hipLaunchKernelGGL(attn_prefill_wave32_kernel<kata::KvDtype::Fp16>,
                                dim3(static_cast<unsigned int>(a.n_kv_heads), gy),
-                               dim3(128), 0, stream,
+                               dim3(256), 0, stream,
                                a.q, a.k_cache, a.v_cache, a.pos0, a.m, a.n_ctx,
                                a.n_heads, a.n_kv_heads, a.head_dim, a.scale, a.out,
                                a.k_scales, a.v_scales);
         } else {
             hipLaunchKernelGGL(attn_prefill_wave32_kernel<kata::KvDtype::Fp32>,
                                dim3(static_cast<unsigned int>(a.n_kv_heads), gy),
-                               dim3(128), 0, stream,
+                               dim3(256), 0, stream,
                                a.q, a.k_cache, a.v_cache, a.pos0, a.m, a.n_ctx,
                                a.n_heads, a.n_kv_heads, a.head_dim, a.scale, a.out,
                                a.k_scales, a.v_scales);
