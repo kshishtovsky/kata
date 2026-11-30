@@ -286,6 +286,7 @@ struct Model::Impl {
     std::vector<GpuLayer> gpu_layers;
     DeviceBuffer gpu_tok_embd, gpu_out_norm;
     DeviceBuffer gpu_k_cache, gpu_v_cache, gpu_k_scales, gpu_v_scales, gpu_conv_state;
+    DeviceBuffer gpu_rope_cos, gpu_rope_sin;
     DeviceBuffer gpu_x, gpu_norm_out, gpu_q, gpu_k, gpu_v, gpu_attn_out, gpu_bcx, gpu_spr_out;
     DeviceBuffer gpu_ffn_gate, gpu_ffn_up, gpu_ffn_down, gpu_logits, gpu_aq;
     DeviceBuffer gpu_moe_logits, gpu_moe_gu, gpu_moe_down, gpu_moe_aq_down, gpu_moe_scratch;
@@ -533,14 +534,14 @@ struct Model::Impl {
         for (const Layer & L : layers) if (L.attn) ++n_attn_layers;
 
         if (placement.resolved.kv == Device::Gpu) {
-            const size_t elem_bytes = (cfg.gpu_kv_dtype == KvDtype::Int8) ? 1
-                                    : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4);
-            const size_t kv_bytes = n_attn_layers * n_ctx * kv * elem_bytes;
+            const size_t kv_bytes = (cfg.gpu_kv_dtype == KvDtype::Int4)
+                ? (n_attn_layers * n_ctx * (kv >> 1))
+                : (n_attn_layers * n_ctx * kv * (cfg.gpu_kv_dtype == KvDtype::Int8 ? 1 : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4)));
             gpu_k_cache = gpu->alloc_buffer(kv_bytes);
             gpu_v_cache = gpu->alloc_buffer(kv_bytes);
             gpu_k_cache.zero();
             gpu_v_cache.zero();
-            if (cfg.gpu_kv_dtype == KvDtype::Int8) {
+            if (cfg.gpu_kv_dtype == KvDtype::Int8 || cfg.gpu_kv_dtype == KvDtype::Int4) {
                 const size_t sb = n_attn_layers * n_ctx * (kv / 32) * sizeof(uint16_t);
                 gpu_k_scales = gpu->alloc_buffer(sb);
                 gpu_v_scales = gpu->alloc_buffer(sb);
@@ -555,6 +556,14 @@ struct Model::Impl {
             gpu_conv_state = gpu->alloc_buffer(n_layer * (l_cache - 1) * n_embd * sizeof(float));
             gpu_conv_state.zero();
             gpu_conv_snap = gpu->alloc_buffer(n_layer * (l_cache - 1) * n_embd * sizeof(float));
+            {
+                const size_t rope_bytes = n_ctx * (head_dim >> 1) * sizeof(float);
+                gpu_rope_cos = gpu->alloc_buffer(rope_bytes);
+                gpu_rope_sin = gpu->alloc_buffer(rope_bytes);
+                gpu->precompute_rope_table(static_cast<float *>(gpu_rope_cos.data()),
+                                           static_cast<float *>(gpu_rope_sin.data()),
+                                           n_ctx, head_dim, rope_base);
+            }
 
             gpu_layers.resize(n_layer);
             for (size_t il = 0; il < n_layer; ++il) {
@@ -1554,20 +1563,25 @@ struct Model::Impl {
                     }
                     gpu->rms_norm({d_pq, static_cast<const float *>(gl.q_norm.data()), d_pq, m * n_head, head_dim, eps});
                     gpu->rms_norm({d_pk, static_cast<const float *>(gl.k_norm.data()), d_pk, m * n_head_kv, head_dim, eps});
-                    gpu->rope_batch({d_pq, m, n_head, head_dim, pos0, rope_base, false});
-                    gpu->rope_batch({d_pk, m, n_head_kv, head_dim, pos0, rope_base, false});
+                    gpu->rope_batch({d_pq, m, n_head, head_dim, pos0, rope_base, false,
+                                     static_cast<const float *>(gpu_rope_cos.data()),
+                                     static_cast<const float *>(gpu_rope_sin.data())});
+                    gpu->rope_batch({d_pk, m, n_head_kv, head_dim, pos0, rope_base, false,
+                                     static_cast<const float *>(gpu_rope_cos.data()),
+                                     static_cast<const float *>(gpu_rope_sin.data())});
 
                     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
                     if (placement.resolved.kv == Device::Gpu) {
-                        const size_t elem_bytes = (cfg.gpu_kv_dtype == KvDtype::Int8) ? 1
-                                                : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4);
-                        const size_t kv_off = attn_idx * n_ctx * kv_stride * elem_bytes;
+                        const size_t kv_off = (cfg.gpu_kv_dtype == KvDtype::Int4)
+                            ? (attn_idx * n_ctx * (kv_stride >> 1))
+                            : (attn_idx * n_ctx * kv_stride * (cfg.gpu_kv_dtype == KvDtype::Int8 ? 1 : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4)));
                         void * dk_cache = static_cast<uint8_t *>(gpu_k_cache.data()) + kv_off;
                         void * dv_cache = static_cast<uint8_t *>(gpu_v_cache.data()) + kv_off;
-                        void * dks = (cfg.gpu_kv_dtype == KvDtype::Int8)
+                        const bool has_scales = (cfg.gpu_kv_dtype == KvDtype::Int8 || cfg.gpu_kv_dtype == KvDtype::Int4);
+                        void * dks = has_scales
                             ? static_cast<uint16_t *>(gpu_k_scales.data()) + attn_idx * n_ctx * (kv_stride / 32)
                             : nullptr;
-                        void * dvs = (cfg.gpu_kv_dtype == KvDtype::Int8)
+                        void * dvs = has_scales
                             ? static_cast<uint16_t *>(gpu_v_scales.data()) + attn_idx * n_ctx * (kv_stride / 32)
                             : nullptr;
                         gpu->write_kv_batch({dk_cache, dv_cache, pos0, m, n_ctx, n_head_kv, head_dim,
@@ -1919,20 +1933,25 @@ struct Model::Impl {
                 gpu_gemv(*gpu, gl.tv, kw, n_embd, dv, gl.wv.data(), daq);
                 gpu->rms_norm({dq, static_cast<const float *>(gl.q_norm.data()), dq, n_head, head_dim, eps});
                 gpu->rms_norm({dk, static_cast<const float *>(gl.k_norm.data()), dk, n_head_kv, head_dim, eps});
-                gpu->rope({dq, n_head, head_dim, pos, rope_base, false, d_pos});
-                gpu->rope({dk, n_head_kv, head_dim, pos, rope_base, false, d_pos});
+                gpu->rope({dq, n_head, head_dim, pos, rope_base, false, d_pos,
+                           static_cast<const float *>(gpu_rope_cos.data()),
+                           static_cast<const float *>(gpu_rope_sin.data())});
+                gpu->rope({dk, n_head_kv, head_dim, pos, rope_base, false, d_pos,
+                           static_cast<const float *>(gpu_rope_cos.data()),
+                           static_cast<const float *>(gpu_rope_sin.data())});
 
                 const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
                 if (placement.resolved.kv == Device::Gpu) {
-                    const size_t elem_bytes = (cfg.gpu_kv_dtype == KvDtype::Int8) ? 1
-                                            : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4);
-                    const size_t kv_off = attn_idx * n_ctx * kv_stride * elem_bytes;
+                    const size_t kv_off = (cfg.gpu_kv_dtype == KvDtype::Int4)
+                        ? (attn_idx * n_ctx * (kv_stride >> 1))
+                        : (attn_idx * n_ctx * kv_stride * (cfg.gpu_kv_dtype == KvDtype::Int8 ? 1 : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4)));
                     void * dk_cache = static_cast<uint8_t *>(gpu_k_cache.data()) + kv_off;
                     void * dv_cache = static_cast<uint8_t *>(gpu_v_cache.data()) + kv_off;
-                    void * dks = (cfg.gpu_kv_dtype == KvDtype::Int8)
+                    const bool has_scales = (cfg.gpu_kv_dtype == KvDtype::Int8 || cfg.gpu_kv_dtype == KvDtype::Int4);
+                    void * dks = has_scales
                         ? static_cast<uint16_t *>(gpu_k_scales.data()) + attn_idx * n_ctx * (kv_stride / 32)
                         : nullptr;
-                    void * dvs = (cfg.gpu_kv_dtype == KvDtype::Int8)
+                    void * dvs = has_scales
                         ? static_cast<uint16_t *>(gpu_v_scales.data()) + attn_idx * n_ctx * (kv_stride / 32)
                         : nullptr;
                     gpu->write_kv({dk_cache, dv_cache, pos, n_ctx, n_head_kv, head_dim,
@@ -2412,11 +2431,13 @@ void Model::load(const std::string & path, size_t n_ctx) {
         if (L.attn) ++n_attn_layers;
     }
     const Backend * gpu_kv = gpu_backend();
-    const size_t kv_elem = (gpu_kv && m.cfg.gpu_kv_dtype == KvDtype::Int8) ? 1
-                         : ((gpu_kv && m.cfg.gpu_kv_dtype == KvDtype::Fp16) ? 2 : sizeof(float));
-    const size_t kv_scale_per_tok = (gpu_kv && m.cfg.gpu_kv_dtype == KvDtype::Int8)
+    const size_t kv_per_head_dim_bytes = (gpu_kv && m.cfg.gpu_kv_dtype == KvDtype::Int4)
+        ? ((m.n_head_kv * m.head_dim) / 2)
+        : (m.n_head_kv * m.head_dim * ((gpu_kv && m.cfg.gpu_kv_dtype == KvDtype::Int8) ? 1
+            : ((gpu_kv && m.cfg.gpu_kv_dtype == KvDtype::Fp16) ? 2 : sizeof(float))));
+    const size_t kv_scale_per_tok = (gpu_kv && (m.cfg.gpu_kv_dtype == KvDtype::Int8 || m.cfg.gpu_kv_dtype == KvDtype::Int4))
         ? (m.n_head_kv * m.head_dim / 32) * sizeof(uint16_t) : 0;
-    mem_prof.kv_bytes_per_token = n_attn_layers * 2 * (m.n_head_kv * m.head_dim * kv_elem + kv_scale_per_tok);
+    mem_prof.kv_bytes_per_token = n_attn_layers * 2 * (kv_per_head_dim_bytes + kv_scale_per_tok);
     {
         const size_t prefill_cap = std::min<size_t>(std::max<size_t>(m.ubatch ? m.ubatch : 512, 1), 512);
         const size_t conv_bytes = m.n_layer * (m.l_cache > 1 ? m.l_cache - 1 : 0) * m.n_embd * sizeof(float);
@@ -2426,7 +2447,8 @@ void Model::load(const std::string & path, size_t n_ctx) {
         const size_t prefill_moe = (m.n_moe_layer > 0)
             ? prefill_cap * m.n_expert_used * (m.n_ff_exp * 2 + m.n_embd * 2) * sizeof(float)
             : 0;
-        mem_prof.scratch_bytes = conv_bytes + decode_scratch + prefill_fixed + prefill_moe;
+        const size_t rope_bytes = 2 * m.n_ctx * (m.head_dim >> 1) * sizeof(float);
+        mem_prof.scratch_bytes = conv_bytes + decode_scratch + prefill_fixed + prefill_moe + rope_bytes;
     }
     const Backend * gpu = gpu_backend();
     for (const GgufTensor & t : f.tensors()) {

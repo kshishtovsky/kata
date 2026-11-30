@@ -95,6 +95,7 @@ int main(int argc, char ** argv) try {
             if (!std::strcmp(kt, "int8")) xcfg.gpu_kv_dtype = kata::KvDtype::Int8;
             else if (!std::strcmp(kt, "fp16")) xcfg.gpu_kv_dtype = kata::KvDtype::Fp16;
             else if (!std::strcmp(kt, "fp32")) xcfg.gpu_kv_dtype = kata::KvDtype::Fp32;
+            else if (!std::strcmp(kt, "int4")) xcfg.gpu_kv_dtype = kata::KvDtype::Int4;
             else { std::fprintf(stderr, "error: unknown --kv-type %s (use int8|fp16|fp32)\n", kt); return 2; }
         }
         else if (!std::strcmp(argv[i], "--spec")) spec_k = std::strtoul(argv[++i], nullptr, 10);

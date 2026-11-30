@@ -158,7 +158,12 @@ public:
 
     void rope(const RopeArgs & a) const override {
         hip_kernels::rope(stream_, a.x, a.n_heads, a.head_dim, a.pos, a.theta_base,
-                          a.interleaved, a.d_pos);
+                          a.interleaved, a.d_pos, a.cos_t, a.sin_t);
+    }
+
+    void precompute_rope_table(float * cos_t, float * sin_t, size_t n_ctx,
+                               size_t head_dim, float theta_base) const override {
+        hip_kernels::precompute_rope_table(stream_, cos_t, sin_t, n_ctx, head_dim, theta_base);
     }
 
     void silu_mul(const SiluMulArgs & a) const override {

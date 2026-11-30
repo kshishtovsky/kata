@@ -8,7 +8,7 @@
 namespace kata {
 
 enum class Device { Cpu, Gpu };
-enum class KvDtype { Fp32, Fp16, Int8 };
+enum class KvDtype { Fp32, Fp16, Int8, Int4 };
 
 /// Hardware capabilities of the selected GPU device (0 / unavailable on CPU-only builds).
 struct DeviceCaps {

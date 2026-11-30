@@ -128,9 +128,25 @@ __global__ void rms_norm_kernel(const float * __restrict__ x,
     }
 }
 
+__global__ void precompute_rope_table_kernel(float * __restrict__ cos_t,
+                                             float * __restrict__ sin_t,
+                                             size_t n_ctx, size_t head_dim,
+                                             float theta_base) {
+    const size_t half = head_dim >> 1;
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t p = blockIdx.y;
+    if (i >= half || p >= n_ctx) return;
+    const double exponent = -2.0 * static_cast<double>(i) / static_cast<double>(head_dim);
+    const double angle = static_cast<double>(p) * pow(static_cast<double>(theta_base), exponent);
+    cos_t[p * half + i] = static_cast<float>(cos(angle));
+    sin_t[p * half + i] = static_cast<float>(sin(angle));
+}
+
 __global__ void rope_kernel(float * __restrict__ x, size_t n_heads, size_t head_dim,
                             size_t pos, const size_t * __restrict__ d_pos,
-                            float theta_base, bool interleaved) {
+                            float theta_base, bool interleaved,
+                            const float * __restrict__ cos_t,
+                            const float * __restrict__ sin_t) {
     const size_t half = head_dim >> 1;
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n_heads * half) return;
@@ -138,10 +154,16 @@ __global__ void rope_kernel(float * __restrict__ x, size_t n_heads, size_t head_
     const size_t p = d_pos ? *d_pos : pos;
     const size_t h = idx / half;
     const size_t i = idx % half;
-    const double exponent = -2.0 * static_cast<double>(i) / static_cast<double>(head_dim);
-    const double angle = static_cast<double>(p) * pow(static_cast<double>(theta_base), exponent);
-    const float c = static_cast<float>(cos(angle));
-    const float s = static_cast<float>(sin(angle));
+    float c, s;
+    if (cos_t && sin_t) {
+        c = cos_t[p * half + i];
+        s = sin_t[p * half + i];
+    } else {
+        const double exponent = -2.0 * static_cast<double>(i) / static_cast<double>(head_dim);
+        const double angle = static_cast<double>(p) * pow(static_cast<double>(theta_base), exponent);
+        c = static_cast<float>(cos(angle));
+        s = static_cast<float>(sin(angle));
+    }
 
     float * xh = x + h * head_dim;
     const size_t i0 = interleaved ? (2 * i) : i;
@@ -357,7 +379,7 @@ __global__ void write_kv_kernel(void * __restrict__ k_cache,
     } else if constexpr (DType == kata::KvDtype::Fp16) {
         static_cast<_Float16 *>(k_cache)[dst_idx] = static_cast<_Float16>(src_k[idx]);
         static_cast<_Float16 *>(v_cache)[dst_idx] = static_cast<_Float16>(src_v[idx]);
-    } else {
+    } else if constexpr (DType == kata::KvDtype::Int8) {
         const size_t lane = threadIdx.x & 31;
         float kv = src_k[idx];
         float vv = src_v[idx];
@@ -377,6 +399,37 @@ __global__ void write_kv_kernel(void * __restrict__ k_cache,
         if (vq > 127) vq = 127; else if (vq < -127) vq = -127;
         static_cast<int8_t *>(k_cache)[dst_idx] = static_cast<int8_t>(kq);
         static_cast<int8_t *>(v_cache)[dst_idx] = static_cast<int8_t>(vq);
+        if (lane == 0) {
+            const size_t n_blk = head_dim >> 5;
+            const size_t s_idx = (h * n_ctx + p) * n_blk + (d >> 5);
+            static_cast<_Float16 *>(k_scales)[s_idx] = static_cast<_Float16>(ksc);
+            static_cast<_Float16 *>(v_scales)[s_idx] = static_cast<_Float16>(vsc);
+        }
+    } else if constexpr (DType == kata::KvDtype::Int4) {
+        const size_t lane = threadIdx.x & 31;
+        float kv = src_k[idx];
+        float vv = src_v[idx];
+        float ka = fabsf(kv);
+        float va = fabsf(vv);
+        for (int off = 16; off > 0; off >>= 1) {
+            ka = fmaxf(ka, __shfl_xor_sync(0xffffffffull, ka, off, 32));
+            va = fmaxf(va, __shfl_xor_sync(0xffffffffull, va, off, 32));
+        }
+        const float ksc = (ka > 0.0f) ? (ka / 7.0f) : 0.0f;
+        const float vsc = (va > 0.0f) ? (va / 7.0f) : 0.0f;
+        const float kinv = (ka > 0.0f) ? (7.0f / ka) : 0.0f;
+        const float vinv = (va > 0.0f) ? (7.0f / va) : 0.0f;
+        int kq = __float2int_rn(kv * kinv);
+        int vq = __float2int_rn(vv * vinv);
+        if (kq > 7) kq = 7; else if (kq < -7) kq = -7;
+        if (vq > 7) vq = 7; else if (vq < -7) vq = -7;
+        const int k_partner = __shfl_xor_sync(0xffffffffull, kq, 1, 32);
+        const int v_partner = __shfl_xor_sync(0xffffffffull, vq, 1, 32);
+        if ((d & 1) == 0) {
+            const size_t byte_idx = (h * n_ctx + p) * (head_dim >> 1) + (d >> 1);
+            static_cast<uint8_t *>(k_cache)[byte_idx] = static_cast<uint8_t>(((kq + 8) & 0x0F) | (((k_partner + 8) & 0x0F) << 4));
+            static_cast<uint8_t *>(v_cache)[byte_idx] = static_cast<uint8_t>(((vq + 8) & 0x0F) | (((v_partner + 8) & 0x0F) << 4));
+        }
         if (lane == 0) {
             const size_t n_blk = head_dim >> 5;
             const size_t s_idx = (h * n_ctx + p) * n_blk + (d >> 5);
@@ -509,7 +562,7 @@ __global__ void attn_decode_splitk_kernel(const float * __restrict__ q,
             k1 = has1 ? static_cast<float>(kh[t * head_dim + d1]) : 0.0f;
             v0 = has0 ? static_cast<float>(vh[t * head_dim + d0]) : 0.0f;
             v1 = has1 ? static_cast<float>(vh[t * head_dim + d1]) : 0.0f;
-        } else {
+        } else if constexpr (DType == kata::KvDtype::Int8) {
             const int8_t * kh = static_cast<const int8_t *>(k_cache) + head_off;
             const int8_t * vh = static_cast<const int8_t *>(v_cache) + head_off;
             const _Float16 * ksh = static_cast<const _Float16 *>(k_scales) + s_head_off;
@@ -522,6 +575,29 @@ __global__ void attn_decode_splitk_kernel(const float * __restrict__ q,
             k1 = has1 ? static_cast<float>(kh[t * head_dim + d1]) * ks1 : 0.0f;
             v0 = has0 ? static_cast<float>(vh[t * head_dim + d0]) * vs0 : 0.0f;
             v1 = has1 ? static_cast<float>(vh[t * head_dim + d1]) * vs1 : 0.0f;
+        } else if constexpr (DType == kata::KvDtype::Int4) {
+            const size_t byte_stride = head_dim >> 1;
+            const size_t b_head_off = kvh * n_ctx * byte_stride;
+            const uint8_t * kh = static_cast<const uint8_t *>(k_cache) + b_head_off;
+            const uint8_t * vh = static_cast<const uint8_t *>(v_cache) + b_head_off;
+            const _Float16 * ksh = static_cast<const _Float16 *>(k_scales) + s_head_off;
+            const _Float16 * vsh = static_cast<const _Float16 *>(v_scales) + s_head_off;
+            const float ks0 = static_cast<float>(ksh[t * n_blk + 0]);
+            const float vs0 = static_cast<float>(vsh[t * n_blk + 0]);
+            const float ks1 = (n_blk > 1) ? static_cast<float>(ksh[t * n_blk + 1]) : 0.0f;
+            const float vs1 = (n_blk > 1) ? static_cast<float>(vsh[t * n_blk + 1]) : 0.0f;
+            const uint8_t kb0 = has0 ? kh[t * byte_stride + (d0 >> 1)] : 0x88;
+            const uint8_t kb1 = has1 ? kh[t * byte_stride + (d1 >> 1)] : 0x88;
+            const uint8_t vb0 = has0 ? vh[t * byte_stride + (d0 >> 1)] : 0x88;
+            const uint8_t vb1 = has1 ? vh[t * byte_stride + (d1 >> 1)] : 0x88;
+            const int kq0 = static_cast<int>((d0 & 1) ? (kb0 >> 4) : (kb0 & 0x0F)) - 8;
+            const int kq1 = static_cast<int>((d1 & 1) ? (kb1 >> 4) : (kb1 & 0x0F)) - 8;
+            const int vq0 = static_cast<int>((d0 & 1) ? (vb0 >> 4) : (vb0 & 0x0F)) - 8;
+            const int vq1 = static_cast<int>((d1 & 1) ? (vb1 >> 4) : (vb1 & 0x0F)) - 8;
+            k0 = has0 ? static_cast<float>(kq0) * ks0 : 0.0f;
+            k1 = has1 ? static_cast<float>(kq1) * ks1 : 0.0f;
+            v0 = has0 ? static_cast<float>(vq0) * vs0 : 0.0f;
+            v1 = has1 ? static_cast<float>(vq1) * vs1 : 0.0f;
         }
         for (size_t g = 0; g < group && g < 8; ++g) {
             float dot = q0[g] * k0 + q1[g] * k1;
@@ -1496,14 +1572,27 @@ void rms_norm(hipStream_t stream, const float * x, const float * w, float * out,
                        0, stream, x, w, out, cols, eps);
 }
 
+void precompute_rope_table(hipStream_t stream, float * cos_t, float * sin_t,
+                           size_t n_ctx, size_t head_dim, float theta_base) {
+    const size_t half = head_dim >> 1;
+    if (n_ctx == 0 || half == 0) return;
+    const unsigned int threads = 256;
+    const unsigned int bx = static_cast<unsigned int>((half + threads - 1) / threads);
+    hipLaunchKernelGGL(precompute_rope_table_kernel,
+                       dim3(bx, static_cast<unsigned int>(n_ctx)), dim3(threads),
+                       0, stream, cos_t, sin_t, n_ctx, head_dim, theta_base);
+}
+
 void rope(hipStream_t stream, float * x, size_t n_heads, size_t head_dim,
-          size_t pos, float theta_base, bool interleaved, const size_t * d_pos) {
+          size_t pos, float theta_base, bool interleaved, const size_t * d_pos,
+          const float * cos_t, const float * sin_t) {
     const size_t total = n_heads * (head_dim >> 1);
     if (total == 0) return;
     const unsigned int threads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + threads - 1) / threads);
     hipLaunchKernelGGL(rope_kernel, dim3(blocks), dim3(threads),
-                       0, stream, x, n_heads, head_dim, pos, d_pos, theta_base, interleaved);
+                       0, stream, x, n_heads, head_dim, pos, d_pos, theta_base, interleaved,
+                       cos_t, sin_t);
 }
 
 void qk_rms_norm_rope_fused(hipStream_t stream, float * q, float * k,
@@ -1577,6 +1666,10 @@ void write_kv(hipStream_t stream, void * k_cache, void * v_cache, size_t pos, si
         hipLaunchKernelGGL(write_kv_kernel<kata::KvDtype::Int8>, dim3(blocks), dim3(threads),
                            0, stream, k_cache, v_cache, pos, d_pos, n_ctx, n_kv_heads, head_dim,
                            src_k, src_v, k_scales, v_scales);
+    } else if (kv_dtype == kata::KvDtype::Int4) {
+        hipLaunchKernelGGL(write_kv_kernel<kata::KvDtype::Int4>, dim3(blocks), dim3(threads),
+                           0, stream, k_cache, v_cache, pos, d_pos, n_ctx, n_kv_heads, head_dim,
+                           src_k, src_v, k_scales, v_scales);
     } else if (kv_dtype == kata::KvDtype::Fp16) {
         hipLaunchKernelGGL(write_kv_kernel<kata::KvDtype::Fp16>, dim3(blocks), dim3(threads),
                            0, stream, k_cache, v_cache, pos, d_pos, n_ctx, n_kv_heads, head_dim,
@@ -1598,6 +1691,11 @@ void attn_decode(hipStream_t stream, const float * q, const void * k_cache,
     if (split_scratch && head_dim <= 64 && n_kv_heads <= 16 && group <= 8) {
         if (kv_dtype == kata::KvDtype::Int8) {
             hipLaunchKernelGGL(attn_decode_splitk_kernel<kata::KvDtype::Int8>,
+                               dim3(static_cast<unsigned int>(n_kv_heads), ATTN_SPLIT_K),
+                               dim3(128), 0, stream, q, k_cache, v_cache, n_kv, d_pos, n_ctx,
+                               n_heads, n_kv_heads, head_dim, scale, split_scratch, k_scales, v_scales);
+        } else if (kv_dtype == kata::KvDtype::Int4) {
+            hipLaunchKernelGGL(attn_decode_splitk_kernel<kata::KvDtype::Int4>,
                                dim3(static_cast<unsigned int>(n_kv_heads), ATTN_SPLIT_K),
                                dim3(128), 0, stream, q, k_cache, v_cache, n_kv, d_pos, n_ctx,
                                n_heads, n_kv_heads, head_dim, scale, split_scratch, k_scales, v_scales);
@@ -2565,7 +2663,9 @@ __global__ void moe_scatter_add_kernel(const float * __restrict__ src_down,
 }
 
 __global__ void rope_batch_kernel(float * __restrict__ x, size_t n_heads, size_t head_dim,
-                                  size_t pos0, float theta_base, bool interleaved) {
+                                  size_t pos0, float theta_base, bool interleaved,
+                                  const float * __restrict__ cos_t,
+                                  const float * __restrict__ sin_t) {
     const size_t half = head_dim >> 1;
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n_heads * half) return;
@@ -2573,10 +2673,16 @@ __global__ void rope_batch_kernel(float * __restrict__ x, size_t n_heads, size_t
     const size_t p = pos0 + tok;
     const size_t h = idx / half;
     const size_t i = idx % half;
-    const double exponent = -2.0 * static_cast<double>(i) / static_cast<double>(head_dim);
-    const double angle = static_cast<double>(p) * pow(static_cast<double>(theta_base), exponent);
-    const float c = static_cast<float>(cos(angle));
-    const float s = static_cast<float>(sin(angle));
+    float c, s;
+    if (cos_t && sin_t) {
+        c = cos_t[p * half + i];
+        s = sin_t[p * half + i];
+    } else {
+        const double exponent = -2.0 * static_cast<double>(i) / static_cast<double>(head_dim);
+        const double angle = static_cast<double>(p) * pow(static_cast<double>(theta_base), exponent);
+        c = static_cast<float>(cos(angle));
+        s = static_cast<float>(sin(angle));
+    }
 
     float * xh = x + (tok * n_heads + h) * head_dim;
     const size_t i0 = interleaved ? (2 * i) : i;
@@ -2618,21 +2724,45 @@ __global__ void write_kv_batch_kernel(void * __restrict__ k_cache,
             ka = fmaxf(ka, __shfl_xor_sync(0xffffffffull, ka, off, 32));
             va = fmaxf(va, __shfl_xor_sync(0xffffffffull, va, off, 32));
         }
-        const float ksc = (ka > 0.0f) ? (ka / 127.0f) : 0.0f;
-        const float vsc = (va > 0.0f) ? (va / 127.0f) : 0.0f;
-        const float kinv = (ka > 0.0f) ? (127.0f / ka) : 0.0f;
-        const float vinv = (va > 0.0f) ? (127.0f / va) : 0.0f;
-        int kq = __float2int_rn(kv_val * kinv);
-        int vq = __float2int_rn(vv_val * vinv);
-        if (kq > 127) kq = 127; else if (kq < -127) kq = -127;
-        if (vq > 127) vq = 127; else if (vq < -127) vq = -127;
-        static_cast<int8_t *>(k_cache)[dst_idx] = static_cast<int8_t>(kq);
-        static_cast<int8_t *>(v_cache)[dst_idx] = static_cast<int8_t>(vq);
-        if (lane == 0) {
-            const size_t n_blk = head_dim >> 5;
-            const size_t s_idx = (h * n_ctx + pos0 + tok) * n_blk + (d >> 5);
-            static_cast<_Float16 *>(k_scales)[s_idx] = static_cast<_Float16>(ksc);
-            static_cast<_Float16 *>(v_scales)[s_idx] = static_cast<_Float16>(vsc);
+        if constexpr (DType == kata::KvDtype::Int4) {
+            const float ksc = (ka > 0.0f) ? (ka / 7.0f) : 0.0f;
+            const float vsc = (va > 0.0f) ? (va / 7.0f) : 0.0f;
+            const float kinv = (ka > 0.0f) ? (7.0f / ka) : 0.0f;
+            const float vinv = (va > 0.0f) ? (7.0f / va) : 0.0f;
+            int kq = __float2int_rn(kv_val * kinv);
+            int vq = __float2int_rn(vv_val * vinv);
+            if (kq > 7) kq = 7; else if (kq < -7) kq = -7;
+            if (vq > 7) vq = 7; else if (vq < -7) vq = -7;
+            const int k_partner = __shfl_xor_sync(0xffffffffull, kq, 1, 32);
+            const int v_partner = __shfl_xor_sync(0xffffffffull, vq, 1, 32);
+            if ((d & 1) == 0) {
+                const size_t byte_idx = (h * n_ctx + pos0 + tok) * (head_dim >> 1) + (d >> 1);
+                static_cast<uint8_t *>(k_cache)[byte_idx] = static_cast<uint8_t>(((kq + 8) & 0x0F) | (((k_partner + 8) & 0x0F) << 4));
+                static_cast<uint8_t *>(v_cache)[byte_idx] = static_cast<uint8_t>(((vq + 8) & 0x0F) | (((v_partner + 8) & 0x0F) << 4));
+            }
+            if (lane == 0) {
+                const size_t n_blk = head_dim >> 5;
+                const size_t s_idx = (h * n_ctx + pos0 + tok) * n_blk + (d >> 5);
+                static_cast<_Float16 *>(k_scales)[s_idx] = static_cast<_Float16>(ksc);
+                static_cast<_Float16 *>(v_scales)[s_idx] = static_cast<_Float16>(vsc);
+            }
+        } else {
+            const float ksc = (ka > 0.0f) ? (ka / 127.0f) : 0.0f;
+            const float vsc = (va > 0.0f) ? (va / 127.0f) : 0.0f;
+            const float kinv = (ka > 0.0f) ? (127.0f / ka) : 0.0f;
+            const float vinv = (va > 0.0f) ? (127.0f / va) : 0.0f;
+            int kq = __float2int_rn(kv_val * kinv);
+            int vq = __float2int_rn(vv_val * vinv);
+            if (kq > 127) kq = 127; else if (kq < -127) kq = -127;
+            if (vq > 127) vq = 127; else if (vq < -127) vq = -127;
+            static_cast<int8_t *>(k_cache)[dst_idx] = static_cast<int8_t>(kq);
+            static_cast<int8_t *>(v_cache)[dst_idx] = static_cast<int8_t>(vq);
+            if (lane == 0) {
+                const size_t n_blk = head_dim >> 5;
+                const size_t s_idx = (h * n_ctx + pos0 + tok) * n_blk + (d >> 5);
+                static_cast<_Float16 *>(k_scales)[s_idx] = static_cast<_Float16>(ksc);
+                static_cast<_Float16 *>(v_scales)[s_idx] = static_cast<_Float16>(vsc);
+            }
         }
     }
 }
@@ -2698,7 +2828,7 @@ __global__ void attn_prefill_gqa_kernel(const float * __restrict__ q,
     }
 }
 
-template <kata::KvDtype DType>
+template <kata::KvDtype DType, bool Sparse = false>
 __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
                                            const void * __restrict__ k_cache,
                                            const void * __restrict__ v_cache,
@@ -2742,8 +2872,11 @@ __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
         l_sum[g] = 0.0f;
     }
 
-    __shared__ float sk[32][68];
-    __shared__ float sv[32][68];
+    // EXP-0104 TileMix: FP16 LDS tiles (8.7 KB total -> 2x occupancy vs FP32 LDS).
+    __shared__ _Float16 sk[32][68];
+    __shared__ _Float16 sv[32][68];
+    __shared__ float sk_mean[64];
+    __shared__ float sv_mean[64];
     const size_t tid = threadIdx.x; // 0..255
 
     for (size_t t0 = 0; t0 < max_kv_len; t0 += 32) {
@@ -2754,32 +2887,102 @@ __global__ void attn_prefill_wave32_kernel(const float * __restrict__ q,
                 if constexpr (DType == kata::KvDtype::Fp32) {
                     const float * kh = static_cast<const float *>(k_cache) + head_off;
                     const float * vh = static_cast<const float *>(v_cache) + head_off;
-                    sk[r][d] = kh[(t0 + r) * head_dim + d];
-                    sv[r][d] = vh[(t0 + r) * head_dim + d];
+                    sk[r][d] = static_cast<_Float16>(kh[(t0 + r) * head_dim + d]);
+                    sv[r][d] = static_cast<_Float16>(vh[(t0 + r) * head_dim + d]);
                 } else if constexpr (DType == kata::KvDtype::Fp16) {
                     const _Float16 * kh = static_cast<const _Float16 *>(k_cache) + head_off;
                     const _Float16 * vh = static_cast<const _Float16 *>(v_cache) + head_off;
-                    sk[r][d] = static_cast<float>(kh[(t0 + r) * head_dim + d]);
-                    sv[r][d] = static_cast<float>(vh[(t0 + r) * head_dim + d]);
-                } else {
+                    sk[r][d] = kh[(t0 + r) * head_dim + d];
+                    sv[r][d] = vh[(t0 + r) * head_dim + d];
+                } else if constexpr (DType == kata::KvDtype::Int8) {
                     const int8_t * kh = static_cast<const int8_t *>(k_cache) + head_off;
                     const int8_t * vh = static_cast<const int8_t *>(v_cache) + head_off;
                     const _Float16 * ksh = static_cast<const _Float16 *>(k_scales) + s_head_off;
                     const _Float16 * vsh = static_cast<const _Float16 *>(v_scales) + s_head_off;
                     const size_t s_idx = (t0 + r) * n_blk + (d >> 5);
-                    sk[r][d] = static_cast<float>(kh[(t0 + r) * head_dim + d]) * static_cast<float>(ksh[s_idx]);
-                    sv[r][d] = static_cast<float>(vh[(t0 + r) * head_dim + d]) * static_cast<float>(vsh[s_idx]);
+                    sk[r][d] = static_cast<_Float16>(static_cast<float>(kh[(t0 + r) * head_dim + d]) * static_cast<float>(ksh[s_idx]));
+                    sv[r][d] = static_cast<_Float16>(static_cast<float>(vh[(t0 + r) * head_dim + d]) * static_cast<float>(vsh[s_idx]));
+                } else if constexpr (DType == kata::KvDtype::Int4) {
+                    const size_t byte_stride = head_dim >> 1;
+                    const size_t b_head_off = kvh * n_ctx * byte_stride;
+                    const uint8_t * kh = static_cast<const uint8_t *>(k_cache) + b_head_off;
+                    const uint8_t * vh = static_cast<const uint8_t *>(v_cache) + b_head_off;
+                    const _Float16 * ksh = static_cast<const _Float16 *>(k_scales) + s_head_off;
+                    const _Float16 * vsh = static_cast<const _Float16 *>(v_scales) + s_head_off;
+                    const size_t s_idx = (t0 + r) * n_blk + (d >> 5);
+                    const uint8_t kb = kh[(t0 + r) * byte_stride + (d >> 1)];
+                    const uint8_t vb = vh[(t0 + r) * byte_stride + (d >> 1)];
+                    const int kq = static_cast<int>((d & 1) ? (kb >> 4) : (kb & 0x0F)) - 8;
+                    const int vq = static_cast<int>((d & 1) ? (vb >> 4) : (vb & 0x0F)) - 8;
+                    sk[r][d] = static_cast<_Float16>(static_cast<float>(kq) * static_cast<float>(ksh[s_idx]));
+                    sv[r][d] = static_cast<_Float16>(static_cast<float>(vq) * static_cast<float>(vsh[s_idx]));
                 }
             }
         }
         __syncthreads();
 
+        if constexpr (Sparse) {
+            if (tid < head_dim) {
+                float km = 0.0f, vm = 0.0f;
+                for (int r = 0; r < 32; ++r) {
+                    km += static_cast<float>(sk[r][tid]);
+                    vm += static_cast<float>(sv[r][tid]);
+                }
+                sk_mean[tid] = km * (1.0f / 32.0f);
+                sv_mean[tid] = vm * (1.0f / 32.0f);
+            }
+            __syncthreads();
+        }
+
         const size_t limit = (t0 + 32 <= kv_len) ? 32 : ((kv_len > t0) ? (kv_len - t0) : 0);
+        if constexpr (Sparse) {
+            if (limit == 32 && kv_len >= 512) {
+                const float km0 = has0 ? sk_mean[d0] : 0.0f;
+                const float km1 = has1 ? sk_mean[d1] : 0.0f;
+                const float vm0 = has0 ? sv_mean[d0] : 0.0f;
+                const float vm1 = has1 ? sv_mean[d1] : 0.0f;
+                for (size_t g = 0; g < group && g < 8; ++g) {
+                    float mdot = q0[g] * km0 + q1[g] * km1;
+                    for (int off = 16; off > 0; off >>= 1) {
+                        mdot += __shfl_xor_sync(0xffffffffull, mdot, off, 32);
+                    }
+                    if (l_sum[g] > 0.0f && mdot < m_max[g] - 12.0f) {
+                        const float m_new = fmaxf(m_max[g], mdot);
+                        const float alpha = exp2f(m_max[g] - m_new);
+                        const float p_tile = 32.0f * exp2f(mdot - m_new);
+                        l_sum[g] = l_sum[g] * alpha + p_tile;
+                        m_max[g] = m_new;
+                        acc0[g] = acc0[g] * alpha + p_tile * vm0;
+                        acc1[g] = acc1[g] * alpha + p_tile * vm1;
+                    } else {
+                        for (size_t j = 0; j < 32; ++j) {
+                            const float k0 = has0 ? static_cast<float>(sk[j][d0]) : 0.0f;
+                            const float k1 = has1 ? static_cast<float>(sk[j][d1]) : 0.0f;
+                            const float v0 = has0 ? static_cast<float>(sv[j][d0]) : 0.0f;
+                            const float v1 = has1 ? static_cast<float>(sv[j][d1]) : 0.0f;
+                            float dot = q0[g] * k0 + q1[g] * k1;
+                            for (int off = 16; off > 0; off >>= 1) {
+                                dot += __shfl_xor_sync(0xffffffffull, dot, off, 32);
+                            }
+                            const float m_new = fmaxf(m_max[g], dot);
+                            const float alpha = (l_sum[g] > 0.0f) ? exp2f(m_max[g] - m_new) : 0.0f;
+                            const float p = exp2f(dot - m_new);
+                            l_sum[g] = l_sum[g] * alpha + p;
+                            m_max[g] = m_new;
+                            acc0[g] = acc0[g] * alpha + p * v0;
+                            acc1[g] = acc1[g] * alpha + p * v1;
+                        }
+                    }
+                }
+                __syncthreads();
+                continue;
+            }
+        }
         for (size_t j = 0; j < limit; ++j) {
-            const float k0 = has0 ? sk[j][d0] : 0.0f;
-            const float k1 = has1 ? sk[j][d1] : 0.0f;
-            const float v0 = has0 ? sv[j][d0] : 0.0f;
-            const float v1 = has1 ? sv[j][d1] : 0.0f;
+            const float k0 = has0 ? static_cast<float>(sk[j][d0]) : 0.0f;
+            const float k1 = has1 ? static_cast<float>(sk[j][d1]) : 0.0f;
+            const float v0 = has0 ? static_cast<float>(sv[j][d0]) : 0.0f;
+            const float v1 = has1 ? static_cast<float>(sv[j][d1]) : 0.0f;
             for (size_t g = 0; g < group && g < 8; ++g) {
                 float dot = q0[g] * k0 + q1[g] * k1;
                 for (int off = 16; off > 0; off >>= 1) {
@@ -5091,7 +5294,8 @@ void rope_batch(hipStream_t stream, const kata::RopeBatchArgs & a) {
     hipLaunchKernelGGL(rope_batch_kernel,
                        dim3(blocks, static_cast<unsigned int>(a.m)),
                        dim3(threads), 0, stream,
-                       a.x, a.n_heads, a.head_dim, a.pos0, a.theta_base, a.interleaved);
+                       a.x, a.n_heads, a.head_dim, a.pos0, a.theta_base, a.interleaved,
+                       a.cos_t, a.sin_t);
 }
 
 void write_kv_batch(hipStream_t stream, const kata::WriteKvBatchArgs & a) {
@@ -5101,6 +5305,12 @@ void write_kv_batch(hipStream_t stream, const kata::WriteKvBatchArgs & a) {
     const unsigned int blocks = static_cast<unsigned int>((total + threads - 1) / threads);
     if (a.kv_dtype == kata::KvDtype::Int8) {
         hipLaunchKernelGGL(write_kv_batch_kernel<kata::KvDtype::Int8>,
+                           dim3(blocks, static_cast<unsigned int>(a.m)),
+                           dim3(threads), 0, stream,
+                           a.k_cache, a.v_cache, a.pos0, a.n_ctx,
+                           a.n_kv_heads, a.head_dim, a.src_k, a.src_v, a.k_scales, a.v_scales);
+    } else if (a.kv_dtype == kata::KvDtype::Int4) {
+        hipLaunchKernelGGL(write_kv_batch_kernel<kata::KvDtype::Int4>,
                            dim3(blocks, static_cast<unsigned int>(a.m)),
                            dim3(threads), 0, stream,
                            a.k_cache, a.v_cache, a.pos0, a.n_ctx,
@@ -5123,29 +5333,30 @@ void write_kv_batch(hipStream_t stream, const kata::WriteKvBatchArgs & a) {
 void attn_prefill(hipStream_t stream, const kata::AttnPrefillArgs & a) {
     if (a.m == 0 || a.n_heads == 0 || a.head_dim == 0) return;
     if (a.head_dim <= 64) {
+        static const bool sparse = (std::getenv("KATA_ATTN_SPARSE") != nullptr);
         const unsigned int gy = static_cast<unsigned int>((a.m + 7) / 8);
-        if (a.kv_dtype == kata::KvDtype::Int8) {
-            hipLaunchKernelGGL(attn_prefill_wave32_kernel<kata::KvDtype::Int8>,
-                               dim3(static_cast<unsigned int>(a.n_kv_heads), gy),
-                               dim3(256), 0, stream,
-                               a.q, a.k_cache, a.v_cache, a.pos0, a.m, a.n_ctx,
-                               a.n_heads, a.n_kv_heads, a.head_dim, a.scale, a.out,
-                               a.k_scales, a.v_scales);
-        } else if (a.kv_dtype == kata::KvDtype::Fp16) {
-            hipLaunchKernelGGL(attn_prefill_wave32_kernel<kata::KvDtype::Fp16>,
-                               dim3(static_cast<unsigned int>(a.n_kv_heads), gy),
-                               dim3(256), 0, stream,
-                               a.q, a.k_cache, a.v_cache, a.pos0, a.m, a.n_ctx,
-                               a.n_heads, a.n_kv_heads, a.head_dim, a.scale, a.out,
-                               a.k_scales, a.v_scales);
-        } else {
-            hipLaunchKernelGGL(attn_prefill_wave32_kernel<kata::KvDtype::Fp32>,
-                               dim3(static_cast<unsigned int>(a.n_kv_heads), gy),
-                               dim3(256), 0, stream,
-                               a.q, a.k_cache, a.v_cache, a.pos0, a.m, a.n_ctx,
-                               a.n_heads, a.n_kv_heads, a.head_dim, a.scale, a.out,
-                               a.k_scales, a.v_scales);
-        }
+        auto launch = [&](auto dtype_tag) {
+            constexpr kata::KvDtype DT = decltype(dtype_tag)::value;
+            if (sparse) {
+                hipLaunchKernelGGL((attn_prefill_wave32_kernel<DT, true>),
+                                   dim3(static_cast<unsigned int>(a.n_kv_heads), gy),
+                                   dim3(256), 0, stream,
+                                   a.q, a.k_cache, a.v_cache, a.pos0, a.m, a.n_ctx,
+                                   a.n_heads, a.n_kv_heads, a.head_dim, a.scale, a.out,
+                                   a.k_scales, a.v_scales);
+            } else {
+                hipLaunchKernelGGL((attn_prefill_wave32_kernel<DT, false>),
+                                   dim3(static_cast<unsigned int>(a.n_kv_heads), gy),
+                                   dim3(256), 0, stream,
+                                   a.q, a.k_cache, a.v_cache, a.pos0, a.m, a.n_ctx,
+                                   a.n_heads, a.n_kv_heads, a.head_dim, a.scale, a.out,
+                                   a.k_scales, a.v_scales);
+            }
+        };
+        if (a.kv_dtype == kata::KvDtype::Int8) launch(std::integral_constant<kata::KvDtype, kata::KvDtype::Int8>{});
+        else if (a.kv_dtype == kata::KvDtype::Int4) launch(std::integral_constant<kata::KvDtype, kata::KvDtype::Int4>{});
+        else if (a.kv_dtype == kata::KvDtype::Fp16) launch(std::integral_constant<kata::KvDtype, kata::KvDtype::Fp16>{});
+        else launch(std::integral_constant<kata::KvDtype, kata::KvDtype::Fp32>{});
         return;
     }
     unsigned int threads = 64;

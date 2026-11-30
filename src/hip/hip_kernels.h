@@ -10,8 +10,12 @@ namespace kata::hip_kernels {
 void rms_norm(hipStream_t stream, const float * x, const float * w, float * out,
               size_t rows, size_t cols, float eps);
 
+void precompute_rope_table(hipStream_t stream, float * cos_t, float * sin_t,
+                           size_t n_ctx, size_t head_dim, float theta_base);
+
 void rope(hipStream_t stream, float * x, size_t n_heads, size_t head_dim,
-          size_t pos, float theta_base, bool interleaved, const size_t * d_pos = nullptr);
+          size_t pos, float theta_base, bool interleaved, const size_t * d_pos = nullptr,
+          const float * cos_t = nullptr, const float * sin_t = nullptr);
 
 // P8: fused per-head QK RMSNorm + RoPE (one launch instead of four).
 void qk_rms_norm_rope_fused(hipStream_t stream, float * q, float * k,

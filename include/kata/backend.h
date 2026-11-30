@@ -35,6 +35,8 @@ struct RopeArgs {
     // Not interchangeable: the wrong choice keeps norms valid and quality broken.
     bool interleaved;
     const size_t * d_pos = nullptr;   // optional device-resident pos for graph replay
+    const float * cos_t = nullptr;    // optional precomputed [n_ctx, head_dim/2]
+    const float * sin_t = nullptr;
 };
 
 // Quantised matrix-vector products. `out[r] = dot(W[r], x)`.
@@ -86,6 +88,8 @@ struct RopeBatchArgs {
     size_t pos0;
     float theta_base;
     bool interleaved;
+    const float * cos_t = nullptr;
+    const float * sin_t = nullptr;
 };
 
 // Write `m` consecutive tokens' K and V into head-major cache [kv_head][n_ctx][head_dim].
@@ -302,6 +306,8 @@ public:
 
     virtual void rms_norm(const RmsNormArgs &) const = 0;
     virtual void rope(const RopeArgs &) const = 0;
+    virtual void precompute_rope_table(float * cos_t, float * sin_t, size_t n_ctx,
+                                       size_t head_dim, float theta_base) const {}
     virtual void silu_mul(const SiluMulArgs &) const = 0;
     virtual void split_qkv_rows(const float * qkv, float * q, float * k, float * v,
                                 size_t m, size_t qw, size_t kw) const {}
