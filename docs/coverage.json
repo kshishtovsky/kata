@@ -489,11 +489,19 @@
    "page": "docs/cli-reference.md"
   },
   {
+   "id": "KATA_DUMP_POS",
+   "page": "docs/cli-reference.md"
+  },
+  {
    "id": "KATA_DUTY",
    "page": "docs/cli-reference.md"
   },
   {
    "id": "KATA_GPU_AUTO",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_GPU_EXPERTS",
    "page": "docs/cli-reference.md"
   },
   {
@@ -557,7 +565,15 @@
    "page": "docs/cli-reference.md"
   },
   {
+   "id": "KATA_SPIN",
+   "page": "docs/cli-reference.md"
+  },
+  {
    "id": "KATA_TEST_MODEL",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_THREADS",
    "page": "docs/cli-reference.md"
   },
   {
@@ -570,6 +586,10 @@
   },
   {
    "id": "KATA_USE_ROCBLAS",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_VRAM_MB",
    "page": "docs/cli-reference.md"
   }
  ],

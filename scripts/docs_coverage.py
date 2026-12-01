@@ -66,7 +66,13 @@ def derived_cmake_options():
 
 
 def derived_env_vars():
-    """KATA_* names passed to getenv in compiled code."""
+    """KATA_* names referenced in compiled code and in CMakeLists.txt.
+
+    Scanning string literals (not just `getenv("...")`) is deliberate:
+    src/config.cpp:10 reads most of them through the `env_size` helper, so a
+    getenv-only scan silently misses KATA_THREADS, KATA_UBATCH, KATA_SPIN,
+    KATA_DUMP_POS, KATA_VRAM_MB and KATA_GPU_EXPERTS.
+    """
     names = set()
     for base in ("src", "include", "run", "tools", "bench", "tests"):
         root = os.path.join(ROOT, base)
@@ -76,8 +82,8 @@ def derived_env_vars():
                     continue
                 with open(os.path.join(dirpath, fn), encoding="utf-8") as f:
                     txt = f.read()
-                names.update(re.findall(r'getenv\(\s*"(KATA_[A-Z0-9_]+)"', txt))
-    names.add("KATA_HIP_ARCH")  # CMake cache variable, not getenv
+                names.update(re.findall(r'"(KATA_[A-Z0-9_]+)"', txt))
+    names.add("KATA_HIP_ARCH")  # CMake cache variable (CMakeLists.txt:45)
     return sorted(names)
 
 

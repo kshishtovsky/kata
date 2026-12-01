@@ -44,11 +44,14 @@ MODES = [
     ("hybrid-experts-split", USAGE, "--gpu-experts N / --gpu-experts-pct P: per-(layer,expert) split"),
     ("auto-placement", USAGE, "--gpu-auto: heatmap-ranked auto residency"),
     ("serve", USAGE, "--serve: OpenAI-compatible HTTP server, one engine, no CLI parsing"),
-    ("server-replicas", USAGE, "--replicas N (env KATA_REPLICAS): replicated engines"),
     ("speculative", USAGE, "--spec N / --prompt-lookup N: prompt-lookup drafts + verify"),
     ("cpu-execution", "docs/architecture/cpu-backend.md", "CpuBackend, SIMD dispatch"),
     ("gpu-execution", "docs/architecture/gpu-backend.md", "HipBackend, requires -DKATA_HIP=ON"),
 ]
+
+# The engine has no multi-replica server: --replicas does not exist in any
+# parser (verified by grep). KATA_REPLICAS is a bench_real_weights-only knob
+# (bench/bench_real_weights.cpp:135) and lives in env_vars.
 
 BLOCK_TYPES = [
     ("gated-shortconv", "docs/models.md", "shortconv mixer: in_proj b|c|x, conv taps, d_conv=l_cache-1"),

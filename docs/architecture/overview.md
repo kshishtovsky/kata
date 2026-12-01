@@ -141,12 +141,17 @@ Weights are permanently resident on exactly one device (`tools/kata_place.cpp:3-
 | Plan | Weights | KV | Per-token traffic over PCIe | Code |
 |---|---|---|---|---|
 | `cpu-only` | CPU | CPU | 0 | default |
-| `--gpu-fixed --gpu-kv --gpu-experts 100 --gpu-router` | GPU | GPU | ~1 message/token (input+output rows) | — |
-| `--gpu-fixed --gpu-experts 0` (KV on CPU) | fixed GPU, experts+router CPU | CPU | fixed weights stay; activations cross per fixed layer | `model.cpp:2083-2103` |
-| `--gpu-kv --gpu-experts 0` | CPU | GPU | K/V rows + activations | `model.cpp:2171-2174` |
+| `--gpu-fixed --gpu-kv --gpu-experts … --gpu-router` (full GPU) | GPU | GPU | ~1 message/token (input+output rows) | — |
+| `--gpu-fixed` (experts flag omitted) | fixed GPU | CPU | fixed layers' activations cross; experts run on CPU | `model.cpp:2083-2103, 2171-2174` |
+| `--gpu-kv` | CPU | GPU | K/V rows + activations | `model.cpp:2066, 2171-2174` |
 | `--gpu-experts-pct P` | P % of each MoE layer's experts on GPU | — | per-layer split, expert hits split CPU/GPU | `model.cpp:2215-2305` |
 | `--gpu-auto` | auto by heatmap | auto | auto | `placement.cpp:100-174` |
 
+**Counting rule (a real trap, `placement.h:45-46` + `placement.cpp:184-194`):** `--gpu-experts N`
+*turns expert residency on* and `N == 0` means **all** experts, not none. "Experts on CPU" is the
+absence of the flag, and `--gpu-experts 0 --gpu-router` is therefore legal (router GPU + all
+experts GPU) — the `EXP-0088` throw fires only when `experts != Device::Gpu`, i.e. when the flag is
+omitted. A partial split needs `--gpu-experts-pct P` (or an explicit bitmap via the API).
 Auto priority: scratch → fixed → KV → experts+router, with a headroom of 1536 MiB (Windows) /
 128 MiB (else) (`placement.cpp:13-17`); experts ranked by `partial_sort` on heatmap counts
 (`placement.cpp:157-164, 196-204`).
