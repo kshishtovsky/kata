@@ -229,7 +229,7 @@ this CPU (`docs/testing.md` §4).
 | `bench_spec2` | **no CMake target** | `<target.gguf> <draft.gguf> <tokens.bin> <K> [n_gen]` | usage at `:37` |
 | `bench_hip_*` (4 files), `bench/hip/*.hip` (6 files) | HIP-only, no targets | — | `CMakeLists.txt:113-116` |
 
-## 7. Environment variables — all 23
+## 7. Environment variables — all 28
 
 The ADR 0002 rule is: `KATA_*` is a research input, read **once** in `resolve_config`
 (`include/kata/config.h:11-15`), never on a hot path. The documented exceptions are marked below.

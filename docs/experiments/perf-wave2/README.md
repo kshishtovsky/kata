@@ -1,5 +1,8 @@
 # `perf-wave2` — the relocated perf-agent experiment tree
 
+**Audience:** contributor, AI agent, researcher.
+**Source of truth:** the files in this tree (`*.cpp`, `results.json`, `LOG.md`, `REPORT.md`) —
+their content is historical record and is not edited.
 **Verified against commit:** `db9eb9f` (2026-12-01).
 **Master index:** [../INDEX.md](../INDEX.md) — this tree is namespace C there.
 

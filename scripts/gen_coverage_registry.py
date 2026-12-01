@@ -38,10 +38,10 @@ QUANT_PAGE = {}
 
 MODES = [
     ("cpu-only", USAGE, "full CPU: default when no --gpu-* flag is given"),
-    ("gpu-full", USAGE, "--gpu-fixed --gpu-kv --gpu-experts 100 --gpu-router (GPU build)"),
-    ("hybrid-fixed-kv-cpu", USAGE, "--gpu-fixed --gpu-experts 0: weights on GPU, KV on CPU"),
-    ("hybrid-kv-gpu-weights-cpu", USAGE, "--gpu-kv --gpu-experts 0: KV on GPU, weights on CPU"),
-    ("hybrid-experts-split", USAGE, "--gpu-experts N / --gpu-experts-pct P: per-(layer,expert) split"),
+    ("gpu-full", USAGE, "--gpu-fixed --gpu-kv --gpu-experts (0 = all) --gpu-router (GPU build)"),
+    ("hybrid-fixed-gpu-experts-cpu", USAGE, "--gpu-fixed (no experts flag): fixed weights on GPU, experts+KV on CPU"),
+    ("hybrid-kv-gpu-weights-cpu", USAGE, "--gpu-kv: KV on GPU, weights on CPU"),
+    ("hybrid-experts-split", USAGE, "--gpu-experts N (0 = all) / --gpu-experts-pct P: per-(layer,expert) split"),
     ("auto-placement", USAGE, "--gpu-auto: heatmap-ranked auto residency"),
     ("serve", USAGE, "--serve: OpenAI-compatible HTTP server, one engine, no CLI parsing"),
     ("speculative", USAGE, "--spec N / --prompt-lookup N: prompt-lookup drafts + verify"),

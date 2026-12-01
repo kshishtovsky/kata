@@ -5,8 +5,11 @@ No external runtime — no llama.cpp, no ggml, no torch, no Python. Static libra
 plus 17 executables. MoE-first: the architecture the engine executes end to end is **lfm2moe**
 (hybrid gated short-conv + GQA attention, sparse MoE FFN).
 
+**Audience:** user (run a model), contributor, AI agent.
+**Source of truth:** `run/kata_run.cpp` (CLI), `CMakeLists.txt` (build), `docs/performance.md`
+(every number below) — update this page when those change.
 **Verified against commit:** `db9eb9f` (2026-12-01). Documentation index: `docs/DOC-MAP.md`.
-Coverage contract: `docs/coverage.json` (193 entities) + `scripts/docs_coverage.py`.
+Coverage contract: `docs/coverage.json` (197 entities) + `scripts/docs_coverage.py`.
 
 ## What it does, with numbers
 
@@ -25,7 +28,7 @@ Sampling (temp/top-k/top-p/repeat penalty), prompt-lookup, `--spec`, truncate, h
 int8 V-cache (off by default: a measured loss), int8/int4 KV on GPU, 12 microbenchmark harnesses,
 165 unit tests, coverage tooling: all documented in `docs/cli-reference.md`.
 
-## Quickstart (5 minutes: ~4 min build, ~1 min run, plus model download)
+## Quickstart (measured on a 6-core Zen 2: 16 s build, 2 s run; model download ~30 min)
 
 ```bash
 # 1. dependencies: GCC >= 13 (or Clang), CMake >= 3.25, Ninja, libgtest
@@ -36,7 +39,7 @@ git clone <this repo> && cd kata
 #    without touching the source. Windows: skip the -DCMAKE_CXX_FLAGS.
 printf 'typedef unsigned long DWORD_PTR;\n' > /tmp/kata_winshim.h
 cmake -S . -B build -G Ninja -DCMAKE_CXX_FLAGS="-include /tmp/kata_winshim.h"
-cmake --build build -j"$(nproc)"          # ~4 min, 154 warnings (all -Wunused-parameter)
+cmake --build build -j"$(nproc)"          # 16 s on 6 cores, 154 warnings (all -Wunused-parameter)
 
 # 3. model: LFM2.5-8B-A1B, Q4_K_M, 5.16 GB, Liquid AI license (lfm1.0)
 curl -L -o LFM2.5-8B-A1B-Q4_K_M.gguf \
@@ -72,7 +75,7 @@ does not parse (two-token form only); `--gen 0` (default) prefills and generates
 |---|---|
 | build on my machine, with my toolchain | `docs/build.md` (all CMake options, the Linux defect, ROCm blockers) |
 | run a model in a specific mode (CPU / GPU / hybrid / server) | `docs/usage.md` (9 scenarios, each a verified command) |
-| know what a flag does | `docs/cli-reference.md` (all 63 flags, 23 env vars, defaults + file:line) |
+| know what a flag does | `docs/cli-reference.md` (all 63 flags, 28 env vars, defaults + file:line) |
 | pick a model / quant / understand an arch error | `docs/models.md` (support matrix, config keys, licenses) |
 | understand the engine internals | `docs/architecture/overview.md` → 8 subsystem pages |
 | read byte layouts, KV sizing, B/elem | `docs/memory-layouts.md` |

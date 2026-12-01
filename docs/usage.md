@@ -39,6 +39,11 @@ Consequence of `docs/build.md` §6: on this machine only **CPU-only** is executa
 documentation is derived from code and from `gfx1100` measurements in `docs/experiments/`; it is
 correct as intent, and **not** reproduced here.
 
+**Counting trap (applies to every expert row above):** `--gpu-experts N` *enables* GPU expert
+residency, and `N = 0` means **all** experts, not none (`include/kata/placement.h:45-46`,
+`src/placement.cpp:184-194`). "Experts stay on the CPU" is the absence of the flag; a partial split
+needs `--gpu-experts-pct P`. `--gpu-router` is refused (`EXP-0088`) only when the flag is absent.
+
 ## 2. Full CPU — the mode that works
 
 ```bash
@@ -157,7 +162,7 @@ GEMV implementation (`gemv.cpp:19-257`) that the forward pass never reaches.
 ## 7. Verified end-to-end run (lfm2moe, CPU)
 
 Model: `LiquidAI/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-Q4_K_M.gguf` (5.16 GB), the arch the project
-targets. Command and real output:
+targets. Command and real output (`./build` = a shim build per `docs/build.md` §5):
 
 ```
 $ ./build/kata_run /home/medovarov/models/gguf/LFM2.5-8B-A1B-Q4_K_M.gguf \
@@ -171,6 +176,22 @@ prefill 6 tok in 167.48 ms = 35.8 tok/s
 argmax=734 logit=37.75306  prefilled 6 tokens
 generated 32 tokens in 1146.38 ms = 35.82 ms/token, 27.91 tok/s
 ```
+
+### 7.1 Every remaining CPU flag, executed (4 generated tokens, same prompt)
+
+| Flag combination | Result | Exit |
+|---|---|---|
+| `--serial` | 27.76 tok/s (single-threaded path) | 0 |
+| `--router-log` | 26.91 tok/s; routing counters on | 0 |
+| `--model-name my-model` | accepted, only the server's model id uses it | 0 |
+| `--spec 4 --temp 0.8` | 27.90 tok/s (self-speculative loop) | 0 |
+| `--prompt-lookup 4 --temp 0.8` | 27.84 tok/s | 0 |
+| `--dump 3` | 27.65 tok/s; with `KATA_DUMP=/tmp/dmp KATA_DUMP_POS=8` writes per-layer activation files (`k_emb.bin` 8192 B = 2048 f32, `k_ffn<N>.bin`, `k_dgate<N>.bin` / `k_dup<N>.bin` 28672 B = the expert GEMM inputs) | 0 |
+| `--heatmap /tmp/heat.bin` (a file produced by `--save-heatmap`) | 27.75 tok/s | 0 |
+
+The 5.16 GB / 512-context case runs with no swap on 15 GiB. None of these flags changes the token
+stream in a way that matters for the numbers above (all land at 27-28 tok/s), which is the point of
+recording them: the CPU surface is executable end to end, unlike the GPU surface (§1).
 
 Readings: the four self-describing lines are the log contract
 (`docs/extending.md` — a number without them is not a measurement). Output is token ids, not text:

@@ -62,18 +62,18 @@ subsystem pages (§3) → `docs/memory-layouts.md` (bytes) → `docs/adr/` (two 
 | `docs/adr/0001`, `docs/adr/0002` | KV layout (**SUPERSEDED, never implemented**), placement config | — | contributor |
 | `docs/ROADMAP_NOTES.md` | unscheduled backlog (byte-shrinking targets, measured shares) | — | planner |
 | `docs/superpowers/specs/` | 2 design docs: batched prefill (delivered), hybrid backend (approved) | — | contributor |
-| `docs/coverage.json` | 198 entities → page, machine-readable | 198 | tooling |
+| `docs/coverage.json` | 197 entities → page, machine-readable | 197 | tooling |
 | `docs/DOC-REPORT.md` | coverage table, doc-vs-code discrepancies, open questions, UNTESTED list | — | owner |
 | `docs/DOC-LOG.md` | build log of this documentation set (checkpoints) | — | agent |
 
 ## 3. Coverage contract
 
-`python3 scripts/docs_coverage.py` → `total=198 mapped=198`, exit 0. The re-derivation scans the
+`python3 scripts/docs_coverage.py` → `total=197 mapped=197`, exit 0. The re-derivation scans the
 sources: flags from the parsers, CMake options from `CMakeLists.txt`, `KATA_*` from string literals
 (catches the `env_size` helper, `src/config.cpp:10`), quant ids from `ggml_type_name`.
 Regenerate after any code change: `python3 scripts/gen_coverage_registry.py`.
 
-Per-page counts: cli-reference 91, models 37, troubleshooting 31, api 19, usage 9,
+Per-page counts: cli-reference 91, models 37, troubleshooting 31, api 19, usage 8,
 kv-cache-and-state 3, build 2, memory-layouts 2, cpu-backend / gpu-backend / moe-routing /
 tensors-and-kernels 1 each. Modes and block types map to usage/models/architecture pages.
 **100 % of registered entities are documented on an existing page.**

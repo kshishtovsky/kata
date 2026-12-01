@@ -18,7 +18,7 @@ no CMake presets. Full picture: `README.md`, `docs/architecture/overview.md`.
 # build (Linux needs the shim: src/pool.cpp:67 uses DWORD_PTR outside #ifdef _WIN32)
 printf 'typedef unsigned long DWORD_PTR;\n' > /tmp/kata_winshim.h
 cmake -S . -B build -G Ninja -DCMAKE_CXX_FLAGS="-include /tmp/kata_winshim.h"
-cmake --build build -j"$(nproc)"                      # ~4 min, 154 warnings (all -Wunused-parameter)
+cmake --build build -j"$(nproc)"                      # 16 s on 6 cores, 154 warnings (all -Wunused-parameter)
 cmake --build build --target kata_tests               # kata_tests is EXCLUDE_FROM_ALL: build it explicitly
 
 # tests (165 tests, 30 suites; on an AVX2 machine the AVX-512 tests SIGILL)
@@ -54,7 +54,7 @@ a raw `uint32` array; there is no `--dump-tokens`, encode it with `Tokenizer::en
 
 ```
 include/kata/   public headers (Model, Tokenizer, Sampler, GgufFile, Backend, Config, Placement, Device, Pool)
-src/            implementation; model.cpp is the engine (3000+ lines)
+src/            implementation; model.cpp is the engine (2,967 lines of 9,680 in src/)
 src/hip/        HIP backend + kernels (only compiled with -DKATA_HIP=ON)
 run/            kata_run.cpp (CLI + server entry)
 tools/          kata_ppl, kata_heat, kata_place, peak_bench

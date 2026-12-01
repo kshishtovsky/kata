@@ -759,22 +759,22 @@
   {
    "id": "gpu-full",
    "page": "docs/usage.md",
-   "note": "--gpu-fixed --gpu-kv --gpu-experts 100 --gpu-router (GPU build)"
+   "note": "--gpu-fixed --gpu-kv --gpu-experts (0 = all) --gpu-router (GPU build)"
   },
   {
-   "id": "hybrid-fixed-kv-cpu",
+   "id": "hybrid-fixed-gpu-experts-cpu",
    "page": "docs/usage.md",
-   "note": "--gpu-fixed --gpu-experts 0: weights on GPU, KV on CPU"
+   "note": "--gpu-fixed (no experts flag): fixed weights on GPU, experts+KV on CPU"
   },
   {
    "id": "hybrid-kv-gpu-weights-cpu",
    "page": "docs/usage.md",
-   "note": "--gpu-kv --gpu-experts 0: KV on GPU, weights on CPU"
+   "note": "--gpu-kv: KV on GPU, weights on CPU"
   },
   {
    "id": "hybrid-experts-split",
    "page": "docs/usage.md",
-   "note": "--gpu-experts N / --gpu-experts-pct P: per-(layer,expert) split"
+   "note": "--gpu-experts N (0 = all) / --gpu-experts-pct P: per-(layer,expert) split"
   },
   {
    "id": "auto-placement",
@@ -785,11 +785,6 @@
    "id": "serve",
    "page": "docs/usage.md",
    "note": "--serve: OpenAI-compatible HTTP server, one engine, no CLI parsing"
-  },
-  {
-   "id": "server-replicas",
-   "page": "docs/usage.md",
-   "note": "--replicas N (env KATA_REPLICAS): replicated engines"
   },
   {
    "id": "speculative",

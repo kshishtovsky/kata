@@ -18,7 +18,7 @@ graph: layers run in a fixed order over flat `std::vector<float>` buffers.
 flowchart LR
   subgraph front["entry points"]
     R[run/kata_run.cpp] --> S[src/server.cpp]
-    T[tools/kata_ppl, kata_heat, kata_place]
+    T[tools/pata_ppl.cpp, kata_heat.cpp,<br/>kata_place.cpp, peak_bench.cpp]
     B[bench/*.cpp]
   end
   subgraph core["libkata_core"]
@@ -30,7 +30,6 @@ flowchart LR
     K[src/gemv.cpp src/gemm.cpp src/attn.cpp<br/>src/shortconv.cpp src/norm.cpp src/rope.cpp src/quant.cpp]
     P[src/pool.cpp]
     C[src/cpu.cpp CPUID]
-    Q[src/router_log.cpp]
   end
   subgraph dev["device"]
     CB[src/backend.cpp CpuBackend]
@@ -57,8 +56,11 @@ flowchart LR
 | Module | Responsibility | Page |
 |---|---|---|
 | `src/gguf.cpp` | GGUF v2/v3 metadata, tensor table, mmap, ggml type tables | `tensors-and-kernels.md`, `memory-layouts.md` |
-| `src/model.cpp` (3000+ lines) | arch dispatch, config, tensor binding, KV/state allocation, prefill, decode, MoE, PPL, heatmap, truncate, speculative | `models.md`, this page |
+| `src/model.cpp` (2,967 lines — the engine) | arch dispatch, config, tensor binding, KV/state allocation, prefill, decode, MoE, PPL, heatmap, truncate, speculative | `models.md`, this page |
 | `src/{gemv,gemm,attn,shortconv,norm,rope,quant}.cpp` | kernels, SIMD dispatch | `tensors-and-kernels.md`, `cpu-backend.md` |
+| `src/prefill.cpp` | prefill attention (many queries over a shared KV prefix, online softmax; EXP-0024) — a different kernel from decode attention | `tensors-and-kernels.md` |
+| `src/config.cpp` | `resolve_config`: the single place `KATA_*` env is read (`env_size`, `:10`) | `cli-reference.md` §7 |
+| `src/device.cpp` | `DeviceBuffer`/`DeviceGraph` RAII wrappers over a backend impl | `api.md`, `gpu-backend.md` |
 | `src/placement.cpp` | residency plan (fixed / KV / experts / router), validation, heatmap ranking | `placement-and-offload.md` |
 | `src/backend.cpp`, `src/hip/*` | CPU backend; HIP backend + kernels | `cpu-backend.md`, `gpu-backend.md` |
 | `src/pool.cpp`, `include/kata/throttle.h` | thread pool, spin/duty, pinning | `cpu-backend.md` |
