@@ -1,0 +1,1111 @@
+{
+ "flags": [
+  {
+   "id": "--allow-full-load",
+   "binaries": [
+    "bench_gemv"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--cols",
+   "binaries": [
+    "bench_gemv",
+    "bench_norm",
+    "bench_vs_ggml"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--depth",
+   "binaries": [
+    "bench_spec"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--dump",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--gen",
+   "binaries": [
+    "bench_spec",
+    "kata_heat",
+    "kata_place",
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--gpu-argmax",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--gpu-auto",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--gpu-experts",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--gpu-experts-pct",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--gpu-fixed",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--gpu-gbs",
+   "binaries": [
+    "kata_place"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--gpu-kv",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--gpu-router",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--greedy",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--grouped",
+   "binaries": [
+    "bench_attn"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--handoff-us",
+   "binaries": [
+    "kata_place"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--head-dim",
+   "binaries": [
+    "bench_attn",
+    "bench_rope"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--heads",
+   "binaries": [
+    "bench_attn",
+    "bench_qk_layout",
+    "bench_rope"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--heatmap",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--host",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--iters",
+   "binaries": [
+    "bench_attn",
+    "bench_gemv",
+    "bench_k4",
+    "bench_norm",
+    "bench_real_weights",
+    "bench_rope",
+    "bench_vs_ggml"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--kernel",
+   "binaries": [
+    "bench_gemv"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--kv-heads",
+   "binaries": [
+    "bench_attn"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--kv-int8",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--kv-type",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--lib",
+   "binaries": [
+    "bench_k4",
+    "bench_vs_ggml"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--list",
+   "binaries": [
+    "bench_real_weights"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--mb",
+   "binaries": [
+    "bench_gemv",
+    "bench_k4",
+    "bench_vs_ggml"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--min-order",
+   "binaries": [
+    "bench_spec"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--model",
+   "binaries": [
+    "bench_k4",
+    "bench_real_weights"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--model-name",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--n-ctx",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--npos",
+   "binaries": [
+    "bench_qk_layout"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--nq",
+   "binaries": [
+    "bench_qk_layout"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--phases",
+   "binaries": [
+    "bench_attn"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--port",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--pos",
+   "binaries": [
+    "bench_rope"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--profile",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--prompt",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--prompt-lookup",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--q6",
+   "binaries": [
+    "bench_gemm",
+    "bench_k4"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--repeat-last-n",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--repeat-penalty",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--reps",
+   "binaries": [
+    "bench_gemm",
+    "bench_gemv"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--router-log",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--rows",
+   "binaries": [
+    "bench_gemv",
+    "bench_norm",
+    "bench_vs_ggml"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--save-heatmap",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--seed",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--selftest",
+   "binaries": [
+    "bench_qk_layout"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--serial",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--serve",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--spec",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--spin",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--temp",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--tensor",
+   "binaries": [
+    "bench_k4",
+    "bench_real_weights"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--threads",
+   "binaries": [
+    "bench_gemm",
+    "bench_gemv",
+    "bench_k4",
+    "bench_real_weights",
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--threads-list",
+   "binaries": [
+    "bench_real_weights"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--tokens-file",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--top-k",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--top-p",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--ubatch",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--vector-only",
+   "binaries": [
+    "bench_attn"
+   ],
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "--vram-mb",
+   "binaries": [
+    "kata_run"
+   ],
+   "page": "docs/cli-reference.md"
+  }
+ ],
+ "cmake_options": [
+  {
+   "id": "KATA_COVERAGE",
+   "page": "docs/build.md"
+  },
+  {
+   "id": "KATA_HIP",
+   "page": "docs/build.md"
+  }
+ ],
+ "env_vars": [
+  {
+   "id": "KATA_ATTN_SPARSE",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_DUMP",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_DUTY",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_GPU_AUTO",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_GPU_FIXED",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_GPU_KV",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_GPU_REPACK",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_GPU_ROUTER",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_HIPBLASLT_PATH",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_HIP_ARCH",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_KVQ",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_MAX_THREADS",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_PPL_GPU",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_PROF",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_PROMPT_LOOKUP",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_REPLICAS",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_ROCBLAS_PATH",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_ROUTER",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_SPEC_TOPK",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_TEST_MODEL",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_UBATCH",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_USE_HIPBLASLT",
+   "page": "docs/cli-reference.md"
+  },
+  {
+   "id": "KATA_USE_ROCBLAS",
+   "page": "docs/cli-reference.md"
+  }
+ ],
+ "quant_types": [
+  {
+   "id": 0,
+   "name": "F32",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 1,
+   "name": "F16",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 2,
+   "name": "Q4_0",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 3,
+   "name": "Q4_1",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 6,
+   "name": "Q5_0",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 7,
+   "name": "Q5_1",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 8,
+   "name": "Q8_0",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 9,
+   "name": "Q8_1",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 10,
+   "name": "Q2_K",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 11,
+   "name": "Q3_K",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 12,
+   "name": "Q4_K",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 13,
+   "name": "Q5_K",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 14,
+   "name": "Q6_K",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 15,
+   "name": "Q8_K",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 16,
+   "name": "IQ2_XXS",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 17,
+   "name": "IQ2_XS",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 18,
+   "name": "IQ3_XXS",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 19,
+   "name": "IQ1_S",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 20,
+   "name": "IQ4_NL",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 21,
+   "name": "IQ3_S",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 22,
+   "name": "IQ2_S",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 23,
+   "name": "IQ4_XS",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 24,
+   "name": "I8",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 25,
+   "name": "I16",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 26,
+   "name": "I32",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 27,
+   "name": "I64",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 28,
+   "name": "F64",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 29,
+   "name": "IQ1_M",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 30,
+   "name": "BF16",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 34,
+   "name": "TQ1_0",
+   "page": "docs/models.md"
+  },
+  {
+   "id": 35,
+   "name": "TQ2_0",
+   "page": "docs/models.md"
+  }
+ ],
+ "modes": [
+  {
+   "id": "cpu-only",
+   "page": "docs/usage.md",
+   "note": "full CPU: default when no --gpu-* flag is given"
+  },
+  {
+   "id": "gpu-full",
+   "page": "docs/usage.md",
+   "note": "--gpu-fixed --gpu-kv --gpu-experts 100 --gpu-router (GPU build)"
+  },
+  {
+   "id": "hybrid-fixed-kv-cpu",
+   "page": "docs/usage.md",
+   "note": "--gpu-fixed --gpu-experts 0: weights on GPU, KV on CPU"
+  },
+  {
+   "id": "hybrid-kv-gpu-weights-cpu",
+   "page": "docs/usage.md",
+   "note": "--gpu-kv --gpu-experts 0: KV on GPU, weights on CPU"
+  },
+  {
+   "id": "hybrid-experts-split",
+   "page": "docs/usage.md",
+   "note": "--gpu-experts N / --gpu-experts-pct P: per-(layer,expert) split"
+  },
+  {
+   "id": "auto-placement",
+   "page": "docs/usage.md",
+   "note": "--gpu-auto: heatmap-ranked auto residency"
+  },
+  {
+   "id": "serve",
+   "page": "docs/usage.md",
+   "note": "--serve: OpenAI-compatible HTTP server, one engine, no CLI parsing"
+  },
+  {
+   "id": "server-replicas",
+   "page": "docs/usage.md",
+   "note": "--replicas N (env KATA_REPLICAS): replicated engines"
+  },
+  {
+   "id": "speculative",
+   "page": "docs/usage.md",
+   "note": "--spec N / --prompt-lookup N: prompt-lookup drafts + verify"
+  },
+  {
+   "id": "cpu-execution",
+   "page": "docs/architecture/cpu-backend.md",
+   "note": "CpuBackend, SIMD dispatch"
+  },
+  {
+   "id": "gpu-execution",
+   "page": "docs/architecture/gpu-backend.md",
+   "note": "HipBackend, requires -DKATA_HIP=ON"
+  }
+ ],
+ "block_types": [
+  {
+   "id": "gated-shortconv",
+   "page": "docs/models.md",
+   "note": "shortconv mixer: in_proj b|c|x, conv taps, d_conv=l_cache-1"
+  },
+  {
+   "id": "gqa-attention",
+   "page": "docs/models.md",
+   "note": "attention mixer: per-head QK RMSNorm, NeoX RoPE, GQA"
+  },
+  {
+   "id": "moe-ffn",
+   "page": "docs/models.md",
+   "note": "router + top-k experts, per-(layer,expert) residency"
+  },
+  {
+   "id": "dense-ffn",
+   "page": "docs/models.md",
+   "note": "silu(gate)*up -> down, layers without ffn_gate_inp"
+  },
+  {
+   "id": "router",
+   "page": "docs/architecture/moe-routing.md",
+   "note": "gemv_f32 + exp_probs_b ranking bias"
+  },
+  {
+   "id": "embeddings",
+   "page": "docs/models.md",
+   "note": "token_embd, tied lm_head"
+  },
+  {
+   "id": "rmsnorm",
+   "page": "docs/architecture/tensors-and-kernels.md",
+   "note": "attn_norm, ffn_norm, output_norm"
+  },
+  {
+   "id": "rope-table",
+   "page": "docs/memory-layouts.md",
+   "note": "cos/sin tables, prefill chunk-sized"
+  },
+  {
+   "id": "kv-cache",
+   "page": "docs/architecture/kv-cache-and-state.md",
+   "note": "head-major f32/int8 V on CPU"
+  },
+  {
+   "id": "conv-state",
+   "page": "docs/architecture/kv-cache-and-state.md",
+   "note": "bx history, O(1) per layer"
+  },
+  {
+   "id": "gdn-state",
+   "page": "docs/architecture/kv-cache-and-state.md",
+   "note": "qwen35 delta rule, GPU-only"
+  },
+  {
+   "id": "gdn-mixer",
+   "page": "docs/models.md",
+   "note": "qwen35 Gated DeltaNet layer (GPU only)"
+  }
+ ],
+ "public_api": [
+  {
+   "id": "Model::load",
+   "page": "docs/api.md",
+   "note": "load(GgufFile&, n_ctx) — config, tensors, placement"
+  },
+  {
+   "id": "Model::forward",
+   "page": "docs/api.md",
+   "note": "one decode step, returns logits"
+  },
+  {
+   "id": "Model::prefill",
+   "page": "docs/api.md",
+   "note": "chunked prefill"
+  },
+  {
+   "id": "Model::prefill_logits",
+   "page": "docs/api.md",
+   "note": "teacher-forced logits for the whole prompt (not reentrant)"
+  },
+  {
+   "id": "Model::speculative_step",
+   "page": "docs/api.md",
+   "note": "--spec path"
+  },
+  {
+   "id": "Model::verify_drafts",
+   "page": "docs/api.md",
+   "note": "draft verification (not reentrant)"
+  },
+  {
+   "id": "Model::truncate",
+   "page": "docs/api.md",
+   "note": "rollback pos + conv_seq"
+  },
+  {
+   "id": "Model::perplexity",
+   "page": "docs/api.md",
+   "note": "kata_ppl gate"
+  },
+  {
+   "id": "Model::heatmap_start/take",
+   "page": "docs/api.md",
+   "note": "routing counters"
+  },
+  {
+   "id": "Tokenizer::load/encode/decode",
+   "page": "docs/api.md",
+   "note": "GPT-2 BPE and SentencePiece styles"
+  },
+  {
+   "id": "Tokenizer::format_chat",
+   "page": "docs/api.md",
+   "note": "chat_template application"
+  },
+  {
+   "id": "Sampler::sample",
+   "page": "docs/api.md",
+   "note": "greedy/top-k/top-p/repeat penalty"
+  },
+  {
+   "id": "GgufFile::open",
+   "page": "docs/api.md",
+   "note": "metadata + mmap'd tensor data"
+  },
+  {
+   "id": "run_openai_server",
+   "page": "docs/api.md",
+   "note": "blocking HTTP server"
+  },
+  {
+   "id": "resolve_config / Config::describe",
+   "page": "docs/api.md",
+   "note": "env + CLI resolution, self-describing line"
+  },
+  {
+   "id": "resolve_placement / validate_placement",
+   "page": "docs/api.md",
+   "note": "plan + loud validation"
+  },
+  {
+   "id": "cpu_backend / gpu_backend / backend",
+   "page": "docs/api.md",
+   "note": "backend selection (backend() is CPU-only)"
+  },
+  {
+   "id": "DeviceBuffer / DeviceGraph",
+   "page": "docs/api.md",
+   "note": "move-only RAII VRAM"
+  },
+  {
+   "id": "ThreadPool",
+   "page": "docs/api.md",
+   "note": "shared pool, caller participates"
+  },
+  {
+   "id": "ModelMemoryProfile",
+   "page": "docs/memory-layouts.md",
+   "note": "measured residency profile"
+  }
+ ],
+ "diagnostics": [
+  {
+   "id": "kata: unsupported weight type in prefill: N",
+   "page": "docs/troubleshooting.md",
+   "note": "model.cpp:1178-1187"
+  },
+  {
+   "id": "gguf: unsupported tensor type N",
+   "page": "docs/troubleshooting.md",
+   "note": "gguf.cpp:292-293"
+  },
+  {
+   "id": "gguf: unsupported version N",
+   "page": "docs/troubleshooting.md",
+   "note": "gguf.cpp:248"
+  },
+  {
+   "id": "gguf: missing key K",
+   "page": "docs/troubleshooting.md",
+   "note": "gguf.cpp u32/str accessors"
+  },
+  {
+   "id": "kata: missing tensor NAME",
+   "page": "docs/troubleshooting.md",
+   "note": "model.cpp:82,88,497,504"
+  },
+  {
+   "id": "kata: context full",
+   "page": "docs/troubleshooting.md",
+   "note": "decode step at n_ctx"
+  },
+  {
+   "id": "kata: no attention layer found",
+   "page": "docs/troubleshooting.md",
+   "note": "model.cpp:2567"
+  },
+  {
+   "id": "kata: n_expert_used exceeds supported maximum (16)",
+   "page": "docs/troubleshooting.md",
+   "note": "model.cpp:2545"
+  },
+  {
+   "id": "kata: invalid n_expert_used",
+   "page": "docs/troubleshooting.md",
+   "note": "model.cpp:2542"
+  },
+  {
+   "id": "kata: l_cache must be positive",
+   "page": "docs/troubleshooting.md",
+   "note": "model.cpp:2541"
+  },
+  {
+   "id": "kata: attn_k dim not divisible by head_dim",
+   "page": "docs/troubleshooting.md",
+   "note": "model.cpp:2565"
+  },
+  {
+   "id": "kata: sampler temperature must be a finite number",
+   "page": "docs/troubleshooting.md",
+   "note": "sampler.cpp:15"
+  },
+  {
+   "id": "kata: sampler top_p must be in (0, 1]",
+   "page": "docs/troubleshooting.md",
+   "note": "sampler.cpp:18"
+  },
+  {
+   "id": "kata: sampler repeat_penalty must be positive",
+   "page": "docs/troubleshooting.md",
+   "note": "sampler.cpp:21"
+  },
+  {
+   "id": "kata: sampler logits pointer is null",
+   "page": "docs/troubleshooting.md",
+   "note": "sampler.cpp:47,68"
+  },
+  {
+   "id": "kata: NaN in logits",
+   "page": "docs/troubleshooting.md",
+   "note": "sampler.cpp:80,84"
+  },
+  {
+   "id": "kata: prefill_logits is not reentrant",
+   "page": "docs/troubleshooting.md",
+   "note": "model.cpp:2816"
+  },
+  {
+   "id": "kata: verify_drafts is not reentrant",
+   "page": "docs/troubleshooting.md",
+   "note": "model.cpp:2891"
+  },
+  {
+   "id": "kata placement: GPU placement requested, but no GPU device is available",
+   "page": "docs/troubleshooting.md",
+   "note": "placement.cpp:56"
+  },
+  {
+   "id": "kata placement: gpu_experts_pct must be in [0, 100]",
+   "page": "docs/troubleshooting.md",
+   "note": "placement.cpp:72"
+  },
+  {
+   "id": "kata placement: GPU router requires experts on GPU (EXP-0088)",
+   "page": "docs/troubleshooting.md",
+   "note": "placement.cpp:87"
+  },
+  {
+   "id": "tokenizer: empty vocab in GGUF",
+   "page": "docs/troubleshooting.md",
+   "note": "tokenizer.cpp:146"
+  },
+  {
+   "id": "kata: invalid --kv-type value",
+   "page": "docs/troubleshooting.md",
+   "note": "kata_run.cpp:110"
+  },
+  {
+   "id": "HTTP 404 {\"error\":{\"message\":\"Not found\"}}",
+   "page": "docs/troubleshooting.md",
+   "note": "server.cpp:658"
+  },
+  {
+   "id": "HTTP 400 {\"error\":{\"message\":\"Prompt exceeds n_ctx\"}}",
+   "page": "docs/troubleshooting.md",
+   "note": "server.cpp:753"
+  },
+  {
+   "id": "HTTP 400 engine exception in message",
+   "page": "docs/troubleshooting.md",
+   "note": "server.cpp:669"
+  },
+  {
+   "id": "SIGILL (exit 132) on AVX-512 paths",
+   "page": "docs/troubleshooting.md",
+   "note": "tests/, tools/peak_bench.cpp"
+  },
+  {
+   "id": "unrecognized command-line option '--offload-arch=...'",
+   "page": "docs/troubleshooting.md",
+   "note": "CMakeLists.txt:47-50"
+  },
+  {
+   "id": "'__builtin_amdgcn_sdot4' needs target feature dot1-insts",
+   "page": "docs/troubleshooting.md",
+   "note": "hip_kernels.hip:45-53"
+  },
+  {
+   "id": "DWORD_PTR was not declared (Linux build)",
+   "page": "docs/troubleshooting.md",
+   "note": "pool.cpp:67"
+  },
+  {
+   "id": "error: kata: sampler needs a vocabulary",
+   "page": "docs/troubleshooting.md",
+   "note": "sampler.cpp:67"
+  }
+ ]
+}
