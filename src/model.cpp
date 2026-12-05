@@ -91,9 +91,21 @@ void gemv_quant(uint32_t type, size_t rows, size_t cols, float * out,
         case 12: gemv_q4_K_q8_K_mt(rows, cols, out, static_cast<const block_q4_K *>(w), aq, pool); break;
         case 14: gemv_q6_K_q8_K_mt(rows, cols, out, static_cast<const block_q6_K *>(w), aq, pool); break;
         // qwen4exp routes its Q5_K / IQ4_XS experts through the generic typed
-        // kernel; the batched expert paths below stay q4_K/q6_K-only.
+        // kernel; the batched expert paths below stay q4_K/q6_K-only. F32/F16/
+        // BF16 are norms and small projections in every other family, so they
+        // go through the typed GEMV instead of throwing (Qwen3.8's head
+        // projection is F32 and used to kill the forward pass here). The typed
+        // kernel's float paths want an f32 activation, and all we carry is the
+        // q8_K row, so dequantise it — d * qs is the quantiser's exact inverse.
         case 13: case 23:
             gemv_typed_mt(type, rows, cols, out, w, nullptr, aq, pool); break;
+        case 0: case 1: case 30: {
+            std::vector<float> xf(cols);
+            for (size_t j = 0; j < cols; ++j)
+                xf[j] = aq[j / QK_K].d * (float)aq[j / QK_K].qs[j % QK_K];
+            gemv_typed_mt(type, rows, cols, out, w, xf.data(), nullptr, pool);
+            break;
+        }
         default: throw std::runtime_error("kata: unsupported weight type in forward pass: " + std::to_string(type));
     }
 }
@@ -1670,7 +1682,30 @@ struct Model::Impl {
                                        static_cast<const block_q4_K *>(w), a, pool); break;
             case 14: gemm_q6_K_q8_K_mt(m, rows, cols, out, ldc,
                                        static_cast<const block_q6_K *>(w), a, pool); break;
-            default: throw std::runtime_error("kata: unsupported weight type in prefill: " + std::to_string(type));
+            // Every other ggml type goes through the generic typed GEMV, one
+            // row at a time. IQ2_S in a dense Qwen3.8 file and Q8_0/Q5_K on
+            // qwen4exp's shared expert used to throw here, which made prefill
+            // die on models whose decode path already worked.
+            //
+            // The activation arrives as q8_K (that is what the GEMMs above
+            // consume), so each row is dequantised back to float for the typed
+            // path. q8_K -> float is d * qs, the exact inverse of the
+            // quantiser, and the rounding it bakes in is the same rounding the
+            // q4_K/q6_K GEMMs already do. ponytail: one GEMV per row, so the
+            // non-K-quant types cost maybe 2-3x the per-token GEMM time; a
+            // batched path per type is the upgrade once prefill on a model
+            // like Qwen3.8 is the bottleneck.
+            default: {
+                std::vector<float> xf(cols);
+                for (size_t i = 0; i < m; ++i) {
+                    const block_q8_K * row = a + i * (cols / QK_K);
+                    for (size_t j = 0; j < cols; ++j)
+                        xf[j] = row[j / QK_K].d * (float)row[j / QK_K].qs[j % QK_K];
+                    gemv_typed_mt(type, rows, cols, out + i * ldc, w,
+                                  xf.data(), nullptr, pool);
+                }
+                break;
+            }
         }
     }
 
@@ -2373,11 +2408,18 @@ struct Model::Impl {
     }
 
     const float * prefill(const uint32_t * tokens, size_t n, ModelState & st) {
-        if (is_qwen4exp) {
-            // CPU-only until the GPU backend learns the qwen4exp graph; the
-            // per-token path keeps GDN/HC state correct row by row.
+        // The chunked loop further down is the LFM2 layout: it splits each
+        // layer into "attention" or "shortconv + in_proj". A Gated DeltaNet
+        // layer is neither and carries no in_proj, so qwen35 and qwen4exp hit a
+        // null dereference on their first recurrent layer. Their graphs (GDN
+        // state, hyper-connections, PLE) are only wired token-at-a-time today.
+        // ponytail: GDN prefill runs at decode speed; chunking the conv/GDN
+        // recurrence is the upgrade once CPU prefill on such a model matters.
+        if (is_qwen4exp || n_gdn > 0) {
+            if (n == 0) throw std::runtime_error("kata: empty prefill");
+            if (st.pos + n > n_ctx) throw std::runtime_error("kata: context full");
             for (size_t i = 0; i < n; ++i) {
-                const float * lg = forward_q4(tokens[i], st);
+                const float * lg = forward(tokens[i], st);
                 if (i + 1 == n) std::memcpy(logits.data(), lg, n_vocab * sizeof(float));
             }
             return logits.data();
@@ -2930,6 +2972,12 @@ struct Model::Impl {
                 if (L.attn) {
                     Tick ta(&t_attn, prof);
                     attention(il, L, norm_out, pos);
+                } else if (L.is_gdn) {
+                    // Nothing CPU-side implements qwen35's Gated DeltaNet; the
+                    // LFM2 branch below is shortconv and dereferences a null
+                    // in_proj on these layers (it crashed in gemv_f32_avx2 with
+                    // w=null before this guard).
+                    throw std::runtime_error("kata: CPU decode of qwen35 GDN layers is not implemented; use the HIP backend");
                 } else {
                     Tick tc(&t_conv, prof);
                     shortconv(il, L, norm_out, attn_out);
@@ -2997,7 +3045,11 @@ void Model::load(const std::string & path, size_t n_ctx) {
     m.file.open(path);
     m.n_ctx = n_ctx;
     const GgufFile & f = m.file;
-    const std::string arch = f.architecture();
+    // general.architecture names the metadata prefix only; it is not itself a
+    // model parameter, so it lives in the generic str table like any other
+    // key. Reading it through architecture() fell through to the LFM2 path
+    // whenever a file's first metadata key was not general.architecture.
+    const std::string arch = f.str("general.architecture");
     // qwen35-family aliases: qwen4/qwen4moe/qwen35moe are the same Gated
     // DeltaNet architecture; the MoE variants add expert tensors per layer.
     const bool is_qwen_family = (arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4" || arch == "qwen4moe" || arch == "qwen4exp");
@@ -3128,13 +3180,17 @@ void Model::load(const std::string & path, size_t n_ctx) {
                 // into another; the gate z is the tail of the merged output.
                 L.gdn_qkv = require(f, p + "attn_qkv_gate.weight"); L.t_gdn_qkv = type_of(f, p + "attn_qkv_gate.weight");
                 L.ssm_beta_alpha = require(f, p + "ssm_beta_alpha.weight"); L.t_ssm_beta_alpha = type_of(f, p + "ssm_beta_alpha.weight");
-                L.gdn_idx = m.n_gdn++;
             } else {
                 L.gdn_qkv = require(f, p + "attn_qkv.weight"); L.t_gdn_qkv = type_of(f, p + "attn_qkv.weight");
                 L.gdn_gate = require(f, p + "attn_gate.weight"); L.t_gdn_gate = type_of(f, p + "attn_gate.weight");
                 L.ssm_alpha = require(f, p + "ssm_alpha.weight"); L.t_ssm_alpha = type_of(f, p + "ssm_alpha.weight");
                 L.ssm_beta = require(f, p + "ssm_beta.weight"); L.t_ssm_beta = type_of(f, p + "ssm_beta.weight");
             }
+            // Outside the branch on purpose: this counter sizes gdn_state and
+            // gdn_hist, and a qwen35-only run left it at 0, so every GDN layer
+            // indexed slice 0 of empty vectors (the dense Qwen3.8 prefill
+            // crashed in the shortconv path because n_gdn was 0 as well).
+            L.gdn_idx = m.n_gdn++;
             L.ssm_conv1d = require(f, p + "ssm_conv1d.weight");
             L.ssm_dt_bias = require(f, p + "ssm_dt.bias");
             L.ssm_a = require(f, p + "ssm_a");

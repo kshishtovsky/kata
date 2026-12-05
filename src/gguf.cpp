@@ -226,7 +226,7 @@ Parsed parse_gguf(Reader & r, const uint8_t * base) {
                                key == "tokenizer.ggml.token_type");
         MetaValue v = read_meta(r, type, want_arr);
 
-        if (key == "general.architecture" && v.kind == MetaValue::Kind::Str) p.architecture = v.s;
+        if (key == "general.architecture" && v.kind == MetaValue::Kind::Str) { p.architecture = v.s; p.str_meta.emplace_back(key, v.s); }
         else if (key == "general.alignment" && v.kind == MetaValue::Kind::UInt) p.alignment = (uint32_t)v.u;
         else if (v.kind == MetaValue::Kind::UInt) p.int_meta.emplace_back(key, (uint32_t)v.u);
         else if (v.kind == MetaValue::Kind::Int) p.int_meta.emplace_back(key, v.i < 0 ? 0u : (uint32_t)v.i);
