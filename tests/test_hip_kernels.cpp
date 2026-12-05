@@ -372,6 +372,83 @@ TEST(HipKernels, KvInt4DecodeAndPrefillMatchCpu) {
     }
 }
 
+// Parity pin for the Qwen4-35B-A3B decode shape on the adaptive split-k
+// attn_decode: head_dim=256, n_heads=16, n_kv_heads=2 (group=8), n_kv swept
+// 1..150 so every split-count boundary of the non-graph path is crossed in
+// all four KV dtypes, each against the CPU fp32 reference.
+TEST(HipKernels, AttnDecodeQwen4ShapeParityAllKvDtypes) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const kata::Backend & cpu = kata::cpu_backend();
+
+    const size_t n_heads = 16, n_kv_heads = 2, head_dim = 256;
+    const size_t n_ctx = 160, m = 150;
+    const size_t kv_stride = n_kv_heads * head_dim;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    const kata::KvDtype dtypes[] = {kata::KvDtype::Fp32, kata::KvDtype::Fp16,
+                                    kata::KvDtype::Int8, kata::KvDtype::Int4};
+    for (const kata::KvDtype dt : dtypes) {
+        std::mt19937 rng(20260);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+        std::vector<float> k_cpu(n_kv_heads * n_ctx * head_dim, 0.0f);
+        std::vector<float> v_cpu(n_kv_heads * n_ctx * head_dim, 0.0f);
+        std::vector<float> sk(m * kv_stride), sv(m * kv_stride);
+        for (float & v : sk) v = dist(rng);
+        for (float & v : sv) v = dist(rng);
+        for (size_t pos = 0; pos < m; ++pos) {
+            cpu.write_kv({k_cpu.data(), v_cpu.data(), pos, n_ctx, n_kv_heads, head_dim,
+                          sk.data() + pos * kv_stride, sv.data() + pos * kv_stride});
+        }
+
+        const bool quant = (dt == kata::KvDtype::Int8 || dt == kata::KvDtype::Int4);
+        const size_t kv_bytes = dt == kata::KvDtype::Fp32 ? 4
+                              : dt == kata::KvDtype::Fp16 ? 2
+                              : dt == kata::KvDtype::Int8 ? 1 : 1;
+        const size_t k_cache_bytes = n_kv_heads * n_ctx *
+            (dt == kata::KvDtype::Int4 ? head_dim / 2 : head_dim * kv_bytes);
+        auto dk = gpu->alloc_buffer(k_cache_bytes);
+        auto dv = gpu->alloc_buffer(k_cache_bytes);
+        auto dks = gpu->alloc_buffer(quant ? n_kv_heads * n_ctx * (head_dim / 32) * sizeof(uint16_t) : 1);
+        auto dvs = gpu->alloc_buffer(quant ? n_kv_heads * n_ctx * (head_dim / 32) * sizeof(uint16_t) : 1);
+        auto dsk = gpu->alloc_buffer(sk.size() * sizeof(float));
+        auto dsv = gpu->alloc_buffer(sv.size() * sizeof(float));
+        auto dq = gpu->alloc_buffer(n_heads * head_dim * sizeof(float));
+        auto dout = gpu->alloc_buffer(n_heads * head_dim * sizeof(float));
+        dk.zero(); dv.zero(); dks.zero(); dvs.zero();
+        dsk.upload(sk.data(), dsk.bytes());
+        dsv.upload(sv.data(), dsv.bytes());
+        gpu->write_kv_batch({dk.data(), dv.data(), 0, m, n_ctx, n_kv_heads, head_dim,
+                             static_cast<const float *>(dsk.data()),
+                             static_cast<const float *>(dsv.data()),
+                             dt, quant ? dks.data() : nullptr, quant ? dvs.data() : nullptr});
+
+        const double tol = dt == kata::KvDtype::Fp32 ? 1e-4
+                         : dt == kata::KvDtype::Fp16 ? 5e-3 : 0.15;
+        std::vector<float> q(n_heads * head_dim), want(n_heads * head_dim), got(n_heads * head_dim);
+        for (size_t n_kv = 1; n_kv <= m; ++n_kv) {
+            for (float & v : q) v = dist(rng);
+            dq.upload(q.data(), dq.bytes());
+            cpu.attn_decode({q.data(), k_cpu.data(), v_cpu.data(), n_kv, n_ctx,
+                             n_heads, n_kv_heads, head_dim, scale, want.data()});
+            gpu->attn_decode({static_cast<const float *>(dq.data()),
+                              static_cast<const float *>(dk.data()),
+                              static_cast<const float *>(dv.data()),
+                              n_kv, n_ctx, n_heads, n_kv_heads, head_dim, scale,
+                              static_cast<float *>(dout.data()), nullptr,
+                              dt, quant ? static_cast<const void *>(dks.data()) : nullptr,
+                              quant ? static_cast<const void *>(dvs.data()) : nullptr});
+            gpu->synchronize();
+            dout.download(got.data(), dout.bytes());
+            for (size_t i = 0; i < want.size(); ++i) {
+                ASSERT_NEAR(got[i], want[i], tol)
+                    << "dtype=" << static_cast<int>(dt) << " n_kv=" << n_kv << " i=" << i;
+            }
+        }
+    }
+}
+
 TEST(HipKernels, GemvF32AndMoeWeightedSumMatchCpu) {
     const kata::Backend * gpu = kata::gpu_backend();
     if (!gpu) GTEST_SKIP() << "no GPU backend available";
@@ -806,7 +883,7 @@ TEST(HipKernels, ChunkedGdnPrefillMatchesSerialRef) {
 // 8 waves each left 33-64 blocks on 84 CUs for hc_down 260x8192 / shexp
 // 512x2048, and the scalar qs loads were replaced by 4-byte memcpy loads +
 // float4 x loads. Regression-pins both launch shapes (rows<=512&&nb>=64 ->
-// rows1 kernel; rows>512 -> 4-rows-per-block kernel) against the CPU oracle.
+// rows1 kernel; rows>512 -> 2-rows-per-wave kernel) against the CPU oracle.
 TEST(HipKernels, GemvQ8_0SmallAndLargeRowShapesMatchCpu) {
     const kata::Backend * gpu = kata::gpu_backend();
     if (!gpu) GTEST_SKIP() << "no GPU backend available";

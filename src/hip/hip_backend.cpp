@@ -160,7 +160,9 @@ public:
                 name_ = prop.name;
             }
             hip_check(hipStreamCreate(&stream_), "hipStreamCreate");
-            hip_check(hipMalloc(&attn_split_buf_, 2ULL * 1024 * 1024), "hipMalloc attn_split_buf");
+            // 4 MiB covers up to 32 Q-heads * 128 splits * (256+2) * 4B = 4.03 MiB
+            // (or 16 Q-heads * 128 * 258 * 4B = 2.02 MiB for Qwen4-35B-A3B).
+            hip_check(hipMalloc(&attn_split_buf_, 4ULL * 1024 * 1024 + 65536), "hipMalloc attn_split_buf");
             init_hipblas();
             init_hipblaslt();
         }

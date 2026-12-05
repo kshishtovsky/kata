@@ -635,6 +635,47 @@ void gemv_q6_K_q8_K_ref(size_t rows, size_t cols, float * out, const block_q6_K 
     for (size_t r = 0; r < rows; ++r) out[r] = vec_dot_q6_K_q8_K_ref(cols, w + r * nb, x);
 }
 
+// Typed batch drivers (q6_K pattern, row-slab-per-matrix). One pool wake per
+// layer instead of one per slab: 16 slabs x 512 rows used to wake the pool
+// 16x with only 32 rows per worker slice.
+namespace {
+
+template <typename Block, typename SlabFn>
+void gemv_typed_batch(size_t n_batch, size_t rows, size_t cols, float * out,
+                      const Block * const * w, const block_q8_K * const * x,
+                      SlabFn slab, ThreadPool & pool) {
+    if (n_batch == 0 || rows == 0) return;
+    const unsigned nt = pool.size();
+    const size_t total = n_batch * rows;
+    const size_t chunk = (total + nt - 1) / nt;
+    const size_t nb = cols / QK_K;
+    pool.run([&](unsigned tid) {
+        size_t r = (size_t)tid * chunk;
+        const size_t rend = std::min(total, r + chunk);
+        while (r < rend) {
+            const size_t b = r / rows;
+            const size_t lo = r - b * rows;
+            const size_t hi = std::min(rows, lo + (rend - r));
+            slab(hi - lo, cols, out + b * rows + lo, w[b] + lo * nb, x[b]);
+            r += hi - lo;
+        }
+    });
+}
+
+} // namespace
+
+void gemv_q5_K_q8_K_mt_batch(size_t n_batch, size_t rows, size_t cols, float * out,
+                             const block_q5_K * const * w, const block_q8_K * const * x,
+                             ThreadPool & pool) {
+    gemv_typed_batch(n_batch, rows, cols, out, w, x, gemv_q5_K_q8_K, pool);
+}
+
+void gemv_iq4_xs_q8_K_mt_batch(size_t n_batch, size_t rows, size_t cols, float * out,
+                               const block_iq4_xs * const * w, const block_q8_K * const * x,
+                               ThreadPool & pool) {
+    gemv_typed_batch(n_batch, rows, cols, out, w, x, gemv_iq4_xs_q8_K, pool);
+}
+
 GemvKNfn gemv_q4_K_q8_K_best() {
     switch (cpu_isa()) {
         // AVX-512 VNNI q4_K measured 0.83x of this AVX2 loop: Zen4 splits every

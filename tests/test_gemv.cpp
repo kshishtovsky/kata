@@ -616,6 +616,47 @@ TEST(GemvK5, AllQhBitsAndEdgeValues) {
     EXPECT_NEAR(got, want, 1e-4 * std::max(1.0f, std::fabs(want)));
 }
 
+TEST(GemvTypedBatch, Q5KAndIq4XsBatchDriversMatchPerSlab) {
+    // Pins the single-wake batch drivers the same way GemvK.BatchDriverMatches-
+    // PerMatrixLoop pins q4_K: every output must be the per-slab result.
+    std::mt19937 g(97);
+    const size_t cols = 4 * kata::QK_K, rows = 64, n = 6;
+    auto x = random_q8_K(n, cols, g);
+    kata::ThreadPool pool(3);
+
+    // Q5_K
+    auto w5 = random_q5_K(n * rows * 4, g);
+    std::vector<const kata::block_q5_K *> wp5(n);
+    std::vector<const kata::block_q8_K *> xp5(n, x.data());
+    std::vector<float> want5(n * rows), got5(n * rows);
+    for (size_t b = 0; b < n; ++b) {
+        wp5[b] = w5.data() + b * rows * 4;
+        kata::gemv_q5_K_q8_K(rows, cols, want5.data() + b * rows, w5.data() + b * rows * 4, x.data());
+    }
+    kata::gemv_q5_K_q8_K_mt_batch(n, rows, cols, got5.data(), wp5.data(), xp5.data(), pool);
+    for (size_t i = 0; i < n * rows; ++i)
+        EXPECT_NEAR(got5[i], want5[i], 1e-5 * std::max(1.0, double(std::fabs(want5[i])))) << "q5_K i " << i;
+
+    // IQ4_XS: sane super-block scales, random nibbles.
+    std::vector<kata::block_iq4_xs> w4(n * rows * 4);
+    for (auto & b : w4) {
+        b.d = kata::f32_to_f16(0.01f + 0.01f * (g() % 256) / 255.0f);
+        b.scales_h = 0x0404;  // small positive high scale deltas
+        for (auto & v : b.scales_l) v = 0x22;
+        for (auto & v : b.qs) v = (uint8_t)g();
+    }
+    std::vector<const kata::block_iq4_xs *> wp4(n);
+    std::vector<const kata::block_q8_K *> xp4(n, x.data());
+    std::vector<float> want4(n * rows), got4(n * rows);
+    for (size_t b = 0; b < n; ++b) {
+        wp4[b] = w4.data() + b * rows * 4;
+        kata::gemv_iq4_xs_q8_K(rows, cols, want4.data() + b * rows, w4.data() + b * rows * 4, x.data());
+    }
+    kata::gemv_iq4_xs_q8_K_mt_batch(n, rows, cols, got4.data(), wp4.data(), xp4.data(), pool);
+    for (size_t i = 0; i < n * rows; ++i)
+        EXPECT_NEAR(got4[i], want4[i], 1e-5 * std::max(1.0, double(std::fabs(want4[i])))) << "iq4_xs i " << i;
+}
+
 TEST(GemvTyped, ParityAgainstFp64OracleSingleAndMultiThread) {
     const uint32_t types[] = {0, 1, 30, 8, 13, 20, 23, 10};
     const size_t cols = 2 * QK_K;  // 512: multiple of QK and QK_K

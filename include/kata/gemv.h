@@ -53,6 +53,15 @@ void gemv_q6_K_q8_K_mt_batch(size_t n_batch, size_t rows, size_t cols, float * o
                              const block_q6_K * const * w, const block_q8_K * const * x,
                              ThreadPool & pool);
 
+// Batched drivers for the typed formats mm_batch loops over (Q5_K, IQ4_XS):
+// same global-row split as the q4_K/q6_K batches, one pool wake per layer.
+void gemv_q5_K_q8_K_mt_batch(size_t n_batch, size_t rows, size_t cols, float * out,
+                             const block_q5_K * const * w, const block_q8_K * const * x,
+                             ThreadPool & pool);
+void gemv_iq4_xs_q8_K_mt_batch(size_t n_batch, size_t rows, size_t cols, float * out,
+                               const block_iq4_xs * const * w, const block_q8_K * const * x,
+                               ThreadPool & pool);
+
 // Fused multi-threaded driver for Attention Q, K, V projections sharing one
 // activation vector. Issues a single pool dispatch covering qw (Q4_K),
 // kw (Q4_K), and vw (Q6_K) rows.

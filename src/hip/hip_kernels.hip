@@ -1,6 +1,8 @@
 #include "hip_kernels.h"
 
+#include <algorithm>
 #include <cmath>
+#include <type_traits>
 
 #include "kata/quant.h"
 #include "kata/types.h"
@@ -132,25 +134,63 @@ __global__ void rms_norm_kernel(const float * __restrict__ x,
     const float * xr = x + row * cols;
     float * orow = out + row * cols;
     const float * wr = w ? (w + row * w_stride) : nullptr;
+    const size_t tid = threadIdx.x;
+
+    // Vectorized path when rows are 16-byte aligned (cols % 4 == 0): float4
+    // loads plus a wave shuffle reduction cut the shared-memory tree from 8
+    // __syncthreads() to 1 (81 hc calls/token -> ~570 fewer barriers/token).
+    const bool vec = (cols & 3u) == 0u;
+    const size_t n4 = cols >> 2;
+    const float4 * x4 = reinterpret_cast<const float4 *>(xr);
+    float4 * o4 = reinterpret_cast<float4 *>(orow);
 
     float sum_sq = 0.0f;
-    for (size_t c = threadIdx.x; c < cols; c += blockDim.x) {
-        const float v = xr[c];
-        sum_sq += v * v;
+    if (vec) {
+        for (size_t c = tid; c < n4; c += blockDim.x) {
+            const float4 v = x4[c];
+            sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (size_t c = tid; c < cols; c += blockDim.x) {
+            const float v = xr[c];
+            sum_sq += v * v;
+        }
     }
 
-    __shared__ float sdata[256];
-    sdata[threadIdx.x] = sum_sq;
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_sq += __shfl_xor_sync(0xffffffffull, sum_sq, off, 32);
+    }
+    __shared__ float sdata[8];
+    const size_t wave = tid >> 5;
+    if ((tid & 31) == 0) sdata[wave] = sum_sq;
     __syncthreads();
-    for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {
-        if (threadIdx.x < s) sdata[threadIdx.x] += sdata[threadIdx.x + s];
-        __syncthreads();
-    }
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) total += sdata[i];
 
-    const float inv_rms = 1.0f / sqrtf(sdata[0] / static_cast<float>(cols) + eps);
-    for (size_t c = threadIdx.x; c < cols; c += blockDim.x) {
-        const float v = xr[c] * inv_rms;
-        orow[c] = wr ? (v * wr[c]) : v;
+    const float inv_rms = 1.0f / sqrtf(total / static_cast<float>(cols) + eps);
+    if (vec) {
+        for (size_t c = tid; c < n4; c += blockDim.x) {
+            const float4 v = x4[c];
+            float4 r;
+            r.x = v.x * inv_rms;
+            r.y = v.y * inv_rms;
+            r.z = v.z * inv_rms;
+            r.w = v.w * inv_rms;
+            if (wr) {
+                const size_t c0 = c * 4;
+                r.x *= wr[c0];
+                r.y *= wr[c0 + 1];
+                r.z *= wr[c0 + 2];
+                r.w *= wr[c0 + 3];
+            }
+            o4[c] = r;
+        }
+    } else {
+        for (size_t c = tid; c < cols; c += blockDim.x) {
+            const float v = xr[c] * inv_rms;
+            orow[c] = wr ? (v * wr[c]) : v;
+        }
     }
 }
 
@@ -542,6 +582,13 @@ __global__ void attn_decode_gqa_kernel(const float * __restrict__ q,
 constexpr int ATTN_SPLIT_K = 128;  // saturates 84 CUs on RDNA3 at 32k..256k
 constexpr float ATTN_LOG2E = 1.4426950408889634f;
 
+// EXP-0090 (Qwen4-35B-A3B decode): one block per Q head instead of per KV
+// head. group=8 loop multiplied q_reg/acc VGPRs by 8 (spills on RDNA3) and
+// made sa LDS 4*8*256 = 32 KB (1 block/CU). Per-Q-head: 8+8 VGPRs, 4 KB LDS,
+// grid.x = n_heads so all blocks sharing a KV head hit the same K/V lines.
+// n_splits adapts to kv_len when d_pos == nullptr (non-graph decode) so short
+// contexts do not launch 128 mostly-idle splits; the scratch layout keeps the
+// ATTN_SPLIT_K stride so the reduce kernel index math is shape-independent.
 template <kata::KvDtype DType>
 __global__ void attn_decode_splitk_kernel(const float * __restrict__ q,
                                           const void * __restrict__ k_cache,
@@ -551,18 +598,16 @@ __global__ void attn_decode_splitk_kernel(const float * __restrict__ q,
                                           size_t head_dim, float scale,
                                           float * __restrict__ split_scratch,
                                           const void * __restrict__ k_scales,
-                                          const void * __restrict__ v_scales) {
-    const size_t kvh = blockIdx.x;
+                                          const void * __restrict__ v_scales,
+                                          int n_splits) {
+    const size_t qh = blockIdx.x;
     const size_t split = blockIdx.y;
-    if (kvh >= n_kv_heads) return;
+    if (qh >= n_heads) return;
     const size_t kv_len = d_pos ? (*d_pos + 1) : n_kv;
     const size_t group = n_heads / n_kv_heads;
+    const size_t kvh = qh / group;
     const size_t lane = threadIdx.x & 31;
     const size_t wave = threadIdx.x >> 5; // 0..3
-    const size_t qh0 = kvh * group;
-    // T2.1: support head_dim up to 256 (Qwen4-35B-A3B / Qwen3.5). Each lane
-    // covers up to 8 dims (32 lanes * 8 = 256); smaller head_dim just masks
-    // the tail, so one kernel serves 64/128/256 without a separate slow path.
     constexpr size_t MAX_D_PER_LANE = 8;
     const size_t d_per_lane = (head_dim + 31) / 32;
     const size_t d_base = lane * d_per_lane;
@@ -570,25 +615,28 @@ __global__ void attn_decode_splitk_kernel(const float * __restrict__ q,
     const size_t head_off = kvh * n_ctx * head_dim;
     const size_t n_blk = head_dim >> 5;
     const size_t s_head_off = kvh * n_ctx * n_blk;
+    const size_t stride = head_dim + 2;
+    float * dst = split_scratch + (qh * ATTN_SPLIT_K + split) * stride;
 
-    float q_reg[8][MAX_D_PER_LANE] = {};
-    float acc[8][MAX_D_PER_LANE] = {};
-    float m_max[8], l_sum[8];
+    const size_t chunk = (kv_len + static_cast<size_t>(n_splits) - 1) / static_cast<size_t>(n_splits);
+    const size_t t_start = split * chunk;
+    if (t_start >= kv_len) {
+        // Empty split: write the identity (m=-inf, l=0) and exit before
+        // touching q_reg/LDS/scratch acc.
+        if (threadIdx.x == 0) { dst[0] = -1e30f; dst[1] = 0.0f; }
+        return;
+    }
+    const size_t t_end = (t_start + chunk < kv_len) ? (t_start + chunk) : kv_len;
+
+    float q_reg[MAX_D_PER_LANE] = {};
+    float acc[MAX_D_PER_LANE] = {};
+    float m_max = -1e30f, l_sum = 0.0f;
     const float sl2 = scale * ATTN_LOG2E;
-    for (size_t g = 0; g < group && g < 8; ++g) {
-        for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
-            const size_t d = d_base + j;
-            q_reg[g][j] = (j < d_per_lane && d < head_dim)
-                              ? q[(qh0 + g) * head_dim + d] * sl2
-                              : 0.0f;
-        }
-        m_max[g] = -1e30f;
-        l_sum[g] = 0.0f;
+    for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+        const size_t d = d_base + j;
+        q_reg[j] = (j < d_per_lane && d < head_dim) ? q[qh * head_dim + d] * sl2 : 0.0f;
     }
 
-    const size_t chunk = (kv_len + ATTN_SPLIT_K - 1) / ATTN_SPLIT_K;
-    const size_t t_start = split * chunk;
-    const size_t t_end = (t_start + chunk < kv_len) ? (t_start + chunk) : kv_len;
     for (size_t t = t_start + wave; t < t_end; t += 4) {
         float k_reg[MAX_D_PER_LANE] = {};
         float v_reg[MAX_D_PER_LANE] = {};
@@ -632,109 +680,98 @@ __global__ void attn_decode_splitk_kernel(const float * __restrict__ q,
                 v_reg[j] = static_cast<float>(vq) * vs;
             }
         }
-        for (size_t g = 0; g < group && g < 8; ++g) {
-            float dot = 0.0f;
-            #pragma unroll
-            for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
-                dot += q_reg[g][j] * k_reg[j];
-            }
-            for (int off = 16; off > 0; off >>= 1) {
-                dot += __shfl_xor_sync(0xffffffffull, dot, off, 32);
-            }
-            const float score = dot;   // scale already folded into q as scale*log2(e)
-            const float m_new = fmaxf(m_max[g], score);
-            const float alpha = (l_sum[g] > 0.0f) ? exp2f(m_max[g] - m_new) : 0.0f;
-            const float p = exp2f(score - m_new);
-            l_sum[g] = l_sum[g] * alpha + p;
-            m_max[g] = m_new;
-            #pragma unroll
-            for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
-                acc[g][j] = acc[g][j] * alpha + p * v_reg[j];
-            }
+        float dot = 0.0f;
+        #pragma unroll
+        for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+            dot += q_reg[j] * k_reg[j];
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffull, dot, off, 32);
+        }
+        const float score = dot;   // scale already folded into q as scale*log2(e)
+        const float m_new = fmaxf(m_max, score);
+        const float alpha = (l_sum > 0.0f) ? exp2f(m_max - m_new) : 0.0f;
+        const float p = exp2f(score - m_new);
+        l_sum = l_sum * alpha + p;
+        m_max = m_new;
+        #pragma unroll
+        for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+            acc[j] = acc[j] * alpha + p * v_reg[j];
         }
     }
 
-    __shared__ float sm[4][8];
-    __shared__ float sl[4][8];
-    __shared__ float sa[4][8][256];
-    for (size_t g = 0; g < group && g < 8; ++g) {
-        if (lane == 0) {
-            sm[wave][g] = m_max[g];
-            sl[wave][g] = l_sum[g];
-        }
-        #pragma unroll
-        for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
-            const size_t d = d_base + j;
-            if (j < d_per_lane && d < head_dim) sa[wave][g][d] = acc[g][j];
-        }
+    __shared__ float sm[4];
+    __shared__ float sl[4];
+    __shared__ float sa[4][256];
+    if (lane == 0) {
+        sm[wave] = m_max;
+        sl[wave] = l_sum;
+    }
+    #pragma unroll
+    for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+        const size_t d = d_base + j;
+        if (j < d_per_lane && d < head_dim) sa[wave][d] = acc[j];
     }
     __syncthreads();
 
     if (wave == 0) {
-        const size_t stride = head_dim + 2;
-        for (size_t g = 0; g < group && g < 8; ++g) {
-            float mt = -1e30f;
-            for (int w = 0; w < 4; ++w) {
-                if (sl[w][g] > 0.0f && sm[w][g] > mt) mt = sm[w][g];
-            }
-            float lt = 0.0f;
-            float a_out[MAX_D_PER_LANE] = {};
-            for (int w = 0; w < 4; ++w) {
-                const float lw = sl[w][g];
-                if (lw > 0.0f) {
-                    const float aw = exp2f(sm[w][g] - mt);
-                    lt += lw * aw;
-                    #pragma unroll
-                    for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
-                        const size_t d = d_base + j;
-                        if (j < d_per_lane && d < head_dim) a_out[j] += sa[w][g][d] * aw;
-                    }
+        float mt = -1e30f;
+        for (int w = 0; w < 4; ++w) {
+            if (sl[w] > 0.0f && sm[w] > mt) mt = sm[w];
+        }
+        float lt = 0.0f;
+        float a_out[MAX_D_PER_LANE] = {};
+        for (int w = 0; w < 4; ++w) {
+            const float lw = sl[w];
+            if (lw > 0.0f) {
+                const float aw = exp2f(sm[w] - mt);
+                lt += lw * aw;
+                #pragma unroll
+                for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+                    const size_t d = d_base + j;
+                    if (j < d_per_lane && d < head_dim) a_out[j] += sa[w][d] * aw;
                 }
             }
-            float * dst = split_scratch + ((kvh * ATTN_SPLIT_K + split) * group + g) * stride;
-            if (lane == 0) {
-                dst[0] = mt;
-                dst[1] = lt;
-            }
-            #pragma unroll
-            for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
-                const size_t d = d_base + j;
-                if (j < d_per_lane && d < head_dim) dst[2 + d] = a_out[j];
-            }
+        }
+        if (lane == 0) {
+            dst[0] = mt;
+            dst[1] = lt;
+        }
+        #pragma unroll
+        for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+            const size_t d = d_base + j;
+            if (j < d_per_lane && d < head_dim) dst[2 + d] = a_out[j];
         }
     }
 }
 
 __global__ void attn_decode_reduce_kernel(const float * __restrict__ split_scratch,
                                           size_t n_heads, size_t n_kv_heads,
-                                          size_t head_dim, float * __restrict__ out) {
-    const size_t kvh = blockIdx.x;
-    if (kvh >= n_kv_heads) return;
+                                          size_t head_dim, float * __restrict__ out,
+                                          int n_splits) {
+    const size_t qh = blockIdx.x;
+    if (qh >= n_heads) return;
     const size_t d = threadIdx.x;
     if (d >= head_dim) return;
-    const size_t group = n_heads / n_kv_heads;
-    const size_t qh0 = kvh * group;
     const size_t stride = head_dim + 2;
 
-    for (size_t g = 0; g < group && g < 8; ++g) {
-        float mt = -1e30f;
-        for (int s = 0; s < ATTN_SPLIT_K; ++s) {
-            const float * src = split_scratch + ((kvh * ATTN_SPLIT_K + s) * group + g) * stride;
-            if (src[1] > 0.0f && src[0] > mt) mt = src[0];
-        }
-        float lt = 0.0f;
-        float acc = 0.0f;
-        for (int s = 0; s < ATTN_SPLIT_K; ++s) {
-            const float * src = split_scratch + ((kvh * ATTN_SPLIT_K + s) * group + g) * stride;
-            const float ls = src[1];
-            if (ls > 0.0f) {
-                const float aw = exp2f(src[0] - mt);
-                lt += ls * aw;
-                acc += src[2 + d] * aw;
-            }
-        }
-        out[(qh0 + g) * head_dim + d] = (lt > 0.0f) ? (acc / lt) : 0.0f;
+    float mt = -1e30f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float * src = split_scratch + (qh * ATTN_SPLIT_K + s) * stride;
+        if (src[1] > 0.0f && src[0] > mt) mt = src[0];
     }
+    float lt = 0.0f;
+    float acc = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float * src = split_scratch + (qh * ATTN_SPLIT_K + s) * stride;
+        const float ls = src[1];
+        if (ls > 0.0f) {
+            const float aw = exp2f(src[0] - mt);
+            lt += ls * aw;
+            acc += src[2 + d] * aw;
+        }
+    }
+    out[qh * head_dim + d] = (lt > 0.0f) ? (acc / lt) : 0.0f;
 }
 
 // P7: 128-block stage 1 + one-wave stage 2 (4-byte D2H instead of 512 KB).
@@ -788,8 +825,24 @@ __global__ void gemv_f32_kernel(size_t rows, size_t cols, float * __restrict__ o
     if (r >= rows) return;
     const float * wr = w + r * cols;
     float sum = 0.0f;
-    for (size_t c = threadIdx.x; c < cols; c += blockDim.x) {
-        sum += wr[c] * x[c];
+    // float4 main loop: router GEMVs are 2048-wide, so 4 scalar loads per lane
+    // collapse into one vector load; tail handles any cols not divisible by 4.
+    if ((cols & 3u) == 0u) {
+        const float4 * wr4 = reinterpret_cast<const float4 *>(wr);
+        const float4 * x4 = reinterpret_cast<const float4 *>(x);
+        const size_t n4 = cols >> 2;
+        for (size_t c = threadIdx.x; c < n4; c += blockDim.x) {
+            const float4 a = wr4[c];
+            const float4 b = x4[c];
+            sum = fmaf(a.x, b.x, sum);
+            sum = fmaf(a.y, b.y, sum);
+            sum = fmaf(a.z, b.z, sum);
+            sum = fmaf(a.w, b.w, sum);
+        }
+    } else {
+        for (size_t c = threadIdx.x; c < cols; c += blockDim.x) {
+            sum += wr[c] * x[c];
+        }
     }
     __shared__ float sdata[256];
     sdata[threadIdx.x] = sum;
@@ -2036,33 +2089,35 @@ void attn_decode(hipStream_t stream, const float * q, const void * k_cache,
                  const size_t * d_pos, float * split_scratch,
                  kata::KvDtype kv_dtype, const void * k_scales, const void * v_scales) {
     if (n_heads == 0 || (n_kv == 0 && !d_pos) || head_dim == 0) return;
-    const size_t group = n_heads / n_kv_heads;
-    if (split_scratch && head_dim <= 256 && n_kv_heads <= 16 && group <= 8) {
+    if (split_scratch && head_dim <= 256) {
+        // Adaptive split-k: 32 kv rows per split floor keeps the reduce short
+        // on short contexts (n_kv=128 -> 4 splits, not 128). Graph capture
+        // (d_pos set) cannot size the grid on device data, keep the max.
+        const int n_splits = d_pos ? ATTN_SPLIT_K
+            : std::min<int>(ATTN_SPLIT_K,
+                            std::max<int>(1, static_cast<int>((n_kv + 31) / 32)));
+        const auto launch = [&](auto dtype_tag) {
+            (void)dtype_tag;
+            hipLaunchKernelGGL(attn_decode_splitk_kernel<decltype(dtype_tag)::value>,
+                               dim3(static_cast<unsigned int>(n_heads),
+                                    static_cast<unsigned int>(n_splits)),
+                               dim3(128), 0, stream, q, k_cache, v_cache, n_kv, d_pos, n_ctx,
+                               n_heads, n_kv_heads, head_dim, scale, split_scratch,
+                               k_scales, v_scales, n_splits);
+        };
         if (kv_dtype == kata::KvDtype::Int8) {
-            hipLaunchKernelGGL(attn_decode_splitk_kernel<kata::KvDtype::Int8>,
-                               dim3(static_cast<unsigned int>(n_kv_heads), ATTN_SPLIT_K),
-                               dim3(128), 0, stream, q, k_cache, v_cache, n_kv, d_pos, n_ctx,
-                               n_heads, n_kv_heads, head_dim, scale, split_scratch, k_scales, v_scales);
+            launch(std::integral_constant<kata::KvDtype, kata::KvDtype::Int8>{});
         } else if (kv_dtype == kata::KvDtype::Int4) {
-            hipLaunchKernelGGL(attn_decode_splitk_kernel<kata::KvDtype::Int4>,
-                               dim3(static_cast<unsigned int>(n_kv_heads), ATTN_SPLIT_K),
-                               dim3(128), 0, stream, q, k_cache, v_cache, n_kv, d_pos, n_ctx,
-                               n_heads, n_kv_heads, head_dim, scale, split_scratch, k_scales, v_scales);
+            launch(std::integral_constant<kata::KvDtype, kata::KvDtype::Int4>{});
         } else if (kv_dtype == kata::KvDtype::Fp16) {
-            hipLaunchKernelGGL(attn_decode_splitk_kernel<kata::KvDtype::Fp16>,
-                               dim3(static_cast<unsigned int>(n_kv_heads), ATTN_SPLIT_K),
-                               dim3(128), 0, stream, q, k_cache, v_cache, n_kv, d_pos, n_ctx,
-                               n_heads, n_kv_heads, head_dim, scale, split_scratch, k_scales, v_scales);
+            launch(std::integral_constant<kata::KvDtype, kata::KvDtype::Fp16>{});
         } else {
-            hipLaunchKernelGGL(attn_decode_splitk_kernel<kata::KvDtype::Fp32>,
-                               dim3(static_cast<unsigned int>(n_kv_heads), ATTN_SPLIT_K),
-                               dim3(128), 0, stream, q, k_cache, v_cache, n_kv, d_pos, n_ctx,
-                               n_heads, n_kv_heads, head_dim, scale, split_scratch, k_scales, v_scales);
+            launch(std::integral_constant<kata::KvDtype, kata::KvDtype::Fp32>{});
         }
         hipLaunchKernelGGL(attn_decode_reduce_kernel,
-                           dim3(static_cast<unsigned int>(n_kv_heads)),
+                           dim3(static_cast<unsigned int>(n_heads)),
                            dim3(static_cast<unsigned int>(head_dim)), 0, stream,
-                           split_scratch, n_heads, n_kv_heads, head_dim, out);
+                           split_scratch, n_heads, n_kv_heads, head_dim, out, n_splits);
         return;
     }
     unsigned int threads = 64;
@@ -6172,46 +6227,83 @@ __device__ inline float q8_dot8(const int8_t * qs, const float * xp) {
     return s;
 }
 
-// Large-row Q8_0 GEMV: 4 rows per block (4 wave32, 128 threads, one row per wave).
-// (rows+3)/4 blocks saturate all 84 CUs on hc_up 8192x256 / attn 12288x2048 /
-// lm_head 248320x2048 without the register pressure of 8 waves per block.
+// Same 8 fmaf products against already-loaded x, so one float4 pair of x reads
+// feeds two weight rows: the x traffic per row halves and the two unpack+fma
+// chains interleave for ILP. Exact FP32-x maths — q8_0 parity stays 1e-5.
+__device__ inline float q8_dot8_x(uint32_t q0, uint32_t q1, const float4 x0, const float4 x1) {
+    float s = static_cast<float>(static_cast<int8_t>(q0 & 0xffu)) * x0.x;
+    s = fmaf(static_cast<float>(static_cast<int8_t>((q0 >> 8) & 0xffu)), x0.y, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>((q0 >> 16) & 0xffu)), x0.z, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>((q0 >> 24) & 0xffu)), x0.w, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>(q1 & 0xffu)), x1.x, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>((q1 >> 8) & 0xffu)), x1.y, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>((q1 >> 16) & 0xffu)), x1.z, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>((q1 >> 24) & 0xffu)), x1.w, s);
+    return s;
+}
+
+// Large-row Q8_0 GEMV: 8 rows per block (4 wave32, 128 threads, two rows per
+// wave sharing one float4 pair of x loads). The shared x is the point: at
+// nb >= 64 every weight byte read dragged two x bytes behind it before; now the
+// x bytes are read once per wave iteration for both rows. (rows+7)/8 blocks
+// still saturate 84 CUs on hc_up 8192x256 / attn 12288x2048 / lm_head
+// 248320x2048.
 __global__ void gemv_q8_0_f32_kernel(size_t rows, size_t nb,
                                      float * __restrict__ out,
                                      const kata::block_q8_0 * __restrict__ w,
                                      const float * __restrict__ x) {
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const size_t row = static_cast<size_t>(blockIdx.x) * 4 + wave;
-    if (row >= rows) return;
-    const kata::block_q8_0 * wr = w + row * nb;
+    const size_t row0 = static_cast<size_t>(blockIdx.x) * 8 + wave * 2;
+    if (row0 >= rows) return;
+    const bool two = row0 + 1 < rows;
+    const kata::block_q8_0 * wr0 = w + row0 * nb;
+    const kata::block_q8_0 * wr1 = wr0 + nb;
     const int blk_off = lane >> 2;
     const int sub = (lane & 3) * 8;
-    float acc = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
     for (size_t b = blk_off; b < nb; b += 8) {
-        const kata::block_q8_0 & blk = wr[b];
-        acc += f16_dev(blk.d) * q8_dot8(blk.qs + sub, x + b * 32 + sub);
+        const float4 x0 = *reinterpret_cast<const float4 *>(x + b * 32 + sub);
+        const float4 x1 = *reinterpret_cast<const float4 *>(x + b * 32 + sub + 4);
+        uint32_t q00, q01, q10, q11;
+        __builtin_memcpy(&q00, wr0[b].qs + sub, 4);
+        __builtin_memcpy(&q01, wr0[b].qs + sub + 4, 4);
+        acc0 += f16_dev(wr0[b].d) * q8_dot8_x(q00, q01, x0, x1);
+        if (two) {
+            __builtin_memcpy(&q10, wr1[b].qs + sub, 4);
+            __builtin_memcpy(&q11, wr1[b].qs + sub + 4, 4);
+            acc1 += f16_dev(wr1[b].d) * q8_dot8_x(q10, q11, x0, x1);
+        }
     }
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffull, acc, off, 32);
-    if (lane == 0) out[row] = acc;
+    for (int off = 16; off > 0; off >>= 1) {
+        acc0 += __shfl_xor_sync(0xffffffffull, acc0, off, 32);
+        acc1 += __shfl_xor_sync(0xffffffffull, acc1, off, 32);
+    }
+    if (lane == 0) out[row0] = acc0;
+    if (two && lane == 0) out[row0 + 1] = acc1;
 }
 
 // Small-row Q8_0 GEMV decode shapes (hc_down 260x8192, shexp 512x2048, ssm_beta
-// 64x2048): one row per block, 256 threads (8 wave32 splitting nb) with a tiny
-// shared-mem wave reduction. (rows+7)/8 with 8 waves/block left only 33-64
-// blocks on 84 CUs; 1 row per block launches rows blocks and keeps them busy.
+// 64x2048): one row per block, wave count picked by the launcher from nb —
+// nb <= 64 gets 4 waves (stride 32, 2 iterations, half the wave-reduction
+// traffic of 8 waves), nb > 64 keeps 8 waves. (rows+7)/8 with 8 waves/block
+// left only 33-64 blocks on 84 CUs; 1 row per block launches rows blocks and
+// keeps them busy.
 __global__ void gemv_q8_0_f32_rows1_kernel(size_t nb,
                                            float * __restrict__ out,
                                            const kata::block_q8_0 * __restrict__ w,
                                            const float * __restrict__ x) {
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
+    const int n_waves = static_cast<int>(blockDim.x >> 5);
     const size_t row = blockIdx.x;
     const kata::block_q8_0 * wr = w + row * nb;
     const int blk_off = wave * 8 + (lane >> 2);
     const int sub = (lane & 3) * 8;
+    const size_t stride = static_cast<size_t>(n_waves) * 8;
     float acc = 0.0f;
-    for (size_t b = blk_off; b < nb; b += 64) {
+    for (size_t b = blk_off; b < nb; b += stride) {
         const kata::block_q8_0 & blk = wr[b];
         acc += f16_dev(blk.d) * q8_dot8(blk.qs + sub, x + b * 32 + sub);
     }
@@ -6222,7 +6314,7 @@ __global__ void gemv_q8_0_f32_rows1_kernel(size_t nb,
     __syncthreads();
     if (threadIdx.x == 0) {
         float tot = 0.0f;
-        for (int i = 0; i < 8; ++i) tot += ws[i];
+        for (int i = 0; i < n_waves; ++i) tot += ws[i];
         out[row] = tot;
     }
 }
@@ -6401,11 +6493,14 @@ void gemv_typed_f32(hipStream_t stream, uint32_t ggml_type, size_t rows, size_t 
     if (ggml_type == 8) {
         const size_t nb = cols / 32;
         if (rows <= 512 && nb >= 64) {
+            // nb == 64 fits one pass over 4 waves: half the threads/waves of the
+            // 256-thread launch at no extra iterations.
+            const unsigned threads = nb <= 64 ? 128u : 256u;
             hipLaunchKernelGGL(gemv_q8_0_f32_rows1_kernel, dim3(static_cast<unsigned int>(rows)),
-                               dim3(256), 0, stream, nb, out,
+                               dim3(threads), 0, stream, nb, out,
                                static_cast<const kata::block_q8_0 *>(w), x);
         } else {
-            hipLaunchKernelGGL(gemv_q8_0_f32_kernel, dim3(static_cast<unsigned int>((rows + 3) / 4)),
+            hipLaunchKernelGGL(gemv_q8_0_f32_kernel, dim3(static_cast<unsigned int>((rows + 7) / 8)),
                                dim3(128), 0, stream, rows, nb, out,
                                static_cast<const kata::block_q8_0 *>(w), x);
         }
@@ -6710,7 +6805,12 @@ __global__ void gdn_delta_kernel(const float * __restrict__ qkv_conv,
 
     const float dt_b = dt_bias[vh];
     const float a_val = ssm_a[vh];
-    __shared__ float red[4];
+    // Two 128-byte cross-wave staging buffers replace the old scalar red[4]:
+    // batching all 8 rows per pass cuts 24 __syncthreads() per token to 2.
+    // red2 exists so pass-2 results never alias the buffer pass 1 writes on
+    // the next token, and pass-1's barrier already separates red2 rewrites.
+    __shared__ float red[8][4];
+    __shared__ float red2[8][4];
 
     for (size_t tok = 0; tok < m; ++tok) {
         const float * row = qkv_conv + tok * conv_dim;
@@ -6729,20 +6829,23 @@ __global__ void gdn_delta_kernel(const float * __restrict__ qkv_conv,
             float vp = s[r] * k_i;
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) vp += __shfl_xor_sync(0xffffffffull, vp, off, 32);
-            if (lane == 0) red[wave] = vp;
-            __syncthreads();
-            const float v_pred = red[0] + red[1] + red[2] + red[3];
+            if (lane == 0) red[r][wave] = vp;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float v_pred = red[r][0] + red[r][1] + red[r][2] + red[r][3];
             const float delta = b * (v_row[j0 + r] - v_pred);
             s[r] += k_i * delta;
             float o_val = s[r] * q_i;
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) o_val += __shfl_xor_sync(0xffffffffull, o_val, off, 32);
-            if (lane == 0) red[wave] = o_val;
-            __syncthreads();
-            if (tid == 0) {
-                out[(tok * n_v_heads + vh) * head_dim + j0 + r] = red[0] + red[1] + red[2] + red[3];
-            }
-            __syncthreads();
+            if (lane == 0) red2[r][wave] = o_val;
+        }
+        __syncthreads();
+        if (tid < 8) {
+            out[(tok * n_v_heads + vh) * head_dim + j0 + tid] =
+                red2[tid][0] + red2[tid][1] + red2[tid][2] + red2[tid][3];
         }
     }
 

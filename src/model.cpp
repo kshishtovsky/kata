@@ -722,20 +722,37 @@ struct Model::Impl {
                     gl.ffn_norm = upload_tensor(*gpu, file, p + (is_qwen35 ? "post_attention_norm.weight" : "ffn_norm.weight"));
                 }
                 if (L.attn) {
-                    gl.wq = upload_tensor_repack(*gpu, file, p + "attn_q.weight", gl.tq);
-                    gl.wk = upload_tensor_repack(*gpu, file, p + "attn_k.weight", gl.tk);
-                    gl.wv = upload_tensor_repack(*gpu, file, p + "attn_v.weight", gl.tv);
-                    if (!is_qwen35 && gl.tq == gl.tk && gl.tk == gl.tv) {
+                    if (is_qwen4exp) {
                         const GgufTensor * tq = file.find(p + "attn_q.weight");
                         const GgufTensor * tk = file.find(p + "attn_k.weight");
                         const GgufTensor * tv = file.find(p + "attn_v.weight");
-                        const size_t nq = repacked_type_bytes(*gpu, tq->type, tq->n_bytes);
-                        const size_t nk = repacked_type_bytes(*gpu, tk->type, tk->n_bytes);
-                        const size_t nv = repacked_type_bytes(*gpu, tv->type, tv->n_bytes);
-                        gl.wqkv = gpu->alloc_buffer(nq + nk + nv);
-                        upload_repacked_into(*gpu, file, *tq, gl.wqkv, 0);
-                        upload_repacked_into(*gpu, file, *tk, gl.wqkv, nq);
-                        upload_repacked_into(*gpu, file, *tv, gl.wqkv, nq + nk);
+                        gl.tq = tq->type; gl.tk = tk->type; gl.tv = tv->type;
+                        if (gl.tq == gl.tk && gl.tk == gl.tv) {
+                            gl.wqkv = gpu->alloc_buffer(tq->n_bytes + tk->n_bytes + tv->n_bytes);
+                            gl.wqkv.upload(file.data(*tq), tq->n_bytes, 0);
+                            gl.wqkv.upload(file.data(*tk), tk->n_bytes, tq->n_bytes);
+                            gl.wqkv.upload(file.data(*tv), tv->n_bytes, tq->n_bytes + tk->n_bytes);
+                        } else {
+                            gl.wq = upload_tensor(*gpu, file, p + "attn_q.weight");
+                            gl.wk = upload_tensor(*gpu, file, p + "attn_k.weight");
+                            gl.wv = upload_tensor(*gpu, file, p + "attn_v.weight");
+                        }
+                    } else {
+                        gl.wq = upload_tensor_repack(*gpu, file, p + "attn_q.weight", gl.tq);
+                        gl.wk = upload_tensor_repack(*gpu, file, p + "attn_k.weight", gl.tk);
+                        gl.wv = upload_tensor_repack(*gpu, file, p + "attn_v.weight", gl.tv);
+                        if (!is_qwen35 && gl.tq == gl.tk && gl.tk == gl.tv) {
+                            const GgufTensor * tq = file.find(p + "attn_q.weight");
+                            const GgufTensor * tk = file.find(p + "attn_k.weight");
+                            const GgufTensor * tv = file.find(p + "attn_v.weight");
+                            const size_t nq = repacked_type_bytes(*gpu, tq->type, tq->n_bytes);
+                            const size_t nk = repacked_type_bytes(*gpu, tk->type, tk->n_bytes);
+                            const size_t nv = repacked_type_bytes(*gpu, tv->type, tv->n_bytes);
+                            gl.wqkv = gpu->alloc_buffer(nq + nk + nv);
+                            upload_repacked_into(*gpu, file, *tq, gl.wqkv, 0);
+                            upload_repacked_into(*gpu, file, *tk, gl.wqkv, nq);
+                            upload_repacked_into(*gpu, file, *tv, gl.wqkv, nq + nk);
+                        }
                     }
                     gl.wo = upload_tensor_repack(*gpu, file, p + "attn_output.weight", gl.to);
                     gl.q_norm = upload_tensor(*gpu, file, p + "attn_q_norm.weight");
@@ -918,7 +935,7 @@ struct Model::Impl {
         gpu_bcx = gpu->alloc_buffer((is_qwen4exp ? (conv_dim + ssm_d_inner) : conv_dim) * sizeof(float));
         gpu_spr_out = gpu->alloc_buffer(std::max({n_embd, conv_dim + (is_qwen4exp ? (2 * ssm_dt_rank) : 0)}) * sizeof(float));
         if (is_qwen35) {
-            gpu_q_gate = gpu->alloc_buffer(2 * n_head * head_dim * sizeof(float));
+            gpu_q_gate = gpu->alloc_buffer((2 * n_head * head_dim + 2 * kv) * sizeof(float));
             gpu_gdn_z = gpu->alloc_buffer(ssm_d_inner * sizeof(float));
             gpu_gdn_alpha = gpu->alloc_buffer(ssm_dt_rank * sizeof(float));
             gpu_gdn_beta = gpu->alloc_buffer(ssm_dt_rank * sizeof(float));
@@ -1081,12 +1098,14 @@ struct Model::Impl {
             const block_q6_K * wp[32];
             for (size_t i = 0; i < n; ++i) wp[i] = static_cast<const block_q6_K *>(w[i]);
             gemv_q6_K_q8_K_mt_batch(n, rows, cols, out, wp, x, pool);
-        } else if (type == 13 || type == 23) {
-            // qwen4exp expert slabs switch to Q5_K / IQ4_XS in the later
-            // blocks; no batched kernel exists, so row-chunk the typed kernel
-            // across slots (weights still stream, batching gains little here).
-            for (size_t i = 0; i < n; ++i)
-                gemv_typed_mt(type, rows, cols, out + i * rows, w[i], nullptr, x[i], pool);
+        } else if (type == 13) {
+            const block_q5_K * wp[32];
+            for (size_t i = 0; i < n; ++i) wp[i] = static_cast<const block_q5_K *>(w[i]);
+            gemv_q5_K_q8_K_mt_batch(n, rows, cols, out, wp, x, pool);
+        } else if (type == 23) {
+            const block_iq4_xs * wp[32];
+            for (size_t i = 0; i < n; ++i) wp[i] = static_cast<const block_iq4_xs *>(w[i]);
+            gemv_iq4_xs_q8_K_mt_batch(n, rows, cols, out, wp, x, pool);
         } else {
             throw std::runtime_error("kata: mm_batch unsupported weight type: " + std::to_string(type));
         }
@@ -3114,18 +3133,28 @@ struct Model::Impl {
 
             const auto tm = gtick();
             if (L.attn) {
-                gpu_mm(*gpu, gl.tq, 2 * qw, n_embd, static_cast<float *>(gpu_q_gate.data()),
-                       gl.wq.data(), dnorm, daq);
-                gpu->split_q_gate_rows(static_cast<const float *>(gpu_q_gate.data()),
-                                       dq, dgate, 1, n_head, head_dim);
-                gpu_mm(*gpu, gl.tk, kv_stride, n_embd, dk, gl.wk.data(), dnorm, daq);
-                gpu_mm(*gpu, gl.tv, kv_stride, n_embd, dv, gl.wv.data(), dnorm, daq);
+                float * dqkv = static_cast<float *>(gpu_q_gate.data());
+                float * dk_use = dk;
+                float * dv_use = dv;
+                if (gl.wqkv.valid()) {
+                    // Concatenated [Q+gate (2*qw) | K (kv_stride) | V (kv_stride)]:
+                    // 1 GEMV launch reads dnorm once instead of 3 launches.
+                    gpu_mm(*gpu, gl.tq, 2 * qw + 2 * kv_stride, n_embd, dqkv, gl.wqkv.data(), dnorm, daq);
+                    gpu->split_q_gate_rows(dqkv, dq, dgate, 1, n_head, head_dim);
+                    dk_use = dqkv + 2 * qw;
+                    dv_use = dk_use + kv_stride;
+                } else {
+                    gpu_mm(*gpu, gl.tq, 2 * qw, n_embd, dqkv, gl.wq.data(), dnorm, daq);
+                    gpu->split_q_gate_rows(dqkv, dq, dgate, 1, n_head, head_dim);
+                    gpu_mm(*gpu, gl.tk, kv_stride, n_embd, dk_use, gl.wk.data(), dnorm, daq);
+                    gpu_mm(*gpu, gl.tv, kv_stride, n_embd, dv_use, gl.wv.data(), dnorm, daq);
+                }
                 gpu->rms_norm_heads(dq, static_cast<const float *>(gl.q_norm.data()),
                                     dq, n_head, head_dim, eps);
-                gpu->rms_norm_heads(dk, static_cast<const float *>(gl.k_norm.data()),
-                                    dk, n_head_kv, head_dim, eps);
+                gpu->rms_norm_heads(dk_use, static_cast<const float *>(gl.k_norm.data()),
+                                    dk_use, n_head_kv, head_dim, eps);
                 gpu->rope_partial_neox(dq, 1, n_head, head_dim, rotary_dim, pos, rope_base, nullptr);
-                gpu->rope_partial_neox(dk, 1, n_head_kv, head_dim, rotary_dim, pos, rope_base, nullptr);
+                gpu->rope_partial_neox(dk_use, 1, n_head_kv, head_dim, rotary_dim, pos, rope_base, nullptr);
 
                 const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
                 if (placement.resolved.kv == Device::Gpu) {
@@ -3142,13 +3171,18 @@ struct Model::Impl {
                         ? static_cast<uint16_t *>(gpu_v_scales.data()) + attn_idx * n_ctx * (kv_stride / 32)
                         : nullptr;
                     gpu->write_kv({dk_cache, dv_cache, pos, n_ctx, n_head_kv, head_dim,
-                                   dk, dv, nullptr, cfg.gpu_kv_dtype, dks, dvs});
+                                   dk_use, dv_use, nullptr, cfg.gpu_kv_dtype, dks, dvs});
                     gpu->attn_decode({dq, dk_cache, dv_cache, pos + 1, n_ctx, n_head, n_head_kv,
                                       head_dim, scale, dattn, nullptr, cfg.gpu_kv_dtype, dks, dvs});
                 } else {
                     gpu_q.download(q.data(), qw * sizeof(float));
-                    gpu_k.download(k.data(), kv_stride * sizeof(float));
-                    gpu_v.download(v.data(), kv_stride * sizeof(float));
+                    if (gl.wqkv.valid()) {
+                        gpu_q_gate.download(k.data(), kv_stride * sizeof(float), 2 * qw * sizeof(float));
+                        gpu_q_gate.download(v.data(), kv_stride * sizeof(float), (2 * qw + kv_stride) * sizeof(float));
+                    } else {
+                        gpu_k.download(k.data(), kv_stride * sizeof(float));
+                        gpu_v.download(v.data(), kv_stride * sizeof(float));
+                    }
                     gpu->synchronize();
                     float * kbase = k_cache.data() + il * n_ctx * kv_stride;
                     float * vbase = v_cache.data() + il * n_ctx * kv_stride;
@@ -3250,6 +3284,29 @@ struct Model::Impl {
                 }
             };
 
+            // Shared expert computes into gpu_shexp_out/gpu_shexp_logit using dnorm + dgate/dup
+            // (disjoint from ddown and gpu_moe_gu), so on CPU/hybrid MoE layers we queue it
+            // BEFORE run_cpu_experts() to overlap GPU shared-expert work with CPU MoE GEMVs.
+            auto launch_shexp_compute = [&]() {
+                if (!gl.shexp_gu.valid() && !gl.shexp_gate.valid()) return;
+                gpu->gemv_f32({1, n_embd, static_cast<float *>(gpu_shexp_logit.data()),
+                               static_cast<const float *>(gl.shexp_gate_inp.data()), dnorm});
+                if (gl.shexp_gu.valid()) {
+                    // Use dgate/dup as staging only when gpu_moe_gu is busy; gpu_ffn_gate has
+                    // size >= max(n_ff_exp, n_head*head_dim) = 4096 >= 2*n_ff_exp = 1024.
+                    auto * dgu_s = dgate;
+                    gpu_mm(*gpu, gl.t_shexp_g, 2 * n_ff_exp, n_embd, dgu_s, gl.shexp_gu.data(), dnorm, daq);
+                    gpu->silu_mul({dgu_s, dgu_s + n_ff_exp, dgu_s, n_ff_exp});
+                } else {
+                    gpu_mm(*gpu, gl.t_shexp_g, n_ff_exp, n_embd, dgate, gl.shexp_gate.data(), dnorm, daq);
+                    gpu_mm(*gpu, gl.t_shexp_u, n_ff_exp, n_embd, dup, gl.shexp_up.data(), dnorm, daq);
+                    gpu->silu_mul({dgate, dup, dgate, n_ff_exp});
+                }
+                gpu_mm(*gpu, gl.t_shexp_d, n_embd, n_ff_exp,
+                       static_cast<float *>(gpu_shexp_out.data()), gl.shexp_down.data(), dgate, daq);
+            };
+            bool shexp_launched = false;
+
             const auto te = gtick();
             if (gl.all_exp_on_gpu && placement.resolved.router == Device::Gpu &&
                 gpu->supports_device_moe()) {
@@ -3271,7 +3328,9 @@ struct Model::Impl {
             } else if (placement.resolved.experts != Device::Gpu) {
                 gpu_norm_out.download(norm_out.data(), n_embd * sizeof(float));
                 gpu->synchronize();
-                // Routed experts on CPU (shared expert runs on GPU below).
+                // Overlap GPU shared expert with CPU router + routed experts.
+                launch_shexp_compute();
+                shexp_launched = true;
                 float * logits_e = d_logits.data();
                 gemv_f32(n_expert, n_embd, logits_e,
                          static_cast<const float *>(L.gate_inp), norm_out.data());
@@ -3307,8 +3366,8 @@ struct Model::Impl {
                 gpu_ffn_down.upload(ffn_down.data(), n_embd * sizeof(float));
                 gadd(t_moe_cpu, te);
             } else {
-                // Partial-GPU hybrid MoE: route on GPU/CPU, run GPU-resident experts
-                // on GPU concurrently with CPU-resident experts on CPU, then sum.
+                // Partial-GPU hybrid MoE: route on GPU/CPU, queue GPU experts + shared expert
+                // before CPU experts so GPU and CPU execute concurrently, then sum.
                 float * logits_e = d_logits.data();
                 if (placement.resolved.router == Device::Gpu) {
                     auto * d_moe_l = static_cast<float *>(gpu_moe_logits.data());
@@ -3393,6 +3452,10 @@ struct Model::Impl {
                     gpu_mm_ptrs(*gpu, gl.t_de, n_gpu, n_embd, n_ff_exp, out_d, w_d, x_d);
                     gpu->moe_weighted_sum({n_gpu, n_embd, out_d, gpu_w, ddown, false});
                 }
+                // Queue shared expert on GPU BEFORE running CPU experts so GPU stays busy
+                // during the CPU MoE GEMV window (hides ~0.1–0.2 ms/layer).
+                launch_shexp_compute();
+                shexp_launched = true;
                 if (n_cpu > 0) {
                     run_cpu_experts(cpu_idx, cpu_w, n_cpu);
                     if (n_gpu > 0) {
@@ -3408,19 +3471,7 @@ struct Model::Impl {
             {
                 const auto ts = gtick();
                 if (gl.shexp_gu.valid() || gl.shexp_gate.valid()) {
-                    gpu->gemv_f32({1, n_embd, static_cast<float *>(gpu_shexp_logit.data()),
-                                   static_cast<const float *>(gl.shexp_gate_inp.data()), dnorm});
-                    if (gl.shexp_gu.valid()) {
-                        auto * dgu_s = static_cast<float *>(gpu_moe_gu.data());
-                        gpu_mm(*gpu, gl.t_shexp_g, 2 * n_ff_exp, n_embd, dgu_s, gl.shexp_gu.data(), dnorm, daq);
-                        gpu->silu_mul({dgu_s, dgu_s + n_ff_exp, dgate, n_ff_exp});
-                    } else {
-                        gpu_mm(*gpu, gl.t_shexp_g, n_ff_exp, n_embd, dgate, gl.shexp_gate.data(), dnorm, daq);
-                        gpu_mm(*gpu, gl.t_shexp_u, n_ff_exp, n_embd, dup, gl.shexp_up.data(), dnorm, daq);
-                        gpu->silu_mul({dgate, dup, dgate, n_ff_exp});
-                    }
-                    gpu_mm(*gpu, gl.t_shexp_d, n_embd, n_ff_exp,
-                           static_cast<float *>(gpu_shexp_out.data()), gl.shexp_down.data(), dgate, daq);
+                    if (!shexp_launched) launch_shexp_compute();
                     gpu->add_sigmoid_scaled(ddown, static_cast<const float *>(gpu_shexp_out.data()),
                                             static_cast<const float *>(gpu_shexp_logit.data()), n_embd);
                 }
