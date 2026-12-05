@@ -46,10 +46,22 @@ if(KATA_HIP)
   find_package(hip CONFIG REQUIRED)
   set_source_files_properties(src/hip/hip_kernels.hip PROPERTIES
     LANGUAGE CXX
-    COMPILE_OPTIONS "-x;hip;--offload-arch=${KATA_HIP_ARCH}"
+    # HIP_ENABLE_WARP_SYNC_BUILTINS: the ROCm 6.4 Windows headers hide
+    # __shfl_*_sync behind this opt-in (preview since 6.2); every kernel here
+    # uses the explicit-mask form.
+    COMPILE_OPTIONS "-x;hip;--offload-arch=${KATA_HIP_ARCH};-DHIP_ENABLE_WARP_SYNC_BUILTINS"
   )
   add_library(kata_hip STATIC src/hip/hip_backend.cpp src/hip/hip_kernels.hip)
   target_include_directories(kata_hip PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  # amdclang++ locates its device libraries relative to the compiler binary;
+  # the project's G:/llm/rocm-win/Scripts shim is a bare copy, so spell the
+  # real ROCm root out. Falls back to the installed SDK when ROCM_PATH is unset.
+  if(NOT DEFINED ENV{ROCM_PATH} AND DEFINED ENV{HIP_PATH})
+    set(ENV{ROCM_PATH} "$ENV{HIP_PATH}")
+  endif()
+  if(DEFINED ENV{ROCM_PATH})
+    target_compile_options(kata_hip PRIVATE "--rocm-path=$ENV{ROCM_PATH}")
+  endif()
   target_compile_options(kata_hip PRIVATE -Wall -Wextra -Wpedantic -O3)
   target_link_libraries(kata_hip PUBLIC hip::host)
   target_compile_definitions(kata_core PUBLIC KATA_HAS_HIP=1)
@@ -76,6 +88,9 @@ target_link_libraries(kata_heat PRIVATE kata_core)
 
 add_executable(kata_place tools/kata_place.cpp)
 target_link_libraries(kata_place PRIVATE kata_core)
+
+add_executable(kata_gguf_info tools/gguf_info.cpp)
+target_link_libraries(kata_gguf_info PRIVATE kata_core)
 
 add_executable(bench_gemv bench/bench_gemv.cpp)
 target_link_libraries(bench_gemv PRIVATE kata_core)
@@ -154,7 +169,7 @@ add_executable(kata_tests EXCLUDE_FROM_ALL
   tests/test_placement.cpp
   tests/test_backend.cpp
   tests/test_hip_kernels.cpp
-  tests/test_model.cpp)
+  tests/test_model.cpp tests/test_qwen4exp.cpp)
 if(DEFINED KATA_GTEST_INCLUDES)
   target_include_directories(kata_tests PRIVATE ${KATA_GTEST_INCLUDES})
 endif()

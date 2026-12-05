@@ -54,8 +54,12 @@ __device__ __forceinline__ int sdot4_dev(int a, int b, int c) {
 }
 
 // Signed-signed variant for q6_K values stored biased by -32 in 6 bits.
+// sdot4 is the gfx9 (dot1-insts) mnemonic; gfx110x exposes the same 4-way
+// signed byte dot as __builtin_amdgcn_sudot4 with both sign flags set.
 __device__ __forceinline__ int sdot4_ss_dev(int a, int b, int c) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__)
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif defined(__HIP_DEVICE_COMPILE__)
     return __builtin_amdgcn_sdot4(a, b, c, false);
 #else
     (void)a; (void)b;
@@ -2351,7 +2355,10 @@ __global__ void moe_prefill_route_topk_kernel(size_t n_expert, size_t nu, bool s
                 wsum += cw[k];
                 atomicAdd(&d_counts[best_e], 1u);
             }
-            __syncwarp(0xffffffffull);
+            // __syncwarp is not in the HIP 6.4 Windows headers; every lane
+            // executes this loop body and the shuffle above is already a warp
+            // barrier on RDNA, so the explicit sync buys nothing here.
+            __threadfence_block();
         }
         if (e == 0) {
             if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;

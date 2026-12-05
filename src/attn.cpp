@@ -618,6 +618,7 @@ void attention_decode_phases(const AttnArgs & a, float * scratch, double out_us[
 }
 
 void attention_decode_grouped(const AttnArgs & a, float * scratch) {
+    const size_t hd = a.head_dim;
     if (cpu_isa() == Isa::Scalar) {
         attention_decode_ref(a, scratch);
         return;
@@ -627,9 +628,16 @@ void attention_decode_grouped(const AttnArgs & a, float * scratch) {
     // AVX2-only host would take SIGILL at the call instead of here.
     // shortcut: AVX2-only hosts lose the grouped kernel and run per-head, ~2x
     // slower at long context; add an AVX2 v_group if such a host becomes a target.
+    // Same shape guard as attention_decode_grouped_mt/attention_decode_phases:
+    // v_group writes a.out[gb*4*hd] — 4 query heads per kv group — so anything
+    // with g != 4 or a head_dim outside [16,64] silently corrupts neighbouring
+    // heads' outputs (found by qwen4exp: g=2/hd=8 test model, g=8/hd=256 real).
     if (cpu_isa() != Isa::Avx2) {
-        attention_decode_avx2_grouped(a, scratch, nullptr, nullptr);
-        return;
+        const size_t g = a.n_heads / a.n_kv_heads;
+        if (g == 4 && hd % 16 == 0 && hd <= 64) {
+            attention_decode_avx2_grouped(a, scratch, nullptr, nullptr);
+            return;
+        }
     }
     attention_decode_avx2(a, scratch);
 }

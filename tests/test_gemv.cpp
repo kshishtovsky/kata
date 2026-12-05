@@ -703,107 +703,106 @@ TEST(GdnRef, FullDecayErasesState) {
     }
 }
 
-// ---- hyper-connection oracle -----------------------------------------------
+// ---- hyper-connection oracle (qwen4exp_ref.cpp build_hc_mix/build_hc_combine)
 
 namespace {
-// Fill hc stream / weight buffers with random values; keep streams O(1) in
-// magnitude so the tanh logits stay in a meaningful range.
+// Fill hc stream / weight buffers with random values; the low-rank gate logits
+// stay O(1) because the up weights are kept small.
 struct HcFixture {
     static constexpr size_t D = 16;
-    std::vector<float> streams, expand, mix_w, mix_b, upd_w, upd_b;
-    explicit HcFixture(unsigned seed) : streams(HC_STREAMS * D), expand(HC_STREAMS * D),
-                                        mix_w((size_t)HC_STREAMS * HC_STREAMS * D),
-                                        mix_b(HC_STREAMS), upd_w(mix_w.size()), upd_b(HC_STREAMS) {
+    static constexpr size_t N_LO = 256;   // real files carry [256 | HC] down_inject
+    std::vector<float> streams, gamma, down, up;
+    explicit HcFixture(unsigned seed)
+        : streams(HC_STREAMS * D), gamma(HC_STREAMS * D),
+          down((N_LO + HC_STREAMS) * HC_STREAMS * D), up((size_t)HC_STREAMS * N_LO) {
         std::mt19937 g(seed);
         std::normal_distribution<float> nd(0.0f, 1.0f);
-        std::uniform_real_distribution<float> small(-0.02f, 0.02f);
+        std::uniform_real_distribution<float> small(-0.05f, 0.05f);
         for (auto & v : streams) v = nd(g);
-        for (auto & v : expand) v = 0.5f + 0.5f * (nd(g) + 1.0f) * 0.5f;
-        for (auto & v : mix_w) v = small(g);
-        for (auto & v : upd_w) v = small(g);
-        for (auto & v : mix_b) v = small(g) * 10.0f;
-        for (auto & v : upd_b) v = small(g) * 10.0f;
+        for (auto & v : gamma) v = 1.0f + 0.5f * nd(g);   // converter folds (1 + w)
+        for (auto & v : down) v = small(g);
+        for (auto & v : up) v = small(g);
     }
 };
 } // namespace
 
-TEST(HcRef, MixInWithZeroWeightsIsExpandedStreamSum) {
-    // Zero weights and biases -> all tanh logits are 0 -> coeffs are 0 and the
-    // layer input is the plain expanded stream sum.
-    HcFixture f(7);
-    std::fill(f.mix_w.begin(), f.mix_w.end(), 0.0f);
-    std::fill(f.mix_b.begin(), f.mix_b.end(), 0.0f);
-    std::vector<float> layer_in(HcFixture::D), coeffs(HC_STREAMS, -99.0f);
-    hc_mix_in_ref(f.streams.data(), HcFixture::D, f.expand.data(), f.mix_w.data(),
-                  f.mix_b.data(), layer_in.data(), coeffs.data(), 1e-6f);
-    for (int h = 0; h < HC_STREAMS; ++h) EXPECT_FLOAT_EQ(coeffs[h], 0.0f);
-    for (size_t d = 0; d < HcFixture::D; ++d) {
-        double s = 0.0;
-        for (int h = 0; h < HC_STREAMS; ++h)
-            s += (double)f.expand[h * HcFixture::D + d] * (double)f.streams[h * HcFixture::D + d];
-        EXPECT_NEAR(layer_in[d], (float)s, 1e-5);
-    }
-}
-
-TEST(HcRef, GatesMatchIndependentTanhComputation) {
+TEST(HcRef, MixMatchesScalarOracle) {
+    // Recompute build_hc_mix step by step in double precision.
     HcFixture f(11);
-    std::vector<float> layer_in(HcFixture::D), coeffs(HC_STREAMS);
-    hc_mix_in_ref(f.streams.data(), HcFixture::D, f.expand.data(), f.mix_w.data(),
-                  f.mix_b.data(), layer_in.data(), coeffs.data(), 1e-6f);
-    // Recompute the documented formula independently.
-    for (int h = 0; h < HC_STREAMS; ++h) {
-        double logit = f.mix_b[h];
-        for (int j = 0; j < HC_STREAMS; ++j) {
-            const float * s = &f.streams[(size_t)j * HcFixture::D];
-            double ss = 0.0;
-            for (size_t d = 0; d < HcFixture::D; ++d) ss += (double)s[d] * s[d];
-            const double inv = 1.0 / std::sqrt(ss / HcFixture::D + 1e-6);
-            const float * w = &f.mix_w[((size_t)h * HC_STREAMS + j) * HcFixture::D];
-            double dot = 0.0;
-            for (size_t d = 0; d < HcFixture::D; ++d) dot += (double)w[d] * s[d] * inv;
-            logit += dot;
-        }
-        EXPECT_NEAR(coeffs[h], (float)std::tanh(logit), 1e-5) << "stream " << h;
-        // And the layer input uses (1 + coeff) as the dynamic scale.
-        double s = 0.0;
-        for (int hh = 0; hh < HC_STREAMS; ++hh)
-            s += (1.0 + (double)coeffs[hh]) * (double)f.expand[hh * HcFixture::D + (size_t)0] * (double)f.streams[hh * HcFixture::D + 0];
-        EXPECT_NEAR(layer_in[0], (float)s, 1e-5);
+    constexpr size_t D = HcFixture::D, HC = HC_STREAMS, N_LO = HcFixture::N_LO;
+    std::vector<float> xn(HC * D), lo_inject(N_LO + HC), out(D), inject(HC);
+    hc_mix_ref(f.streams.data(), D, f.gamma.data(), f.down.data(), f.up.data(),
+               xn.data(), lo_inject.data(), out.data(), inject.data(), 1e-6f);
+
+    std::vector<double> xn64(HC * D);
+    for (int h = 0; h < (int)HC; ++h) {
+        double ss = 0.0;
+        for (size_t d = 0; d < D; ++d)
+            ss += (double)f.streams[(size_t)h * D + d] * f.streams[(size_t)h * D + d];
+        const double inv = 1.0 / std::sqrt(ss / D + 1e-6);
+        for (size_t d = 0; d < D; ++d)
+            xn64[(size_t)h * D + d] = (double)f.streams[(size_t)h * D + d] * inv *
+                                      f.gamma[(size_t)h * D + d];
     }
+    // lo rows are silu-ed in place by hc_mix_ref, so only the inject rows can
+    // be compared to the raw dot product here.
+    for (size_t r = N_LO; r < N_LO + HC; ++r) {
+        const float * w = &f.down[r * HC * D];
+        double s = 0.0;
+        for (size_t i = 0; i < HC * D; ++i) s += (double)w[i] * xn64[i];
+        EXPECT_NEAR(lo_inject[r], (float)(s / HC), 1e-4) << "row " << r;
+    }
+    for (size_t i = 0; i < N_LO; ++i) {
+        // hc_mix_ref silus the lo rows in place, so rebuild the pre-silu dot
+        // product here and check lo[i] == silu(s).
+        const float * w = &f.down[i * HC * D];
+        double s = 0.0;
+        for (size_t j = 0; j < HC * D; ++j) s += (double)w[j] * xn64[j];
+        s /= HC;
+        EXPECT_NEAR(lo_inject[i], (float)(s / (1.0 + std::exp(-s))), 1e-4) << "silu " << i;
+    }
+    std::vector<double> gate(HC);
+    for (int h = 0; h < (int)HC; ++h) {
+        const float * w = &f.up[(size_t)h * N_LO];
+        for (size_t i = 0; i < N_LO; ++i) gate[h] += (double)w[i] * lo_inject[i];
+    }
+    for (size_t d = 0; d < D; ++d) {
+        double s = 0.0;
+        for (int h = 0; h < (int)HC; ++h)
+            s += xn64[(size_t)h * D + d] * (1.0 / (1.0 + std::exp(-gate[h])));
+        EXPECT_NEAR(out[d], (float)(s / HC), 1e-4) << "out " << d;
+    }
+    for (int h = 0; h < (int)HC; ++h)
+        EXPECT_NEAR(inject[h], (float)(lo_inject[N_LO + h]), 1e-4) << "inject " << h;
 }
 
-TEST(HcRef, FullNegativeGateReplacesStreamWithLayerOutput) {
+TEST(HcRef, CombineAddsTwoSigmoidWeightedBlockOutputToEveryStream) {
     HcFixture f(23);
-    std::fill(f.upd_w.begin(), f.upd_w.end(), 0.0f);
-    std::fill(f.upd_b.begin(), f.upd_b.end(), -50.0f);  // tanh -> -1
-    std::vector<float> pre = f.streams;
-    std::vector<float> layer_out(HcFixture::D);
+    constexpr size_t D = HcFixture::D;
+    const std::vector<float> pre = f.streams;
+    std::vector<float> block_out(D);
     std::mt19937 g(5);
     std::normal_distribution<float> nd(0.0f, 1.0f);
-    for (auto & v : layer_out) v = nd(g);
-    std::vector<float> gates(HC_STREAMS);
-    hc_mix_out_ref(f.streams.data(), HcFixture::D, f.upd_w.data(), f.upd_b.data(),
-                   layer_out.data(), gates.data(), 1e-6f);
-    for (int h = 0; h < HC_STREAMS; ++h) EXPECT_NEAR(gates[h], -1.0f, 1e-5);
-    for (size_t d = 0; d < HcFixture::D; ++d) {
-        EXPECT_FLOAT_EQ(f.streams[0 * HcFixture::D + d], layer_out[d]);   // base takes layer output
-        for (int h = 1; h < HC_STREAMS; ++h)
-            EXPECT_NEAR(f.streams[(size_t)h * HcFixture::D + d],
-                        -pre[(size_t)h * HcFixture::D + d] + 2.0f * layer_out[d], 1e-4);
+    for (auto & v : block_out) v = nd(g);
+    const float inject[HC_STREAMS] = { -0.7f, 0.3f, 1.9f, -2.2f };
+    hc_combine_ref(f.streams.data(), D, inject, block_out.data());
+    for (int h = 0; h < HC_STREAMS; ++h) {
+        const double w = 2.0 / (1.0 + std::exp(-(double)inject[h]));
+        for (size_t d = 0; d < D; ++d)
+            EXPECT_NEAR(f.streams[(size_t)h * D + d],
+                        pre[(size_t)h * D + d] + (float)w * block_out[d], 1e-5);
     }
 }
 
-TEST(HcRef, UpdateGateZeroFreezesStreams) {
+TEST(HcRef, CombineWithStronglyNegativeInjectIsNearIdentity) {
+    // inject -> -inf makes 2*sigmoid -> 0: the block output must vanish.
     HcFixture f(31);
-    std::fill(f.upd_w.begin(), f.upd_w.end(), 0.0f);
-    std::fill(f.upd_b.begin(), f.upd_b.end(), 50.0f);   // tanh -> +1
-    std::vector<float> pre = f.streams;
-    std::vector<float> layer_out(HcFixture::D, 0.0f), gates(HC_STREAMS);
-    hc_mix_out_ref(f.streams.data(), HcFixture::D, f.upd_w.data(), f.upd_b.data(),
-                   layer_out.data(), gates.data(), 1e-6f);
-    for (int h = 1; h < HC_STREAMS; ++h)
-        for (size_t d = 0; d < HcFixture::D; ++d)
-            EXPECT_FLOAT_EQ(f.streams[(size_t)h * HcFixture::D + d], pre[(size_t)h * HcFixture::D + d]);
+    constexpr size_t D = HcFixture::D;
+    const std::vector<float> pre = f.streams;
+    const std::vector<float> block_out(D, 3.0f);
+    const float inject[HC_STREAMS] = { -1000.0f, -1000.0f, -1000.0f, -1000.0f };
+    hc_combine_ref(f.streams.data(), D, inject, block_out.data());
+    for (size_t i = 0; i < HC_STREAMS * D; ++i) EXPECT_FLOAT_EQ(f.streams[i], pre[i]);
 }
 
 TEST(GemvTyped, TypedDirectKernelsMatchTheirDequantOracle) {

@@ -2,6 +2,15 @@
 #include <cstdint>
 #include <cstddef>
 
+// MSVC's UCRT <stddef.h> defines offsetof through reinterpret_cast, which is
+// not a constant expression under clang-cl/amdclang++ (HIP build) and breaks
+// the wire-format static_asserts below. __builtin_offsetof is the same
+// primitive GCC already uses, so this only changes the clang path.
+#if defined(__clang__)
+#undef offsetof
+#define offsetof(t, m) __builtin_offsetof(t, m)
+#endif
+
 namespace kata {
 
 // Elements per block for the q4_0/q8_0 families.

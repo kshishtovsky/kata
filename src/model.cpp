@@ -65,6 +65,23 @@ struct Layer {
     const void * gate_inp = nullptr, * exp_probs_b = nullptr;
     const void * gate_exps = nullptr, * up_exps = nullptr, * down_exps = nullptr;
     uint32_t t_ge = 0, t_ue = 0, t_de = 0;
+    // qwen4exp hyper-connections (replace attn_norm/ffn_norm entirely)
+    const void * hc_attn_norm = nullptr, * hc_attn_down = nullptr, * hc_attn_up = nullptr;
+    const void * hc_ffn_norm = nullptr, * hc_ffn_down = nullptr, * hc_ffn_up = nullptr;
+    uint32_t t_hc_attn_down = 0, t_hc_attn_up = 0, t_hc_ffn_down = 0, t_hc_ffn_up = 0;
+    // qwen4exp GDN merged beta/alpha ([beta dt_rank | alpha dt_rank])
+    const void * ssm_beta_alpha = nullptr;
+    uint32_t t_ssm_beta_alpha = 0;
+    uint32_t gdn_idx = 0;              // index among GDN layers, for CPU state slices
+    // qwen4exp shared expert
+    const void * gate_inp_shexp = nullptr, * gate_shexp = nullptr;
+    const void * up_shexp = nullptr, * down_shexp = nullptr;
+    uint32_t t_shexp_g = 0, t_shexp_u = 0, t_shexp_d = 0;
+    // qwen4exp PLE (blk.1 only)
+    const void * ple_key = nullptr, * ple_value = nullptr;
+    const void * ple_norm_key = nullptr, * ple_norm_query = nullptr, * ple_norm_conv = nullptr;
+    const void * ple_conv1d = nullptr;
+    uint32_t t_ple_key = 0, t_ple_value = 0;
 };
 
 // Dispatches on the gguf type, so the forward pass never assumes a format.
@@ -73,6 +90,10 @@ void gemv_quant(uint32_t type, size_t rows, size_t cols, float * out,
     switch (type) {
         case 12: gemv_q4_K_q8_K_mt(rows, cols, out, static_cast<const block_q4_K *>(w), aq, pool); break;
         case 14: gemv_q6_K_q8_K_mt(rows, cols, out, static_cast<const block_q6_K *>(w), aq, pool); break;
+        // qwen4exp routes its Q5_K / IQ4_XS experts through the generic typed
+        // kernel; the batched expert paths below stay q4_K/q6_K-only.
+        case 13: case 23:
+            gemv_typed_mt(type, rows, cols, out, w, nullptr, aq, pool); break;
         default: throw std::runtime_error("kata: unsupported weight type in forward pass: " + std::to_string(type));
     }
 }
@@ -206,6 +227,30 @@ struct Model::Impl {
     float eps = 1e-5f, rope_base = 1e4f;
     size_t l_cache = 3;  // kernel width of the shortconv
     bool sigmoid_gate = true;
+    bool is_qwen4exp = false;
+
+    // qwen4exp: hyper-connection head + shared expert weights (host pointers).
+    const void * hc_out_norm = nullptr, * hc_out_down = nullptr, * hc_out_up = nullptr;
+    uint32_t t_hc_out_down = 0, t_hc_out_up = 0;
+    // PLE: metadata + gather table. Active only when both the qwen4exp.ple.*
+    // metadata and the per_layer_token_embd tensor are present.
+    bool ple_active = false;
+    const void * ple_tok_embd = nullptr;
+    uint32_t t_ple_tok_embd = 0;
+    size_t ple_head_dim = 0, ple_n_heads = 0, ple_ngram = 0, ple_per_gram = 0;
+    int32_t ple_eos = 0;
+    std::vector<int64_t> ple_layers, ple_mult, ple_off, ple_vocab;
+    std::vector<float> ple_emb, ple_key_out, ple_val_out, ple_gated, ple_norm_buf, ple_conv_out;
+    std::vector<float> ple_hist;                 // [n_ple_layers][(kern-1)*dil][hc_dim]
+    std::vector<uint32_t> ple_ring;              // last ngram-1 tokens, oldest first
+    size_t n_ple_layers = 0;
+    size_t n_gdn = 0;                            // count of GDN layers (CPU state)
+    size_t gdn_state_dim = 0, gdn_conv_dim = 0;  // 32*128*128 / 8192
+    size_t hc_rank = 256;                        // low-rank width of hc_*_down_inject (real: 260 = 256+4)
+    // qwen4exp CPU scratch: HC streams + per-step GDN/MoE buffers.
+    std::vector<float> hc_x, hc_xn, hc_lo, hc_gate, hc_mixed, hc_inj_a, hc_inj_f;
+    std::vector<float> hc_qfull, hc_qgate, hc_qkv, hc_ba, hc_gdn_out, hc_sh_g, hc_sh_u, hc_sh_d;
+    std::vector<float> gdn_state, gdn_hist;
 
     std::vector<Layer> layers;
     const void * tok_embd = nullptr;
@@ -468,6 +513,42 @@ struct Model::Impl {
         mdout.assign(ubatch * n_embd, 0.0f);
         mptok.resize(ubatch);
         mpw.resize(ubatch);
+
+        if (is_qwen4exp) {
+            const size_t hc_dim = kata::HC_STREAMS * n_embd;
+            hc_x.assign(hc_dim, 0.0f);
+            hc_xn.assign(hc_dim, 0.0f);
+            hc_lo.assign(hc_rank + kata::HC_STREAMS, 0.0f);   // lo-rank rows + inject
+            hc_gate.assign(kata::HC_STREAMS, 0.0f);
+            hc_mixed.assign(n_embd, 0.0f);
+            hc_inj_a.assign(kata::HC_STREAMS, 0.0f);
+            hc_inj_f.assign(kata::HC_STREAMS, 0.0f);
+            hc_qfull.assign(2 * n_head * head_dim, 0.0f);   // fused [q|gate] 8192
+            hc_qgate.assign(n_head * head_dim, 0.0f);
+            gdn_conv_dim = 2 * ssm_n_group * ssm_d_state + ssm_d_inner;   // 8192
+            hc_qkv.assign(gdn_conv_dim + ssm_d_inner, 0.0f);              // qkv | z
+            hc_ba.assign(2 * ssm_dt_rank, 0.0f);
+            hc_gdn_out.assign(ssm_d_inner, 0.0f);
+            hc_sh_g.assign(n_ff_exp, 0.0f);
+            hc_sh_u.assign(n_ff_exp, 0.0f);
+            hc_sh_d.assign(n_embd, 0.0f);
+            gdn_state_dim = (ssm_d_inner / ssm_d_state) * ssm_d_state * ssm_d_state;
+            gdn_state.assign(n_gdn * gdn_state_dim, 0.0f);
+            gdn_hist.assign(n_gdn * 3 * gdn_conv_dim, 0.0f);
+            if (n_ple_layers > 0) {
+                const size_t embw = ple_head_dim * ple_n_heads;
+                const size_t kern = 4;                          // depthwise conv kernel width
+                const size_t dil = ple_ngram;
+                ple_hist.assign(n_ple_layers * (kern - 1) * dil * hc_dim, 0.0f);
+                ple_emb.assign(embw, 0.0f);
+                ple_key_out.assign(hc_dim, 0.0f);
+                ple_val_out.assign(n_embd, 0.0f);
+                ple_gated.assign(hc_dim, 0.0f);
+                ple_norm_buf.assign(hc_dim, 0.0f);
+                ple_conv_out.assign(hc_dim, 0.0f);
+                ple_ring.assign(std::max<size_t>(1, ple_ngram - 1), ple_eos >= 0 ? (uint32_t)ple_eos : 0);
+            }
+        }
     }
 
     static DeviceBuffer upload_buf(const Backend & gpu, const void * src, size_t bytes) {
@@ -542,6 +623,9 @@ struct Model::Impl {
     void alloc_gpu() {
         gpu_layers.clear();
         if (!placement.uses_gpu()) return;
+        // qwen4exp has no GPU graph yet (fused attn_q, merged qkvz/beta_alpha,
+        // HC norms, shared expert): keep it on the CPU path entirely.
+        if (is_qwen4exp) return;
         const Backend * gpu = gpu_backend();
         if (!gpu) throw std::runtime_error("kata: GPU placement resolved without GPU backend");
 
@@ -918,10 +1002,18 @@ struct Model::Impl {
             const block_q4_K * wp[32];
             for (size_t i = 0; i < n; ++i) wp[i] = static_cast<const block_q4_K *>(w[i]);
             gemv_q4_K_q8_K_mt_batch(n, rows, cols, out, wp, x, pool);
-        } else {
+        } else if (type == 14) {
             const block_q6_K * wp[32];
             for (size_t i = 0; i < n; ++i) wp[i] = static_cast<const block_q6_K *>(w[i]);
             gemv_q6_K_q8_K_mt_batch(n, rows, cols, out, wp, x, pool);
+        } else if (type == 13 || type == 23) {
+            // qwen4exp expert slabs switch to Q5_K / IQ4_XS in the later
+            // blocks; no batched kernel exists, so row-chunk the typed kernel
+            // across slots (weights still stream, batching gains little here).
+            for (size_t i = 0; i < n; ++i)
+                gemv_typed_mt(type, rows, cols, out + i * rows, w[i], nullptr, x[i], pool);
+        } else {
+            throw std::runtime_error("kata: mm_batch unsupported weight type: " + std::to_string(type));
         }
         const auto q1 = std::chrono::steady_clock::now();
         if (prof) {
@@ -1056,11 +1148,13 @@ struct Model::Impl {
             probs[e] = sigmoid_gate ? 1.0f / (1.0f + std::exp(-logits_e[e])) : logits_e[e];
 
         // Selection uses probs + bias; the weight comes from the unbiased prob.
+        // qwen4exp ships no router bias, so the key is the raw prob there.
         const float * bias = static_cast<const float *>(L.exp_probs_b);
         using mclk = std::chrono::steady_clock;
         const auto m0 = mclk::now();
         auto * sel = d_sel.data();
-        for (size_t e = 0; e < n_expert; ++e) sel[e] = { probs[e] + bias[e], static_cast<uint32_t>(e) };
+        for (size_t e = 0; e < n_expert; ++e)
+            sel[e] = { probs[e] + (bias ? bias[e] : 0.0f), static_cast<uint32_t>(e) };
         std::partial_sort(sel, sel + n_expert_used, sel + n_expert,
                           [](const auto & a, const auto & b) { return a.first > b.first; });
 
@@ -1170,6 +1264,400 @@ struct Model::Impl {
 #endif
     }
 
+
+    // ---- qwen4exp CPU path (hyper-connections, GDN, dense-fallback attn) ----
+
+    // F32-input matvec through the generic typed kernel. qwen4exp weights are
+    // Q8_0/BF16/Q4-family, none of which consume the q8_K activation row.
+    void mmx(uint32_t type, size_t rows, size_t cols, float * out, const void * w, const float * x) {
+        const auto t0 = std::chrono::steady_clock::now();
+        // gemv_typed_mt workers write out[r] while others are still streaming x:
+        // an aliased in-place call (wo applied over attn_out in attn4exp) is a
+        // data race. mm() avoided it only by snapshotting x into q8_K; the f32
+        // path needs its own copy. [x, x+cols) vs [out, out+rows).
+        if (x + cols > out && out + rows > x) {
+            mmx_copy.assign(x, x + cols);
+            gemv_typed_mt(type, rows, cols, out, w, mmx_copy.data(), nullptr, pool);
+        } else {
+            gemv_typed_mt(type, rows, cols, out, w, x, nullptr, pool);
+        }
+        if (prof) {
+            t_mm += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+            ++n_mm;
+        }
+    }
+    std::vector<float> mmx_copy;
+
+    // build_hc_mix (decode): mixed layer input + the inject scatter weights.
+    void hc_mix(const float * streams, const float * gamma,
+                const void * down, uint32_t t_down, const void * up, uint32_t t_up,
+                float * out, float * inject_out) {
+        const size_t hc_dim = kata::HC_STREAMS * n_embd;
+        // Grouped RMSNorm per stream with the stream-major gamma.
+        for (int h = 0; h < kata::HC_STREAMS; ++h)
+            rms_norm(1, n_embd, hc_xn.data() + (size_t)h * n_embd,
+                     streams + (size_t)h * n_embd, gamma + (size_t)h * n_embd, eps);
+        // One matmul for lo + inject; both are scaled by 1/HC before the split.
+        mmx(t_down, hc_rank + kata::HC_STREAMS, hc_dim, hc_lo.data(), down, hc_xn.data());
+        for (size_t i = 0; i < hc_rank + kata::HC_STREAMS; ++i) hc_lo[i] *= 0.25f;
+        for (size_t i = 0; i < hc_rank; ++i) {
+            const float v = hc_lo[i];
+            hc_lo[i] = v / (1.0f + std::exp(-v));
+        }
+        mmx(t_up, kata::HC_STREAMS, hc_rank, hc_gate.data(), up, hc_lo.data());
+        for (int h = 0; h < kata::HC_STREAMS; ++h) {
+            const float g = 1.0f / (1.0f + std::exp(-hc_gate[h]));
+            for (size_t d = 0; d < n_embd; ++d) {
+                const float v = hc_xn[(size_t)h * n_embd + d] * g;
+                out[d] = (h == 0) ? v : out[d] + v;
+            }
+            if (inject_out) inject_out[h] = hc_lo[hc_rank + h];
+        }
+        for (size_t d = 0; d < n_embd; ++d) out[d] *= 0.25f;
+    }
+
+    // build_hc_combine (decode): every stream gets the same block output,
+    // scaled by its own 2*sigmoid(inject) weight.
+    void hc_combine(float * streams, const float * inject, const float * block_out) {
+        for (int h = 0; h < kata::HC_STREAMS; ++h) {
+            const float w = 2.0f / (1.0f + std::exp(-inject[h]));
+            float * s = streams + (size_t)h * n_embd;
+            for (size_t d = 0; d < n_embd; ++d) s[d] += w * block_out[d];
+        }
+    }
+
+    // qwen4exp rope: NeoX pairs on the first rotary_dim (64) of each 256-dim
+    // head only; dims beyond rotary_dim pass through untouched.
+    void rope_q4(size_t n_heads, float * x, size_t pos) {
+        std::vector<float> cos_t(rotary_dim / 2), sin_t(rotary_dim / 2);
+        rope_tables(rotary_dim, pos, rope_base, cos_t.data(), sin_t.data());
+        const size_t half = rotary_dim / 2;
+        for (size_t h = 0; h < n_heads; ++h) {
+            float * head = x + h * head_dim;
+            for (size_t i = 0; i < half; ++i) {
+                const float a = head[i], b = head[i + half];
+                head[i] = a * cos_t[i] - b * sin_t[i];
+                head[i + half] = a * sin_t[i] + b * cos_t[i];
+            }
+        }
+    }
+
+    // Full attention with the fused per-head [q 256 | gate 256] projection.
+    // Dense attention over the whole cache: the QSA indexer cache and
+    // attention.compress.ratios metadata are absent here, and the llama.cpp
+    // reference itself falls back to dense in that case (build_attn_qsa is
+    // only reached through the indexer cache path).
+    void attn4exp(size_t il, const Layer & L, const std::vector<float> & in, size_t pos) {
+        const size_t qw = n_head * head_dim;
+        const size_t kv = n_head_kv * head_dim;
+        mmx(L.tq, 2 * qw, n_embd, hc_qfull.data(), L.wq, in.data());
+        // Deinterleave [q | gate] per head: q head h is rows [h*2*hd, h*2*hd+hd),
+        // its gate is the next hd rows.
+        for (size_t h = 0; h < n_head; ++h) {
+            std::memcpy(q.data() + h * head_dim, hc_qfull.data() + h * 2 * head_dim,
+                        head_dim * sizeof(float));
+            std::memcpy(hc_qgate.data() + h * head_dim, hc_qfull.data() + (h * 2 + 1) * head_dim,
+                        head_dim * sizeof(float));
+        }
+        mmx(L.tk, kv, n_embd, k.data(), L.wk, in.data());
+        mmx(L.tv, kv, n_embd, v.data(), L.wv, in.data());
+        rms_norm(n_head, head_dim, q.data(), q.data(), static_cast<const float *>(L.q_norm), eps);
+        rms_norm(n_head_kv, head_dim, k.data(), k.data(), static_cast<const float *>(L.k_norm), eps);
+        rope_q4(n_head, q.data(), pos);
+        rope_q4(n_head_kv, k.data(), pos);
+
+        float * kbase = k_cache.data() + il * n_ctx * kv;
+        float * vbase = v_cache.data() + il * n_ctx * kv;
+        for (size_t h = 0; h < n_head_kv; ++h) {
+            std::memcpy(kbase + (h * n_ctx + pos) * head_dim, k.data() + h * head_dim,
+                        head_dim * sizeof(float));
+            std::memcpy(vbase + (h * n_ctx + pos) * head_dim, v.data() + h * head_dim,
+                        head_dim * sizeof(float));
+        }
+        AttnArgs a{};
+        a.q = q.data();
+        a.k_cache = kbase;
+        a.v_cache = vbase;
+        kvq_gate(a, pos, 0, nullptr, nullptr, 0);
+        a.stride_pos = head_dim;
+        a.stride_head = n_ctx * head_dim;
+        a.n_heads = n_head;
+        a.n_kv_heads = n_head_kv;
+        a.head_dim = head_dim;
+        a.scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        a.out = attn_out.data();
+        attention_decode_grouped_mt(a, attn_scratch.data(), pool);
+        // Sigmoid gate after the attention core, before the output projection
+        // (the one structural difference from a plain attention layer).
+        for (size_t i = 0; i < qw; ++i)
+            attn_out[i] *= 1.0f / (1.0f + std::exp(-hc_qgate[i]));
+        mmx(L.to, n_embd, qw, attn_out.data(), L.wo, attn_out.data());
+    }
+
+    // Gated DeltaNet, decode: causal conv + gdn_step_ref + sigmoid-gated norm.
+    void gdn4exp(size_t il, const Layer & L, const std::vector<float> & in) {
+        const size_t hd = ssm_d_state;                     // 128
+        const size_t n_kh = ssm_n_group;                   // 16
+        const size_t n_vh = ssm_d_inner / ssm_d_state;     // 32
+        mmx(L.t_gdn_qkv, gdn_conv_dim + ssm_d_inner, n_embd, hc_qkv.data(), L.gdn_qkv, in.data());
+        float * qkv = hc_qkv.data();
+        const float * z = hc_qkv.data() + gdn_conv_dim;
+
+        // Depthwise causal conv over the qkv channels, kernel 4, then SiLU.
+        float * hist = gdn_hist.data() + L.gdn_idx * 3 * gdn_conv_dim;
+        const float * w = static_cast<const float *>(L.ssm_conv1d);
+        for (size_t c = 0; c < gdn_conv_dim; ++c) {
+            const float s = w[c * 4 + 0] * hist[c]
+                          + w[c * 4 + 1] * hist[gdn_conv_dim + c]
+                          + w[c * 4 + 2] * hist[2 * gdn_conv_dim + c]
+                          + w[c * 4 + 3] * qkv[c];
+            hist[c] = hist[gdn_conv_dim + c];
+            hist[gdn_conv_dim + c] = hist[2 * gdn_conv_dim + c];
+            hist[2 * gdn_conv_dim + c] = qkv[c];
+            qkv[c] = s / (1.0f + std::exp(-s));
+        }
+
+        // ssm_beta_alpha = [beta | alpha] merged; alpha gets softplus(+dt_bias)
+        // and ssm_a inside gdn_step_ref, beta is sigmoided there too.
+        mmx(L.t_ssm_beta_alpha, 2 * ssm_dt_rank, n_embd, hc_ba.data(), L.ssm_beta_alpha, in.data());
+        float * state = gdn_state.data() + L.gdn_idx * gdn_state_dim;
+        gdn_step_ref(qkv, hc_ba.data() + ssm_dt_rank, hc_ba.data(),
+                     static_cast<const float *>(L.ssm_dt_bias),
+                     static_cast<const float *>(L.ssm_a),
+                     state, hc_gdn_out.data(), n_kh, n_vh, hd, eps);
+
+        // Output norm per v-head with the [head_dim] gamma, gated by
+        // SIGMOID(z) ? the one numerical difference from qwen35's SiLU gate.
+        for (size_t vh = 0; vh < n_vh; ++vh) {
+            float * o = hc_gdn_out.data() + vh * hd;
+            rms_norm(1, hd, o, o, static_cast<const float *>(L.ssm_norm), eps);
+            for (size_t i = 0; i < hd; ++i)
+                o[i] *= 1.0f / (1.0f + std::exp(-z[vh * hd + i]));
+        }
+        mmx(L.t_ssm_out, n_embd, ssm_d_inner, attn_out.data(), L.ssm_out, hc_gdn_out.data());
+        (void)il;
+    }
+
+    // MoE FFN with the shared expert: router is standard top-k, the shared
+    // expert output is scaled by sigmoid(gemv(ffn_gate_inp_shexp, x)) and ADDED
+    // to the routed sum.
+    void moe_ffn_q4(size_t il, const Layer & L, const std::vector<float> & in, std::vector<float> & out) {
+        float * logits_e = d_logits.data();
+        gemv_f32(n_expert, n_embd, logits_e, static_cast<const float *>(L.gate_inp), in.data());
+        float * probs = d_probs.data();
+        for (size_t e = 0; e < n_expert; ++e)
+            probs[e] = sigmoid_gate ? 1.0f / (1.0f + std::exp(-logits_e[e])) : logits_e[e];
+        auto * sel = d_sel.data();
+        for (size_t e = 0; e < n_expert; ++e)
+            sel[e] = { probs[e], static_cast<uint32_t>(e) };   // no exp_probs_b in this arch
+        std::partial_sort(sel, sel + n_expert_used, sel + n_expert,
+                          [](const auto & a, const auto & b) { return a.first > b.first; });
+        if (!heat.empty()) {
+            uint64_t * hrow = heat.data() + il * n_expert;
+            for (size_t i = 0; i < n_expert_used; ++i) ++hrow[sel[i].second];
+        }
+        float * w = d_w.data();
+        float wsum = 0.0f;
+        for (size_t i = 0; i < n_expert_used; ++i) { w[i] = probs[sel[i].second]; wsum += w[i]; }
+        if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
+
+        const size_t nu = n_expert_used;
+        float * down = d_down.data();
+        float * gu = d_gu.data();
+        if (L.t_ge == 0 && L.t_ue == 0 && L.t_de == 0) {
+            // F32 experts (synthetic test models): gemv on float rows directly,
+            // the q8_K batch path below cannot express them.
+            const size_t ef = n_ff_exp * n_embd, df = n_embd * n_ff_exp;
+            const float * bgf = static_cast<const float *>(L.gate_exps);
+            const float * buf = static_cast<const float *>(L.up_exps);
+            const float * bdf = static_cast<const float *>(L.down_exps);
+            for (size_t i = 0; i < nu; ++i) {
+                const uint32_t e = sel[i].second;
+                mmx(0, n_ff_exp, n_embd, gu + (2 * i) * n_ff_exp, bgf + e * ef, in.data());
+                mmx(0, n_ff_exp, n_embd, gu + (2 * i + 1) * n_ff_exp, buf + e * ef, in.data());
+                silu_mul(gu + (2 * i) * n_ff_exp, gu + (2 * i + 1) * n_ff_exp, n_ff_exp);
+                mmx(0, n_embd, n_ff_exp, down + i * n_embd, bdf + e * df, gu + (2 * i) * n_ff_exp);
+            }
+        } else {
+        quantize_row_q8_K(in.data(), aq.data(), n_embd);
+        const size_t sb_g = n_ff_exp * n_embd / QK_K * ggml_type_size(L.t_ge);
+        const size_t sb_u = n_ff_exp * n_embd / QK_K * ggml_type_size(L.t_ue);
+        const size_t sb_d = n_embd * n_ff_exp / QK_K * ggml_type_size(L.t_de);
+        const uint8_t * bg = static_cast<const uint8_t *>(L.gate_exps);
+        const uint8_t * bu = static_cast<const uint8_t *>(L.up_exps);
+        const uint8_t * bd = static_cast<const uint8_t *>(L.down_exps);
+        const void ** wgu = d_wgu.data();
+        const block_q8_K ** xgu = d_xgu.data();
+        for (size_t i = 0; i < nu; ++i) {
+            const uint32_t e = sel[i].second;
+            wgu[2 * i]     = bg + e * sb_g;
+            wgu[2 * i + 1] = bu + e * sb_u;
+            xgu[2 * i] = xgu[2 * i + 1] = aq.data();
+        }
+        float * gu = d_gu.data();
+        if (L.t_ge == L.t_ue) {
+            mm_batch(L.t_ge, 2 * nu, n_ff_exp, n_embd, gu, wgu, xgu);
+        } else {
+            for (size_t i = 0; i < nu; ++i) {
+                mm_batch(L.t_ge, 1, n_ff_exp, n_embd, gu + (2 * i) * n_ff_exp, wgu + 2 * i, xgu + 2 * i);
+                mm_batch(L.t_ue, 1, n_ff_exp, n_embd, gu + (2 * i + 1) * n_ff_exp, wgu + 2 * i + 1, xgu + 2 * i + 1);
+            }
+        }
+        block_q8_K * aq_down = d_aq_down.data();
+        const block_q8_K ** xd = d_xd.data();
+        const void ** wd = d_wd.data();
+        for (size_t i = 0; i < nu; ++i) {
+            silu_mul(gu + (2 * i) * n_ff_exp, gu + (2 * i + 1) * n_ff_exp, n_ff_exp);
+            block_q8_K * dst = aq_down + i * (n_ff_exp / QK_K);
+            quantize_row_q8_K(gu + (2 * i) * n_ff_exp, dst, n_ff_exp);
+            xd[i] = dst;
+            wd[i] = bd + sel[i].second * sb_d;
+        }
+        mm_batch(L.t_de, nu, n_embd, n_ff_exp, down, wd, xd);
+        }
+        ++moe_buckets; moe_pairs += nu;
+        std::fill(out.begin(), out.end(), 0.0f);
+        for (size_t i = 0; i < nu; ++i) {
+            const float wj = w[i] / wsum;
+            const float * d = down + i * n_embd;
+            for (size_t j = 0; j < n_embd; ++j) out[j] += wj * d[j];
+        }
+        // Shared expert, gated by a per-token sigmoid scalar.
+        float sg = 0.0f;
+        gemv_f32(1, n_embd, &sg, static_cast<const float *>(L.gate_inp_shexp), in.data());
+        sg = 1.0f / (1.0f + std::exp(-sg));
+        mmx(L.t_shexp_g, n_ff_exp, n_embd, hc_sh_g.data(), L.gate_shexp, in.data());
+        mmx(L.t_shexp_u, n_ff_exp, n_embd, hc_sh_u.data(), L.up_shexp, in.data());
+        silu_mul(hc_sh_g.data(), hc_sh_u.data(), n_ff_exp);
+        mmx(L.t_shexp_d, n_embd, n_ff_exp, hc_sh_d.data(), L.down_shexp, hc_sh_g.data());
+        for (size_t j = 0; j < n_embd; ++j) out[j] += sg * hc_sh_d[j];
+    }
+
+    // PLE step (qwen4exp_ref.cpp :1311-1514): n-gram XOR hash into the
+    // per_layer_token_embd gather table, key/value match against the HC
+    // streams, signed-sqrt sigmoid gate, dilated causal conv, add everything
+    // into the streams.
+    void ple_step(size_t li, const Layer & L, size_t pos, uint32_t token) {
+        const size_t ng = ple_ngram, per_gram = ple_per_gram;
+        const size_t n_prev = ng - 1;
+        // ctx[0] = current token; predecessors come from the rolling ring,
+        // newest last. EOS or a missing predecessor resets everything older.
+        std::vector<int32_t> ctx(ng);
+        ctx[0] = (int32_t)token;
+        bool cut = false;
+        for (size_t s = 1; s < ng; ++s) {
+            const int64_t t = cut ? -1 : (int64_t)ple_ring[n_prev - s];
+            cut = cut || t < 0 || t == ple_eos;
+            ctx[s] = cut ? ple_eos : (int32_t)t;
+        }
+        std::vector<int32_t> idx(ple_n_heads);
+        for (size_t n = 2; n <= ng; ++n) {
+            uint64_t mixed = (uint64_t)(uint32_t)ctx[0] * (uint64_t)ple_mult[0];
+            for (size_t j = 1; j < n; ++j)
+                mixed ^= (uint64_t)(uint32_t)ctx[j] * (uint64_t)ple_mult[j];
+            const size_t base = (n - 2) * per_gram;
+            for (size_t g = 0; g < per_gram; ++g) {
+                const size_t h = base + g;
+                idx[h] = (int32_t)((uint64_t)mixed % (uint64_t)ple_vocab[h] + (uint64_t)ple_off[h]);
+            }
+        }
+        // Gather one row per head out of the IQ4_NL table.
+        const size_t row_bytes = (ple_head_dim / ggml_type_block_size(t_ple_tok_embd)) * ggml_type_size(t_ple_tok_embd);
+        const uint8_t * base_p = static_cast<const uint8_t *>(ple_tok_embd);
+        for (size_t h = 0; h < ple_n_heads; ++h)
+            dequantize_row(t_ple_tok_embd, base_p + (size_t)idx[h] * row_bytes,
+                           ple_emb.data() + h * ple_head_dim, ple_head_dim);
+
+        const size_t hc_dim = kata::HC_STREAMS * n_embd;
+        const size_t embw = ple_head_dim * ple_n_heads;
+        mmx(L.t_ple_key, hc_dim, embw, ple_key_out.data(), L.ple_key, ple_emb.data());
+        mmx(L.t_ple_value, n_embd, embw, ple_val_out.data(), L.ple_value, ple_emb.data());
+        for (int h = 0; h < kata::HC_STREAMS; ++h) {
+            rms_norm(1, n_embd, ple_key_out.data() + (size_t)h * n_embd,
+                     ple_key_out.data() + (size_t)h * n_embd,
+                     static_cast<const float *>(L.ple_norm_key) + (size_t)h * n_embd, eps);
+            rms_norm(1, n_embd, ple_norm_buf.data() + (size_t)h * n_embd,
+                     hc_x.data() + (size_t)h * n_embd,
+                     static_cast<const float *>(L.ple_norm_query) + (size_t)h * n_embd, eps);
+        }
+        float sdot[kata::HC_STREAMS];
+        for (int h = 0; h < kata::HC_STREAMS; ++h) {
+            float s = 0.0f;
+            for (size_t d = 0; d < n_embd; ++d)
+                s += ple_key_out[(size_t)h * n_embd + d] * ple_norm_buf[(size_t)h * n_embd + d];
+            s /= std::sqrt((float)n_embd);
+            const float mag = std::sqrt(std::max(std::abs(s), 1e-6f));
+            sdot[h] = 1.0f / (1.0f + std::exp(-(s > 0 ? mag : -mag)));
+            for (size_t d = 0; d < n_embd; ++d)
+                ple_gated[(size_t)h * n_embd + d] = ple_val_out[d] * sdot[h];
+        }
+        for (int h = 0; h < kata::HC_STREAMS; ++h)
+            rms_norm(1, n_embd, ple_norm_buf.data() + (size_t)h * n_embd,
+                     ple_gated.data() + (size_t)h * n_embd,
+                     static_cast<const float *>(L.ple_norm_conv) + (size_t)h * n_embd, eps);
+
+        // Dilated causal conv, kernel 4, dilation = ngram_size, per channel.
+        // out[c] = sum_k w[c*4+k] * x[c, t-(3-k)*dil]; offsets >= 1 read the
+        // per-layer history, offset 0 is the fresh row.
+        float * hist = ple_hist.data() + li * (3 * ple_ngram * hc_dim);
+        const size_t hist_len = 3 * ple_ngram;
+        const float * cw = static_cast<const float *>(L.ple_conv1d);
+        for (size_t c = 0; c < hc_dim; ++c) {
+            float acc = 0.0f;
+            for (size_t k = 0; k < 4; ++k) {
+                const long back = (long)(3 - k) * ple_ngram;
+                const float xv = (back == 0) ? ple_norm_buf[c] : hist[c * hist_len + (hist_len - back)];
+                acc += cw[c * 4 + k] * xv;
+            }
+            ple_conv_out[c] = acc / (1.0f + std::exp(-acc));
+            std::memmove(hist + c * hist_len, hist + c * hist_len + 1, (hist_len - 1) * sizeof(float));
+            hist[c * hist_len + hist_len - 1] = ple_norm_buf[c];
+        }
+        for (int h = 0; h < kata::HC_STREAMS; ++h)
+            for (size_t d = 0; d < n_embd; ++d)
+                hc_x[(size_t)h * n_embd + d] += ple_gated[(size_t)h * n_embd + d] + ple_conv_out[(size_t)h * n_embd + d];
+        // Roll the n-gram window: shift, append the current token. The EOS
+        // handling happens on the read side (a stale EOS poisons the window,
+        // matching the reference's window reset).
+        for (size_t i = 0; i + 1 < ple_ring.size(); ++i) ple_ring[i] = ple_ring[i + 1];
+        ple_ring.back() = token;
+        (void)pos;
+    }
+
+    // One decode token through the qwen4exp CPU graph.
+    const float * forward_q4(uint32_t token, ModelState & st) {
+        if (st.pos >= n_ctx) throw std::runtime_error("kata: context full");
+        const size_t pos = st.pos;
+        embed(token);
+        for (int h = 0; h < kata::HC_STREAMS; ++h)
+            std::memcpy(hc_x.data() + (size_t)h * n_embd, x.data(), n_embd * sizeof(float));
+        for (size_t li = 0; li < n_ple_layers; ++li) {
+            const Layer & L = layers[ple_layers[li]];
+            ple_step(li, L, pos, token);
+        }
+        for (size_t il = 0; il < n_layer; ++il) {
+            const Layer & L = layers[il];
+            hc_mix(hc_x.data(), static_cast<const float *>(L.hc_attn_norm),
+                   L.hc_attn_down, L.t_hc_attn_down, L.hc_attn_up, L.t_hc_attn_up,
+                   hc_mixed.data(), hc_inj_a.data());
+            if (L.attn) attn4exp(il, L, hc_mixed, pos);
+            else gdn4exp(il, L, hc_mixed);
+            hc_combine(hc_x.data(), hc_inj_a.data(), attn_out.data());
+            hc_mix(hc_x.data(), static_cast<const float *>(L.hc_ffn_norm),
+                   L.hc_ffn_down, L.t_hc_ffn_down, L.hc_ffn_up, L.t_hc_ffn_up,
+                   hc_mixed.data(), hc_inj_f.data());
+            if (L.moe) moe_ffn_q4(il, L, hc_mixed, ffn_down);
+            else throw std::runtime_error("kata: qwen4exp dense ffn layer not supported");
+            hc_combine(hc_x.data(), hc_inj_f.data(), ffn_down.data());
+        }
+        hc_mix(hc_x.data(), static_cast<const float *>(hc_out_norm),
+               hc_out_down, t_hc_out_down, hc_out_up, t_hc_out_up,
+               hc_mixed.data(), nullptr);
+        mmx(t_out_w, n_vocab, n_embd, logits.data(), out_w, hc_mixed.data());
+        st.pos = pos + 1;
+        return logits.data();
+    }
 
     // ---- prefill helpers -------------------------------------------------
 
@@ -1435,7 +1923,7 @@ struct Model::Impl {
         for (size_t t = 0; t < m; ++t) {
             const float * p = probs + t * n_expert;
             auto * sel = msel.data();
-            for (size_t e = 0; e < n_expert; ++e) sel[e] = { p[e] + bias[e], static_cast<uint32_t>(e) };
+            for (size_t e = 0; e < n_expert; ++e) sel[e] = { p[e] + (bias ? bias[e] : 0.0f), static_cast<uint32_t>(e) };
             std::partial_sort(sel, sel + n_expert_used, sel + n_expert,
                               [](const auto & a, const auto & b) { return a.first > b.first; });
             float wsum = 0.0f;
@@ -1885,6 +2373,15 @@ struct Model::Impl {
     }
 
     const float * prefill(const uint32_t * tokens, size_t n, ModelState & st) {
+        if (is_qwen4exp) {
+            // CPU-only until the GPU backend learns the qwen4exp graph; the
+            // per-token path keeps GDN/HC state correct row by row.
+            for (size_t i = 0; i < n; ++i) {
+                const float * lg = forward_q4(tokens[i], st);
+                if (i + 1 == n) std::memcpy(logits.data(), lg, n_vocab * sizeof(float));
+            }
+            return logits.data();
+        }
         if (placement.resolved.fixed == Device::Gpu) {
             return prefill_gpu(tokens, n, st);
         }
@@ -2198,7 +2695,7 @@ struct Model::Impl {
                     const float * bias = static_cast<const float *>(L.exp_probs_b);
                     auto * sel = d_sel.data();
                     for (size_t e = 0; e < n_expert; ++e) {
-                        sel[e] = {probs[e] + bias[e], static_cast<uint32_t>(e)};
+                        sel[e] = {probs[e] + (bias ? bias[e] : 0.0f), static_cast<uint32_t>(e)};
                     }
                     const size_t nu = n_expert_used;
                     std::partial_sort(sel, sel + nu, sel + n_expert,
@@ -2406,6 +2903,10 @@ struct Model::Impl {
     }
 
     const float * forward(uint32_t token, ModelState & st) {
+        if (is_qwen4exp) {
+            // CPU-only qwen4exp graph: hyper-connections + GDN + shared expert.
+            return forward_q4(token, st);
+        }
         if (placement.resolved.fixed == Device::Gpu) {
             return forward_gpu(token, st);
         }
@@ -2499,9 +3000,10 @@ void Model::load(const std::string & path, size_t n_ctx) {
     const std::string arch = f.architecture();
     // qwen35-family aliases: qwen4/qwen4moe/qwen35moe are the same Gated
     // DeltaNet architecture; the MoE variants add expert tensors per layer.
-    const bool is_qwen_family = (arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4" || arch == "qwen4moe");
+    const bool is_qwen_family = (arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4" || arch == "qwen4moe" || arch == "qwen4exp");
     if (is_qwen_family) {
         m.is_qwen35 = true;
+        m.is_qwen4exp = (arch == "qwen4exp");
         // Metadata keys carry the file's own arch string; "qwen35." keeps
         // working for existing dense models since arch == "qwen35" there.
         const std::string k = arch + ".";
@@ -2567,7 +3069,17 @@ void Model::load(const std::string & path, size_t n_ctx) {
     m.tok_embd = f.data(*te);
     m.t_tok_embd = te->type;
     m.n_vocab = te->dims[1];
-    m.out_norm = f.find("output_norm.weight") ? require(f, "output_norm.weight") : require(f, "token_embd_norm.weight");
+    if (m.is_qwen4exp) {
+        // Hyper-connections replace the output norm: the head mixes the 4
+        // residual streams with its own low-rank HC block (ref :576-583).
+        m.hc_out_norm = require(f, "output_hc_norm.weight");
+        m.hc_out_down = require(f, "output_hc_down.weight"); m.t_hc_out_down = type_of(f, "output_hc_down.weight");
+        m.hc_out_up = require(f, "output_hc_up.weight"); m.t_hc_out_up = type_of(f, "output_hc_up.weight");
+        m.hc_rank = (size_t)f.find("output_hc_down.weight")->dims[1] - kata::HC_STREAMS;
+        m.out_w = require(f, "output.weight"); m.t_out_w = type_of(f, "output.weight");
+    } else {
+        m.out_norm = f.find("output_norm.weight") ? require(f, "output_norm.weight") : require(f, "token_embd_norm.weight");
+    }
     if (!m.is_qwen35) {
         // k/v projections are the only place the kv-head count shows up as a shape.
         for (size_t il = 0; il < m.n_layer; ++il) {
@@ -2585,12 +3097,23 @@ void Model::load(const std::string & path, size_t n_ctx) {
     for (size_t il = 0; il < m.n_layer; ++il) {
         Layer & L = m.layers[il];
         const std::string p = "blk." + std::to_string(il) + ".";
-        L.attn_norm = require(f, p + "attn_norm.weight");
-        L.ffn_norm = require(f, p + (m.is_qwen35 ? "post_attention_norm.weight" : "ffn_norm.weight"));
+        if (m.is_qwen4exp) {
+            // Hyper-connections replace attn_norm/ffn_norm with per-side HC
+            // mix blocks (ref :360-428); there is nothing else to load here.
+            L.hc_attn_norm = require(f, p + "hc_attn_norm.weight");
+            L.hc_attn_down = require(f, p + "hc_attn_down_inject.weight"); L.t_hc_attn_down = type_of(f, p + "hc_attn_down_inject.weight");
+            L.hc_attn_up = require(f, p + "hc_attn_up.weight"); L.t_hc_attn_up = type_of(f, p + "hc_attn_up.weight");
+            L.hc_ffn_norm = require(f, p + "hc_ffn_norm.weight");
+            L.hc_ffn_down = require(f, p + "hc_ffn_down_inject.weight"); L.t_hc_ffn_down = type_of(f, p + "hc_ffn_down_inject.weight");
+            L.hc_ffn_up = require(f, p + "hc_ffn_up.weight"); L.t_hc_ffn_up = type_of(f, p + "hc_ffn_up.weight");
+        } else {
+            L.attn_norm = require(f, p + "attn_norm.weight");
+            L.ffn_norm = require(f, p + (m.is_qwen35 ? "post_attention_norm.weight" : "ffn_norm.weight"));
+        }
         L.attn = m.is_qwen35 ? (((il + 1) % m.full_attn_interval) == 0) : (f.find(p + "attn_q.weight") != nullptr);
         L.is_gdn = m.is_qwen35 && !L.attn;
         // Tensor presence decides, not arch: qwen35-family layers can be MoE
-        // (GDN + MoE are orthogonal — a GDN layer still has an expert MLP).
+        // (GDN + MoE are orthogonal ? a GDN layer still has an expert MLP).
         L.moe = (f.find(p + "ffn_gate_inp.weight") != nullptr);
         if (L.attn) {
             L.wq = require(f, p + "attn_q.weight"); L.tq = type_of(f, p + "attn_q.weight");
@@ -2600,14 +3123,22 @@ void Model::load(const std::string & path, size_t n_ctx) {
             L.q_norm = require(f, p + "attn_q_norm.weight");
             L.k_norm = require(f, p + "attn_k_norm.weight");
         } else if (L.is_gdn) {
-            L.gdn_qkv = require(f, p + "attn_qkv.weight"); L.t_gdn_qkv = type_of(f, p + "attn_qkv.weight");
-            L.gdn_gate = require(f, p + "attn_gate.weight"); L.t_gdn_gate = type_of(f, p + "attn_gate.weight");
+            if (m.is_qwen4exp) {
+                // qwen4exp merges qkv+gate into one projection and beta+alpha
+                // into another; the gate z is the tail of the merged output.
+                L.gdn_qkv = require(f, p + "attn_qkv_gate.weight"); L.t_gdn_qkv = type_of(f, p + "attn_qkv_gate.weight");
+                L.ssm_beta_alpha = require(f, p + "ssm_beta_alpha.weight"); L.t_ssm_beta_alpha = type_of(f, p + "ssm_beta_alpha.weight");
+                L.gdn_idx = m.n_gdn++;
+            } else {
+                L.gdn_qkv = require(f, p + "attn_qkv.weight"); L.t_gdn_qkv = type_of(f, p + "attn_qkv.weight");
+                L.gdn_gate = require(f, p + "attn_gate.weight"); L.t_gdn_gate = type_of(f, p + "attn_gate.weight");
+                L.ssm_alpha = require(f, p + "ssm_alpha.weight"); L.t_ssm_alpha = type_of(f, p + "ssm_alpha.weight");
+                L.ssm_beta = require(f, p + "ssm_beta.weight"); L.t_ssm_beta = type_of(f, p + "ssm_beta.weight");
+            }
             L.ssm_conv1d = require(f, p + "ssm_conv1d.weight");
             L.ssm_dt_bias = require(f, p + "ssm_dt.bias");
             L.ssm_a = require(f, p + "ssm_a");
             L.ssm_norm = require(f, p + "ssm_norm.weight");
-            L.ssm_alpha = require(f, p + "ssm_alpha.weight"); L.t_ssm_alpha = type_of(f, p + "ssm_alpha.weight");
-            L.ssm_beta = require(f, p + "ssm_beta.weight"); L.t_ssm_beta = type_of(f, p + "ssm_beta.weight");
             L.ssm_out = require(f, p + "ssm_out.weight"); L.t_ssm_out = type_of(f, p + "ssm_out.weight");
         } else {
             L.conv = require(f, p + "shortconv.conv.weight");
@@ -2625,10 +3156,19 @@ void Model::load(const std::string & path, size_t n_ctx) {
         }
         if (L.moe) {
             L.gate_inp = require(f, p + "ffn_gate_inp.weight");
-            L.exp_probs_b = require(f, p + "exp_probs_b.bias");
+            // exp_probs_b is optional: qwen4exp ships no router bias.
+            L.exp_probs_b = f.find(p + "exp_probs_b.bias") ? require(f, p + "exp_probs_b.bias") : nullptr;
             L.gate_exps = require(f, p + "ffn_gate_exps.weight"); L.t_ge = type_of(f, p + "ffn_gate_exps.weight");
             L.up_exps = require(f, p + "ffn_up_exps.weight"); L.t_ue = type_of(f, p + "ffn_up_exps.weight");
             L.down_exps = require(f, p + "ffn_down_exps.weight"); L.t_de = type_of(f, p + "ffn_down_exps.weight");
+            if (m.is_qwen4exp) {
+                // Shared expert, added on top of the routed sum with a
+                // per-token sigmoid gate (ref :1265-1274).
+                L.gate_inp_shexp = require(f, p + "ffn_gate_inp_shexp.weight");
+                L.gate_shexp = require(f, p + "ffn_gate_shexp.weight"); L.t_shexp_g = type_of(f, p + "ffn_gate_shexp.weight");
+                L.up_shexp = require(f, p + "ffn_up_shexp.weight"); L.t_shexp_u = type_of(f, p + "ffn_up_shexp.weight");
+                L.down_shexp = require(f, p + "ffn_down_shexp.weight"); L.t_shexp_d = type_of(f, p + "ffn_down_shexp.weight");
+            }
         } else {
             L.gate = require(f, p + "ffn_gate.weight"); L.tg = type_of(f, p + "ffn_gate.weight");
             L.up = require(f, p + "ffn_up.weight"); L.tu = type_of(f, p + "ffn_up.weight");
@@ -2641,6 +3181,48 @@ void Model::load(const std::string & path, size_t n_ctx) {
     m.n_moe_layer = 0;
     for (const Layer & L : m.layers) if (L.moe) ++m.n_moe_layer;
     n_moe_layer_ = m.n_moe_layer;
+
+    if (m.is_qwen4exp) {
+        // PLE (per-layer embeddings, blk.1 only, ref :1311-1514). Wired only
+        // when both the qwen4exp.ple.* metadata and the 10.7 GiB
+        // per_layer_token_embd gather table are present; the dense n-gram
+        // hash + dilated conv math runs on CPU behind this switch.
+        const std::string pk = "qwen4exp.ple.";
+        const GgufTensor * ple_t = f.find("per_layer_token_embd.weight");
+        const bool meta = f.has_key(pk + "layers") && f.has_key(pk + "ngram_size") &&
+                          f.has_key(pk + "heads_per_ngram") && f.has_key(pk + "layer_multipliers") &&
+                          f.has_key(pk + "head_offsets") && f.has_key(pk + "head_vocab_sizes");
+        if (ple_t && meta) {
+            m.ple_tok_embd = f.data(*ple_t);
+            m.t_ple_tok_embd = ple_t->type;
+            m.ple_head_dim = (uint32_t)ple_t->dims[0];
+            m.ple_layers = f.get_i64_array(pk + "layers");
+            m.ple_ngram = f.u32(pk + "ngram_size");
+            const uint32_t per_gram = f.u32(pk + "heads_per_ngram");
+            m.ple_per_gram = per_gram;
+            m.ple_n_heads = per_gram * std::max<size_t>(1, m.ple_ngram - 1);
+            m.ple_mult = f.get_i64_array(pk + "layer_multipliers");
+            m.ple_off = f.get_i64_array(pk + "head_offsets");
+            m.ple_vocab = f.get_i64_array(pk + "head_vocab_sizes");
+            m.ple_eos = f.has_key(pk + "eos_token_id") ? (int32_t)f.u32(pk + "eos_token_id") : -1;
+            if (m.ple_mult.size() < m.ple_ngram || m.ple_off.size() < m.ple_n_heads ||
+                m.ple_vocab.size() < m.ple_n_heads)
+                throw std::runtime_error("kata: qwen4exp.ple.* metadata size mismatch");
+            for (int64_t li : m.ple_layers)
+                if (li >= 0 && (size_t)li < m.n_layer) {
+                    Layer & PL = m.layers[li];
+                    const std::string pp = "blk." + std::to_string(li) + ".";
+                    PL.ple_key = require(f, pp + "ple_key.weight"); PL.t_ple_key = type_of(f, pp + "ple_key.weight");
+                    PL.ple_value = require(f, pp + "ple_value.weight"); PL.t_ple_value = type_of(f, pp + "ple_value.weight");
+                    PL.ple_norm_key = require(f, pp + "ple_norm_key.weight");
+                    PL.ple_norm_query = require(f, pp + "ple_norm_query.weight");
+                    PL.ple_norm_conv = require(f, pp + "ple_norm_conv.weight");
+                    PL.ple_conv1d = require(f, pp + "ple_conv1d.weight");
+                    ++m.n_ple_layers;
+                }
+            m.ple_active = m.n_ple_layers > 0;
+        }
+    }
 
     m.dump_dir = m.cfg.dump_dir;
     m.prof = m.cfg.profile;
@@ -2691,6 +3273,11 @@ void Model::load(const std::string & path, size_t n_ctx) {
     if (m.n_moe_layer > 0) mem_prof.expert_bytes /= m.n_moe_layer;
     const DeviceCaps caps = gpu ? gpu->device_caps() : DeviceCaps{};
     m.placement = resolve_placement(m.cfg.placement, mem_prof, caps);
+    if (m.is_qwen4exp) {
+        // No GPU graph for this arch yet: pin every stage to the CPU device so
+        // forward()/prefill() cannot route into forward_gpu().
+        m.placement.resolved = Placement{};   // all stages Device::Cpu
+    }
 
     m.alloc();
     m.alloc_gpu();
@@ -2712,6 +3299,15 @@ void Model::reset() {
     if (m.gpu_conv_state.valid()) m.gpu_conv_state.zero();
     if (m.gpu_gdn_conv_hist.valid()) m.gpu_gdn_conv_hist.zero();
     if (m.gpu_gdn_state.valid()) m.gpu_gdn_state.zero();
+    if (m.is_qwen4exp) {
+        // CPU GDN conv history, SSM state and the PLE n-gram window all reset
+        // together; the PLE ring re-initialises to EOS-filled like alloc().
+        std::fill(m.gdn_hist.begin(), m.gdn_hist.end(), 0.0f);
+        std::fill(m.gdn_state.begin(), m.gdn_state.end(), 0.0f);
+        std::fill(m.ple_hist.begin(), m.ple_hist.end(), 0.0f);
+        std::fill(m.ple_ring.begin(), m.ple_ring.end(),
+                  m.ple_eos >= 0 ? (uint32_t)m.ple_eos : 0);
+    }
 }
 
 std::vector<float> Model::save_conv_state() const {
@@ -2843,6 +3439,14 @@ void Model::truncate(ModelState & st, size_t pos) {
     Impl & m = *p_;
     if (pos > st.pos) throw std::runtime_error("kata: cannot truncate forward");
     if (pos == st.pos) return;
+    if (m.is_qwen4exp) {
+        // GDN SSM state and the PLE n-gram window cannot be rewound cheaply
+        // (the SSM state is a function of every token, and the conv_seq
+        // snapshot only covers the shortconv). Fail loudly instead of
+        // continuing on silently corrupted recurrent state; callers replay
+        // with a fresh ModelState.
+        throw std::runtime_error("kata: qwen4exp truncate requires a fresh ModelState (recurrent state is not rewindable)");
+    }
     const size_t d_conv = m.l_cache - 1;
     // KV slots past `pos` are never read again before being overwritten:
     // attention only looks at n_kv = pos + 1, so nothing to do there.

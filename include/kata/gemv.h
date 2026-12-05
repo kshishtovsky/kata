@@ -113,23 +113,26 @@ void gdn_step_ref(const float * qkv, const float * alpha, const float * beta,
 
 inline constexpr int HC_STREAMS = 4;
 
-// Hyper-connection step, phase 1 (before the layer): mix the HC_STREAMS
-// residual streams (streams[h*D + d], stream 0 is the base) into the layer
-// input. Dynamic mix weights come from the RMS-normalised streams through a
-// per-stream linear projection:
-//   a[h]    = tanh(mix_b[h] + sum_j dot(mix_w[(h*HC + j)*D ..], rmsnorm(s_j)))
-//   layer_in[d] = sum_h (1 + a[h]) * expand[h*D + d] * streams[h*D + d]
-// coeffs receives the HC_STREAMS mix weights for testing / phase 2.
-void hc_mix_in_ref(const float * streams, size_t D,
-                   const float * expand, const float * mix_w, const float * mix_b,
-                   float * layer_in, float * coeffs, float eps);
+// qwen4exp hyper-connection primitives (qwen4exp_ref.cpp build_hc_mix /
+// build_hc_combine). The guessed tanh-based pair these replace was written
+// before the reference was read and never matched any shipped model.
+//
+// hc_mix_ref: per-stream RMSNorm scaled by the folded gamma (gamma is laid out
+// stream-major, element h*D + d), one matmul down_inject [HC*D, 256 + HC]
+// scaled by 1/HC, SiLU on the 256 low-rank rows, gate = up @ lo, and
+//   out[d] = (1/HC) * sum_h xn[h*D + d] * sigmoid(gate[h])
+// inject_out (nullable) receives the HC scatter weights for hc_combine_ref.
+// `down` and `up` are dense F32 matrices for the oracle; model.cpp drives the
+// same maths through gemv_typed_mt on the quantised weights.
+void hc_mix_ref(const float * streams, size_t D,
+                const float * gamma, const float * down, const float * up,
+                float * xn_scratch, float * lo_scratch,
+                float * out, float * inject_out, float eps);
 
-// Phase 2 (after the layer ran on layer_in): update the streams in place.
-//   w[h]    = tanh(upd_b[h] + sum_j dot(upd_w[(h*HC + j)*D ..], rmsnorm(s_j)))
-//   streams[0] = layer_out; streams[h] = w[h]*streams[h] + (1-w[h])*layer_out
-// Gates are read from the pre-update streams.
-void hc_mix_out_ref(float * streams, size_t D,
-                    const float * upd_w, const float * upd_b,
-                    const float * layer_out, float * gates, float eps);
+// hc_combine_ref: streams[h*D + d] += 2*sigmoid(inject[h]) * block_out[d].
+// 2*sigmoid centres the scatter weight on 1, so a zero injection is a plain
+// residual add; the same block_out is added to every stream.
+void hc_combine_ref(float * streams, size_t D, const float * inject,
+                    const float * block_out);
 
 } // namespace kata

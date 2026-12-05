@@ -8,6 +8,7 @@
 #include <vector>
 #include "kata/cpu.h"
 #include "kata/quant.h"
+#include "kata/norm.h"
 
 #include <algorithm>
 #include <cmath>
@@ -960,46 +961,51 @@ void gdn_step_ref(const float * qkv, const float * alpha, const float * beta,
     }
 }
 
-namespace {
-void hc_gates(const float * streams, size_t D, const float * lw, const float * lb,
-              float * gates, float eps) {
+void hc_mix_ref(const float * streams, size_t D,
+                const float * gamma, const float * down, const float * up,
+                float * xn_scratch, float * lo_scratch,
+                float * out, float * inject_out, float eps) {
+    const size_t hc_dim = (size_t)HC_STREAMS * D;
+    const size_t n_lo = 256;  // real files carry a [256 | 4] down_inject
+    // Grouped RMSNorm: reduce over one stream, then scale with the stream-major
+    // gamma (element h*D + d), exactly ggml_rms_norm * w_norm per stream.
+    for (int h = 0; h < HC_STREAMS; ++h)
+        rms_norm_ref(1, D, xn_scratch + (size_t)h * D, streams + (size_t)h * D,
+                     gamma + (size_t)h * D, eps);
+
+    // One matmul for both: the hc_down rows, then the hc_inject rows.
+    const float * x = xn_scratch;
+    for (size_t r = 0; r < n_lo + HC_STREAMS; ++r) {
+        const float * w = down + r * hc_dim;
+        float s = 0.0f;
+        for (size_t i = 0; i < hc_dim; ++i) s += w[i] * x[i];
+        lo_scratch[r] = s / (float)HC_STREAMS;
+    }
+    for (size_t i = 0; i < n_lo; ++i) {
+        const float v = lo_scratch[i];
+        lo_scratch[i] = v / (1.0f + std::exp(-v));  // SiLU
+    }
     for (int h = 0; h < HC_STREAMS; ++h) {
-        float logit = lb[h];
-        for (int j = 0; j < HC_STREAMS; ++j) {
-            const float * s = streams + (size_t)j * D;
-            float ss = 0.0f;
-            for (size_t d = 0; d < D; ++d) ss += s[d] * s[d];
-            const float inv = 1.0f / std::sqrt(ss / (float)D + eps);
-            const float * wrow = lw + ((size_t)h * HC_STREAMS + j) * D;
-            float dot = 0.0f;
-            for (size_t d = 0; d < D; ++d) dot += wrow[d] * s[d] * inv;
-            logit += dot;
+        const float * w = up + (size_t)h * n_lo;
+        float s = 0.0f;
+        for (size_t i = 0; i < n_lo; ++i) s += w[i] * lo_scratch[i];
+        const float g = 1.0f / (1.0f + std::exp(-s));
+        for (size_t d = 0; d < D; ++d) {
+            const float v = xn_scratch[(size_t)h * D + d] * g;
+            out[d] = (h == 0) ? v : out[d] + v;
         }
-        gates[h] = std::tanh(logit);
     }
-}
-} // namespace
-
-void hc_mix_in_ref(const float * streams, size_t D,
-                   const float * expand, const float * mix_w, const float * mix_b,
-                   float * layer_in, float * coeffs, float eps) {
-    hc_gates(streams, D, mix_w, mix_b, coeffs, eps);
-    for (size_t d = 0; d < D; ++d) {
-        float sum = 0.0f;
-        for (int h = 0; h < HC_STREAMS; ++h)
-            sum += (1.0f + coeffs[h]) * expand[(size_t)h * D + d] * streams[(size_t)h * D + d];
-        layer_in[d] = sum;
-    }
+    for (size_t d = 0; d < D; ++d) out[d] /= (float)HC_STREAMS;
+    if (inject_out)
+        for (int h = 0; h < HC_STREAMS; ++h) inject_out[h] = lo_scratch[n_lo + h];
 }
 
-void hc_mix_out_ref(float * streams, size_t D,
-                    const float * upd_w, const float * upd_b,
-                    const float * layer_out, float * gates, float eps) {
-    hc_gates(streams, D, upd_w, upd_b, gates, eps);  // pre-update streams
-    for (size_t d = 0; d < D; ++d) streams[0 * D + d] = layer_out[d];
-    for (int h = 1; h < HC_STREAMS; ++h) {
+void hc_combine_ref(float * streams, size_t D, const float * inject,
+                    const float * block_out) {
+    for (int h = 0; h < HC_STREAMS; ++h) {
+        const float w = 2.0f / (1.0f + std::exp(-inject[h]));
         float * s = streams + (size_t)h * D;
-        for (size_t d = 0; d < D; ++d) s[d] = gates[h] * s[d] + (1.0f - gates[h]) * layer_out[d];
+        for (size_t d = 0; d < D; ++d) s[d] += w * block_out[d];
     }
 }
 
