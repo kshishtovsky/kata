@@ -208,7 +208,7 @@ public:
     void * native_stream() const override { return static_cast<void *>(stream_); }
 
     void rms_norm(const RmsNormArgs & a) const override {
-        hip_kernels::rms_norm(stream_, a.x, a.w, a.out, a.rows, a.cols, a.eps);
+        hip_kernels::rms_norm(stream_, a.x, a.w, a.out, a.rows, a.cols, a.eps, a.w_stride);
     }
 
     void rope(const RopeArgs & a) const override {
@@ -288,6 +288,32 @@ public:
                 batch.x[i] = a.x_ptrs[off + i];
             }
             hip_kernels::gemv_q4_K_q8_K_ptrs(stream_, n, a.rows, a.cols, batch);
+        }
+    }
+
+    void gemv_q5_K_q8_K_ptrs(const GemvPtrsArgs & a) const override {
+        for (size_t off = 0; off < a.count; off += 16) {
+            const size_t n = std::min<size_t>(16, a.count - off);
+            hip_kernels::GemvPtrBatch16 batch {};
+            for (size_t i = 0; i < n; ++i) {
+                batch.out[i] = a.out_ptrs[off + i];
+                batch.w[i] = a.w_ptrs[off + i];
+                batch.x[i] = a.x_ptrs[off + i];
+            }
+            hip_kernels::gemv_q5_K_q8_K_ptrs(stream_, n, a.rows, a.cols, batch);
+        }
+    }
+
+    void gemv_iq4_xs_q8_K_ptrs(const GemvPtrsArgs & a) const override {
+        for (size_t off = 0; off < a.count; off += 16) {
+            const size_t n = std::min<size_t>(16, a.count - off);
+            hip_kernels::GemvPtrBatch16 batch {};
+            for (size_t i = 0; i < n; ++i) {
+                batch.out[i] = a.out_ptrs[off + i];
+                batch.w[i] = a.w_ptrs[off + i];
+                batch.x[i] = a.x_ptrs[off + i];
+            }
+            hip_kernels::gemv_iq4_xs_q8_K_ptrs(stream_, n, a.rows, a.cols, batch);
         }
     }
 
@@ -433,9 +459,28 @@ public:
                    const float * dt_bias, const float * ssm_a, const float * z,
                    const float * ssm_norm, float * state, float * out,
                    size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim,
-                   float eps) const override {
+                   float eps, bool sigmoid_z = false) const override {
         hip_kernels::gdn_delta(stream_, qkv_conv, alpha, beta, dt_bias, ssm_a, z, ssm_norm,
-                               state, out, m, n_k_heads, n_v_heads, head_dim, eps);
+                               state, out, m, n_k_heads, n_v_heads, head_dim, eps, sigmoid_z);
+    }
+
+    void hc_silu_scale(float * lo, size_t n_lo, float scale) const override {
+        hip_kernels::hc_silu_scale(stream_, lo, n_lo, scale);
+    }
+
+    void hc_gate_mix(const float * xn, const float * gate, float * out,
+                     size_t n_embd, size_t n_streams, float scale) const override {
+        hip_kernels::hc_gate_mix(stream_, xn, gate, out, n_embd, n_streams, scale);
+    }
+
+    void hc_combine(float * hc_x, const float * block_out, const float * inject,
+                    size_t n_embd, size_t n_streams, float scale) const override {
+        hip_kernels::hc_combine(stream_, hc_x, block_out, inject, n_embd, n_streams, scale);
+    }
+
+    void add_sigmoid_scaled(float * dst, const float * src,
+                            const float * d_logit, size_t n) const override {
+        hip_kernels::add_sigmoid_scaled(stream_, dst, src, d_logit, n);
     }
 
     void silu_mul_strided(const float * gu, float * out, size_t m, size_t n_ff) const override {

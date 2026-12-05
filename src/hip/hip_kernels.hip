@@ -127,10 +127,11 @@ __device__ inline float q6_K_block_dot(const kata::block_q6_K & blk,
 __global__ void rms_norm_kernel(const float * __restrict__ x,
                                 const float * __restrict__ w,
                                 float * __restrict__ out,
-                                size_t cols, float eps) {
+                                size_t cols, float eps, size_t w_stride) {
     const size_t row = blockIdx.x;
     const float * xr = x + row * cols;
     float * orow = out + row * cols;
+    const float * wr = w ? (w + row * w_stride) : nullptr;
 
     float sum_sq = 0.0f;
     for (size_t c = threadIdx.x; c < cols; c += blockDim.x) {
@@ -149,7 +150,7 @@ __global__ void rms_norm_kernel(const float * __restrict__ x,
     const float inv_rms = 1.0f / sqrtf(sdata[0] / static_cast<float>(cols) + eps);
     for (size_t c = threadIdx.x; c < cols; c += blockDim.x) {
         const float v = xr[c] * inv_rms;
-        orow[c] = w ? (v * w[c]) : v;
+        orow[c] = wr ? (v * wr[c]) : v;
     }
 }
 
@@ -1002,11 +1003,27 @@ __global__ void moe_topk_prepare_kernel(size_t n_expert, size_t n_expert_used,
     if (threadIdx.x != 0) return;
     float s_probs[256];
     float s_biased[256];
-    for (size_t e = 0; e < n_expert; ++e) {
-        const float l = sc->logits[e];
-        const float p = sigmoid_gate ? (1.0f / (1.0f + expf(-l))) : l;
-        s_probs[e] = p;
-        s_biased[e] = p + exp_probs_b[e];
+    if (sigmoid_gate) {
+        for (size_t e = 0; e < n_expert; ++e) {
+            const float l = sc->logits[e];
+            const float p = 1.0f / (1.0f + expf(-l));
+            s_probs[e] = p;
+            s_biased[e] = p + (exp_probs_b ? exp_probs_b[e] : 0.0f);
+        }
+    } else {
+        float mx = sc->logits[0];
+        for (size_t e = 1; e < n_expert; ++e) if (sc->logits[e] > mx) mx = sc->logits[e];
+        float sum = 0.0f;
+        for (size_t e = 0; e < n_expert; ++e) {
+            const float ex = expf(sc->logits[e] - mx);
+            s_probs[e] = ex;
+            sum += ex;
+        }
+        const float inv = 1.0f / sum;
+        for (size_t e = 0; e < n_expert; ++e) {
+            s_probs[e] *= inv;
+            s_biased[e] = s_probs[e] + (exp_probs_b ? exp_probs_b[e] : 0.0f);
+        }
     }
 
     float wsum = 0.0f;
@@ -1134,13 +1151,26 @@ __global__ void moe_topk_wave64_kernel(size_t n_expert, size_t n_expert_used,
                                        const void * d_aq, float * d_gu, float * d_down,
                                        void * d_aq_down, MoeDeviceScratch * sc) {
     const int tid = static_cast<int>(threadIdx.x);
+    __shared__ float sp[64], sb[64];
+    const bool valid = tid < static_cast<int>(n_expert);
+    const float l = valid ? sc->logits[tid] : -1e38f;
+    sp[tid] = l;
+    __syncthreads();
     float p = 0.0f, b = -1e38f;
-    if (tid < static_cast<int>(n_expert)) {
-        const float l = sc->logits[tid];
-        p = sigmoid_gate ? (1.0f / (1.0f + expf(-l))) : l;
-        b = p + exp_probs_b[tid];
+    if (valid) {
+        if (sigmoid_gate) {
+            p = 1.0f / (1.0f + expf(-l));
+        } else {
+            float mx = sp[0];
+            for (size_t e = 1; e < n_expert; ++e) if (sp[e] > mx) mx = sp[e];
+            float sum = 0.0f;
+            for (size_t e = 0; e < n_expert; ++e) sum += expf(sp[e] - mx);
+            p = expf(l - mx) / sum;
+        }
+        b = p + (exp_probs_b ? exp_probs_b[tid] : 0.0f);
     }
-    __shared__ float sp[64], sb[64]; sp[tid] = p; sb[tid] = b; __syncthreads();
+    __syncthreads();
+    sp[tid] = p; sb[tid] = b; __syncthreads();
     if (tid < 32) {
         float wsum = 0.0f;
         const size_t st = (n_ff_exp / kata::QK_K) * sizeof(kata::block_q8_K);
@@ -1189,19 +1219,46 @@ __global__ void moe_topk_wave32_e256_kernel(size_t n_expert, size_t n_expert_use
                                             void * d_aq_down, MoeDeviceScratch * sc) {
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int n_cand = static_cast<int>((n_expert + 31) / 32); // 8 for E=256
-    float v[8];
+    float v[8], pr[8];
     int idx[8];
+    float local_mx = -1e38f;
     #pragma unroll
-    for (int c = 0; c < 8; ++c) { v[c] = -1e38f; idx[c] = -1; }
+    for (int c = 0; c < 8; ++c) { v[c] = -1e38f; pr[c] = 0.0f; idx[c] = -1; }
     for (int c = 0; c < n_cand && c < 8; ++c) {
         const int e = c * 32 + lane;
         if (e < static_cast<int>(n_expert)) {
             const float l = sc->logits[e];
-            const float p = sigmoid_gate ? (1.0f / (1.0f + expf(-l))) : l;
-            v[c] = p + exp_probs_b[e];
+            pr[c] = l;
+            if (l > local_mx) local_mx = l;
             idx[c] = e;
         }
     }
+    float mx = local_mx;
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffull, mx, off);
+        if (om > mx) mx = om;
+    }
+    float local_sum = 0.0f;
+    if (!sigmoid_gate) {
+        for (int c = 0; c < n_cand && c < 8; ++c) {
+            if (idx[c] >= 0) {
+                pr[c] = expf(pr[c] - mx);
+                local_sum += pr[c];
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) local_sum += __shfl_xor_sync(0xffffffffull, local_sum, off);
+    }
+    const float inv_sum = (!sigmoid_gate && local_sum > 0.0f) ? (1.0f / local_sum) : 1.0f;
+    __shared__ float s_probs[256];
+    for (int c = 0; c < n_cand && c < 8; ++c) {
+        const int e = idx[c];
+        if (e >= 0) {
+            const float p = sigmoid_gate ? (1.0f / (1.0f + expf(-pr[c]))) : (pr[c] * inv_sum);
+            s_probs[e] = p;
+            v[c] = p + (exp_probs_b ? exp_probs_b[e] : 0.0f);
+        }
+    }
+    __syncthreads();
     float wsum = 0.0f;
     const size_t st = (n_ff_exp / kata::QK_K) * sizeof(kata::block_q8_K);
     for (size_t i = 0; i < n_expert_used; ++i) {
@@ -1223,8 +1280,7 @@ __global__ void moe_topk_wave32_e256_kernel(size_t n_expert, size_t n_expert_use
             }
         }
         if (lane == 0 && best_idx >= 0) {
-            const float l = sc->logits[best_idx];
-            const float p = sigmoid_gate ? (1.0f / (1.0f + expf(-l))) : l;
+            const float p = s_probs[best_idx];
             sc->weights[i] = p;
             wsum += p;
             sc->w_gu[2*i] = exp_gate_ptrs[best_idx]; sc->w_gu[2*i+1] = exp_up_ptrs[best_idx];
@@ -1265,6 +1321,182 @@ __global__ void moe_silu_q8_opt_kernel(float * __restrict__ d_gu,
     out.qs[tid] = static_cast<int8_t>(q); sq[tid] = q; __syncthreads();
     if (tid < 16) { int bs = 0; for (int k = 0; k < 16; ++k) bs += sq[tid*16+k]; out.bsums[tid] = static_cast<int16_t>(bs); }
     if (tid == 0) out.d = 1.0f / isc;
+}
+
+__global__ void gemv_q5_K_dev_ptrs_kernel(const void * const * w_ptrs,
+                                          const void * const * x_ptrs,
+                                          float * const * out_ptrs,
+                                          int rows, int nb, int nslab) {
+    const int qwarp = threadIdx.x >> 3, qlane = threadIdx.x & 7;
+    const int slab = blockIdx.y;
+    const int row = blockIdx.x * 32 + qwarp;
+    if (slab >= nslab || row >= rows) return;
+    const int lane = qlane & 3, b0 = qlane >> 2;
+    const auto * base = static_cast<const kata::block_q5_K *>(w_ptrs[slab]);
+    const auto * x = static_cast<const kata::block_q8_K *>(x_ptrs[slab]);
+    float acc = 0.0f;
+    for (int bb = b0; bb < nb; bb += 2) {
+        const kata::block_q5_K & blk = base[static_cast<size_t>(row) * nb + bb];
+        const kata::block_q8_K & ab = x[bb];
+        const float d = f16_dev(blk.d) * ab.d, dmin = f16_dev(blk.dmin) * ab.d;
+        unsigned char sc0, m0, sc1, m1;
+        scale_min_dev(2 * lane + 0, blk.scales, &sc0, &m0);
+        scale_min_dev(2 * lane + 1, blk.scales, &sc1, &m1);
+        const uint8_t * qs = blk.qs + 32 * lane;
+        const int j = 64 * lane;
+        const uint8_t u1 = static_cast<uint8_t>(1u << (2 * lane));
+        const uint8_t u2 = static_cast<uint8_t>(1u << (2 * lane + 1));
+        int a0 = 0, a1 = 0;
+        #pragma unroll
+        for (int wi = 0; wi < 8; ++wi) {
+            const int l = wi * 4;
+            unsigned int w0 = 0, w1 = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t qb = qs[l + k];
+                const uint8_t hb = blk.qh[l + k];
+                const unsigned int lo = (qb & 0x0Fu) | ((hb & u1) ? 16u : 0u);
+                const unsigned int hi = (qb >> 4) | ((hb & u2) ? 16u : 0u);
+                w0 |= lo << (8 * k);
+                w1 |= hi << (8 * k);
+            }
+            const int y0 = *reinterpret_cast<const int *>(ab.qs + j + l);
+            const int y1 = *reinterpret_cast<const int *>(ab.qs + j + 32 + l);
+            a0 = sdot4_dev(static_cast<int>(w0), y0, a0);
+            a1 = sdot4_dev(static_cast<int>(w1), y1, a1);
+        }
+        const int sy0 = static_cast<int>(ab.bsums[4 * lane + 0]) + static_cast<int>(ab.bsums[4 * lane + 1]);
+        const int sy1 = static_cast<int>(ab.bsums[4 * lane + 2]) + static_cast<int>(ab.bsums[4 * lane + 3]);
+        acc += d * static_cast<float>(sc0) * static_cast<float>(a0) - dmin * static_cast<float>(m0) * static_cast<float>(sy0);
+        acc += d * static_cast<float>(sc1) * static_cast<float>(a1) - dmin * static_cast<float>(m1) * static_cast<float>(sy1);
+    }
+    acc += __shfl_down_sync(0xffffffffull, acc, 4);
+    acc += __shfl_down_sync(0xffffffffull, acc, 2);
+    acc += __shfl_down_sync(0xffffffffull, acc, 1);
+    if (qlane == 0) out_ptrs[slab][row] = acc;
+}
+
+__global__ void gemv_q5_K_ptrs_kernel(GemvPtrBatch16 batch, int rows, int nb, int nslab) {
+    const int qwarp = threadIdx.x >> 3, qlane = threadIdx.x & 7;
+    const int slab = blockIdx.y;
+    const int row = blockIdx.x * 32 + qwarp;
+    if (slab >= nslab || row >= rows) return;
+    const int lane = qlane & 3, b0 = qlane >> 2;
+    const auto * base = static_cast<const kata::block_q5_K *>(batch.w[slab]);
+    const auto * x = static_cast<const kata::block_q8_K *>(batch.x[slab]);
+    float acc = 0.0f;
+    for (int bb = b0; bb < nb; bb += 2) {
+        const kata::block_q5_K & blk = base[static_cast<size_t>(row) * nb + bb];
+        const kata::block_q8_K & ab = x[bb];
+        const float d = f16_dev(blk.d) * ab.d, dmin = f16_dev(blk.dmin) * ab.d;
+        unsigned char sc0, m0, sc1, m1;
+        scale_min_dev(2 * lane + 0, blk.scales, &sc0, &m0);
+        scale_min_dev(2 * lane + 1, blk.scales, &sc1, &m1);
+        const uint8_t * qs = blk.qs + 32 * lane;
+        const int j = 64 * lane;
+        const uint8_t u1 = static_cast<uint8_t>(1u << (2 * lane));
+        const uint8_t u2 = static_cast<uint8_t>(1u << (2 * lane + 1));
+        int a0 = 0, a1 = 0;
+        #pragma unroll
+        for (int wi = 0; wi < 8; ++wi) {
+            const int l = wi * 4;
+            unsigned int w0 = 0, w1 = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t qb = qs[l + k];
+                const uint8_t hb = blk.qh[l + k];
+                const unsigned int lo = (qb & 0x0Fu) | ((hb & u1) ? 16u : 0u);
+                const unsigned int hi = (qb >> 4) | ((hb & u2) ? 16u : 0u);
+                w0 |= lo << (8 * k);
+                w1 |= hi << (8 * k);
+            }
+            const int y0 = *reinterpret_cast<const int *>(ab.qs + j + l);
+            const int y1 = *reinterpret_cast<const int *>(ab.qs + j + 32 + l);
+            a0 = sdot4_dev(static_cast<int>(w0), y0, a0);
+            a1 = sdot4_dev(static_cast<int>(w1), y1, a1);
+        }
+        const int sy0 = static_cast<int>(ab.bsums[4 * lane + 0]) + static_cast<int>(ab.bsums[4 * lane + 1]);
+        const int sy1 = static_cast<int>(ab.bsums[4 * lane + 2]) + static_cast<int>(ab.bsums[4 * lane + 3]);
+        acc += d * static_cast<float>(sc0) * static_cast<float>(a0) - dmin * static_cast<float>(m0) * static_cast<float>(sy0);
+        acc += d * static_cast<float>(sc1) * static_cast<float>(a1) - dmin * static_cast<float>(m1) * static_cast<float>(sy1);
+    }
+    acc += __shfl_down_sync(0xffffffffull, acc, 4);
+    acc += __shfl_down_sync(0xffffffffull, acc, 2);
+    acc += __shfl_down_sync(0xffffffffull, acc, 1);
+    if (qlane == 0) batch.out[slab][row] = acc;
+}
+
+__device__ __forceinline__ float iq4_xs_block_dot_q8(const kata::block_iq4_xs & blk,
+                                                     const kata::block_q8_K & ab,
+                                                     int lane) {
+    const float d = f16_dev(blk.d) * ab.d;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        const int ib32 = lane * 2 + s;
+        const int ls = ((blk.scales_l[ib32 >> 1] >> (4 * (ib32 & 1))) & 0x0F) |
+                       (((blk.scales_h >> (2 * ib32)) & 3) << 4);
+        const float dl = d * static_cast<float>(ls - 32);
+        const uint8_t * qp = blk.qs + 16 * ib32;
+        const int8_t * q8 = ab.qs + 32 * ib32;
+        int a0 = 0, a1 = 0;
+        #pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+            const int l = wi * 4;
+            unsigned int w0 = 0, w1 = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t b = qp[l + k];
+                w0 |= static_cast<unsigned int>(static_cast<uint8_t>(kata::kvalues_iq4nl[b & 0x0F])) << (8 * k);
+                w1 |= static_cast<unsigned int>(static_cast<uint8_t>(kata::kvalues_iq4nl[b >> 4])) << (8 * k);
+            }
+            const int y0 = *reinterpret_cast<const int *>(q8 + l);
+            const int y1 = *reinterpret_cast<const int *>(q8 + 16 + l);
+            a0 = sdot4_ss_dev(static_cast<int>(w0), y0, a0);
+            a1 = sdot4_ss_dev(static_cast<int>(w1), y1, a1);
+        }
+        acc += dl * static_cast<float>(a0 + a1);
+    }
+    return acc;
+}
+
+__global__ void gemv_iq4_xs_dev_ptrs_kernel(const void * const * w_ptrs,
+                                            const void * const * x_ptrs,
+                                            float * const * out_ptrs,
+                                            int rows, int nb, int nslab) {
+    const int qwarp = threadIdx.x >> 3, qlane = threadIdx.x & 7;
+    const int slab = blockIdx.y;
+    const int row = blockIdx.x * 32 + qwarp;
+    if (slab >= nslab || row >= rows) return;
+    const int lane = qlane & 3, b0 = qlane >> 2;
+    const auto * base = static_cast<const kata::block_iq4_xs *>(w_ptrs[slab]);
+    const auto * x = static_cast<const kata::block_q8_K *>(x_ptrs[slab]);
+    float acc = 0.0f;
+    for (int bb = b0; bb < nb; bb += 2) {
+        acc += iq4_xs_block_dot_q8(base[static_cast<size_t>(row) * nb + bb], x[bb], lane);
+    }
+    acc += __shfl_down_sync(0xffffffffull, acc, 4);
+    acc += __shfl_down_sync(0xffffffffull, acc, 2);
+    acc += __shfl_down_sync(0xffffffffull, acc, 1);
+    if (qlane == 0) out_ptrs[slab][row] = acc;
+}
+
+__global__ void gemv_iq4_xs_ptrs_kernel(GemvPtrBatch16 batch, int rows, int nb, int nslab) {
+    const int qwarp = threadIdx.x >> 3, qlane = threadIdx.x & 7;
+    const int slab = blockIdx.y;
+    const int row = blockIdx.x * 32 + qwarp;
+    if (slab >= nslab || row >= rows) return;
+    const int lane = qlane & 3, b0 = qlane >> 2;
+    const auto * base = static_cast<const kata::block_iq4_xs *>(batch.w[slab]);
+    const auto * x = static_cast<const kata::block_q8_K *>(batch.x[slab]);
+    float acc = 0.0f;
+    for (int bb = b0; bb < nb; bb += 2) {
+        acc += iq4_xs_block_dot_q8(base[static_cast<size_t>(row) * nb + bb], x[bb], lane);
+    }
+    acc += __shfl_down_sync(0xffffffffull, acc, 4);
+    acc += __shfl_down_sync(0xffffffffull, acc, 2);
+    acc += __shfl_down_sync(0xffffffffull, acc, 1);
+    if (qlane == 0) batch.out[slab][row] = acc;
 }
 
 __global__ void gemv_q4_K_dev_ptrs_kernel(const void * const * w_ptrs,
@@ -1683,10 +1915,10 @@ void argmax_stage2(hipStream_t stream, const float * d_bv, const uint32_t * d_bi
 }
 
 void rms_norm(hipStream_t stream, const float * x, const float * w, float * out,
-              size_t rows, size_t cols, float eps) {
+              size_t rows, size_t cols, float eps, size_t w_stride) {
     if (rows == 0 || cols == 0) return;
     hipLaunchKernelGGL(rms_norm_kernel, dim3(static_cast<unsigned int>(rows)), dim3(256),
-                       0, stream, x, w, out, cols, eps);
+                       0, stream, x, w, out, cols, eps, w_stride);
 }
 
 void precompute_rope_table(hipStream_t stream, float * cos_t, float * sin_t,
@@ -1916,6 +2148,22 @@ void moe_gpu_layer(hipStream_t stream, const kata::MoeGpuLayerArgs & a) {
                            sc->w_gu, sc->x_gu, sc->out_gu,
                            static_cast<int>(a.n_ff_exp), nb_in,
                            static_cast<int>(2 * a.n_expert_used));
+    } else if (a.t_ge == 13 && a.t_ue == 13) {
+        hipLaunchKernelGGL(gemv_q5_K_dev_ptrs_kernel,
+                           dim3((static_cast<unsigned int>(a.n_ff_exp) + 31) / 32,
+                                static_cast<unsigned int>(2 * a.n_expert_used)),
+                           dim3(256), 0, stream,
+                           sc->w_gu, sc->x_gu, sc->out_gu,
+                           static_cast<int>(a.n_ff_exp), nb_in,
+                           static_cast<int>(2 * a.n_expert_used));
+    } else if (a.t_ge == 23 && a.t_ue == 23) {
+        hipLaunchKernelGGL(gemv_iq4_xs_dev_ptrs_kernel,
+                           dim3((static_cast<unsigned int>(a.n_ff_exp) + 31) / 32,
+                                static_cast<unsigned int>(2 * a.n_expert_used)),
+                           dim3(256), 0, stream,
+                           sc->w_gu, sc->x_gu, sc->out_gu,
+                           static_cast<int>(a.n_ff_exp), nb_in,
+                           static_cast<int>(2 * a.n_expert_used));
     } else {
         for (size_t i = 0; i < 2 * a.n_expert_used; ++i) {
             const uint32_t t = (i & 1) ? a.t_ue : a.t_ge;
@@ -1925,6 +2173,16 @@ void moe_gpu_layer(hipStream_t stream, const kata::MoeGpuLayerArgs & a) {
                                    static_cast<int>(a.n_ff_exp), nb_in, 1);
             } else if (t == 12) {
                 hipLaunchKernelGGL(gemv_q4_K_dev_ptrs_kernel,
+                                   dim3((static_cast<unsigned int>(a.n_ff_exp) + 31) / 32, 1), dim3(256), 0, stream,
+                                   sc->w_gu + i, sc->x_gu + i, sc->out_gu + i,
+                                   static_cast<int>(a.n_ff_exp), nb_in, 1);
+            } else if (t == 13) {
+                hipLaunchKernelGGL(gemv_q5_K_dev_ptrs_kernel,
+                                   dim3((static_cast<unsigned int>(a.n_ff_exp) + 31) / 32, 1), dim3(256), 0, stream,
+                                   sc->w_gu + i, sc->x_gu + i, sc->out_gu + i,
+                                   static_cast<int>(a.n_ff_exp), nb_in, 1);
+            } else if (t == 23) {
+                hipLaunchKernelGGL(gemv_iq4_xs_dev_ptrs_kernel,
                                    dim3((static_cast<unsigned int>(a.n_ff_exp) + 31) / 32, 1), dim3(256), 0, stream,
                                    sc->w_gu + i, sc->x_gu + i, sc->out_gu + i,
                                    static_cast<int>(a.n_ff_exp), nb_in, 1);
@@ -1965,6 +2223,22 @@ void moe_gpu_layer(hipStream_t stream, const kata::MoeGpuLayerArgs & a) {
                            sc->w_d, sc->x_d, sc->out_d,
                            static_cast<int>(a.n_embd), nb_down,
                            static_cast<int>(a.n_expert_used));
+    } else if (a.t_de == 13) {
+        hipLaunchKernelGGL(gemv_q5_K_dev_ptrs_kernel,
+                           dim3((static_cast<unsigned int>(a.n_embd) + 31) / 32,
+                                static_cast<unsigned int>(a.n_expert_used)),
+                           dim3(256), 0, stream,
+                           sc->w_d, sc->x_d, sc->out_d,
+                           static_cast<int>(a.n_embd), nb_down,
+                           static_cast<int>(a.n_expert_used));
+    } else if (a.t_de == 23) {
+        hipLaunchKernelGGL(gemv_iq4_xs_dev_ptrs_kernel,
+                           dim3((static_cast<unsigned int>(a.n_embd) + 31) / 32,
+                                static_cast<unsigned int>(a.n_expert_used)),
+                           dim3(256), 0, stream,
+                           sc->w_d, sc->x_d, sc->out_d,
+                           static_cast<int>(a.n_embd), nb_down,
+                           static_cast<int>(a.n_expert_used));
     } else if (a.t_de == kata::GGML_TYPE_GPU_Q4_K) {
         const int rpb4_d = nb_down <= 64 ? (64 / nb_down) : 1;
         const int d_blocks = (static_cast<int>(a.n_embd) + rpb4_d - 1) / rpb4_d;
@@ -1975,8 +2249,6 @@ void moe_gpu_layer(hipStream_t stream, const kata::MoeGpuLayerArgs & a) {
                            static_cast<int>(a.n_embd), nb_down,
                            static_cast<int>(a.n_expert_used));
     } else {
-        const int rpb4_d = nb_down <= 64 ? (64 / nb_down) : 1;
-        const int d_blocks = (static_cast<int>(a.n_embd) + rpb4_d - 1) / rpb4_d;
         hipLaunchKernelGGL(gemv_q4_K_dev_ptrs_kernel,
                            dim3((static_cast<unsigned int>(a.n_embd) + 31) / 32,
                                 static_cast<unsigned int>(a.n_expert_used)),
@@ -5611,6 +5883,24 @@ void gemv_q4_K_q8_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t c
                        batch, static_cast<int>(rows), nb, static_cast<int>(count));
 }
 
+void gemv_q5_K_q8_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t cols,
+                         const GemvPtrBatch16 & batch) {
+    if (count == 0 || rows == 0 || cols == 0) return;
+    const int nb = static_cast<int>(cols / kata::QK_K);
+    const dim3 grid(static_cast<unsigned int>((rows + 31) / 32), static_cast<unsigned int>(count));
+    hipLaunchKernelGGL(gemv_q5_K_ptrs_kernel, grid, dim3(256), 0, stream,
+                       batch, static_cast<int>(rows), nb, static_cast<int>(count));
+}
+
+void gemv_iq4_xs_q8_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t cols,
+                           const GemvPtrBatch16 & batch) {
+    if (count == 0 || rows == 0 || cols == 0) return;
+    const int nb = static_cast<int>(cols / kata::QK_K);
+    const dim3 grid(static_cast<unsigned int>((rows + 31) / 32), static_cast<unsigned int>(count));
+    hipLaunchKernelGGL(gemv_iq4_xs_ptrs_kernel, grid, dim3(256), 0, stream,
+                       batch, static_cast<int>(rows), nb, static_cast<int>(count));
+}
+
 void gemv_q6_K_q8_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t cols,
                          const GemvPtrBatch16 & batch) {
     if (count == 0 || rows == 0 || cols == 0) return;
@@ -5683,6 +5973,25 @@ __device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group3
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
             out[k] = dl * static_cast<float>((q[k] >> shift) & 3) - ml;
+        }
+    } else if constexpr (Type == 13) { // Q5_K
+        const auto & blk = *static_cast<const kata::block_q5_K *>(blk_ptr);
+        const float d = f16_dev(blk.d);
+        const float mn = f16_dev(blk.dmin);
+        unsigned char sc, m;
+        scale_min_dev(ib32, blk.scales, &sc, &m);
+        const float dl = d * static_cast<float>(sc);
+        const float ml = mn * static_cast<float>(m);
+        const int pair = ib32 >> 1;
+        const bool hi = (ib32 & 1) != 0;
+        const uint8_t u = static_cast<uint8_t>(1u << ib32);
+        const uint8_t * qp = blk.qs + pair * 32 + l * 8;
+        const uint8_t * hp = blk.qh + l * 8;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint8_t q4 = hi ? (qp[k] >> 4) : (qp[k] & 0x0Fu);
+            const uint8_t q5 = q4 | ((hp[k] & u) ? 16u : 0u);
+            out[k] = dl * static_cast<float>(q5) - ml;
         }
     } else if constexpr (Type == 16) { // IQ2_XXS
         const auto & blk = *static_cast<const kata::block_iq2_xxs *>(blk_ptr);
@@ -5797,6 +6106,7 @@ __device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group3
 template <int Type>
 struct BlockTypeOf;
 template <> struct BlockTypeOf<10> { using T = kata::block_q2_K; };
+template <> struct BlockTypeOf<13> { using T = kata::block_q5_K; };
 template <> struct BlockTypeOf<16> { using T = kata::block_iq2_xxs; };
 template <> struct BlockTypeOf<17> { using T = kata::block_iq2_xs; };
 template <> struct BlockTypeOf<18> { using T = kata::block_iq3_xxs; };
@@ -5839,6 +6149,123 @@ __global__ void gemv_typed_f32_kernel(size_t rows, size_t nb,
         for (int i = 0; i < 8; ++i) tot += ws[i];
         out[row] = tot;
     }
+}
+
+// 8 int8 x 8 f32 products for one Q8_0 block slice, vectorized: one 4-byte load
+// of qs (block_q8_0 is 34 bytes with 2-byte alignment, so qs+sub is only
+// guaranteed 2-byte aligned on odd blocks — memcpy, never reinterpret_cast<int*>)
+// and two 16-byte-aligned float4 loads of xp (sub is a multiple of 8 floats).
+__device__ inline float q8_dot8(const int8_t * qs, const float * xp) {
+    uint32_t q0, q1;
+    __builtin_memcpy(&q0, qs, 4);
+    __builtin_memcpy(&q1, qs + 4, 4);
+    const float4 x0 = *reinterpret_cast<const float4 *>(xp);
+    const float4 x1 = *reinterpret_cast<const float4 *>(xp + 4);
+    float s = static_cast<float>(static_cast<int8_t>(q0 & 0xffu)) * x0.x;
+    s = fmaf(static_cast<float>(static_cast<int8_t>((q0 >> 8) & 0xffu)), x0.y, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>((q0 >> 16) & 0xffu)), x0.z, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>((q0 >> 24) & 0xffu)), x0.w, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>(q1 & 0xffu)), x1.x, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>((q1 >> 8) & 0xffu)), x1.y, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>((q1 >> 16) & 0xffu)), x1.z, s);
+    s = fmaf(static_cast<float>(static_cast<int8_t>((q1 >> 24) & 0xffu)), x1.w, s);
+    return s;
+}
+
+// Large-row Q8_0 GEMV: 4 rows per block (4 wave32, 128 threads, one row per wave).
+// (rows+3)/4 blocks saturate all 84 CUs on hc_up 8192x256 / attn 12288x2048 /
+// lm_head 248320x2048 without the register pressure of 8 waves per block.
+__global__ void gemv_q8_0_f32_kernel(size_t rows, size_t nb,
+                                     float * __restrict__ out,
+                                     const kata::block_q8_0 * __restrict__ w,
+                                     const float * __restrict__ x) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t row = static_cast<size_t>(blockIdx.x) * 4 + wave;
+    if (row >= rows) return;
+    const kata::block_q8_0 * wr = w + row * nb;
+    const int blk_off = lane >> 2;
+    const int sub = (lane & 3) * 8;
+    float acc = 0.0f;
+    for (size_t b = blk_off; b < nb; b += 8) {
+        const kata::block_q8_0 & blk = wr[b];
+        acc += f16_dev(blk.d) * q8_dot8(blk.qs + sub, x + b * 32 + sub);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffull, acc, off, 32);
+    if (lane == 0) out[row] = acc;
+}
+
+// Small-row Q8_0 GEMV decode shapes (hc_down 260x8192, shexp 512x2048, ssm_beta
+// 64x2048): one row per block, 256 threads (8 wave32 splitting nb) with a tiny
+// shared-mem wave reduction. (rows+7)/8 with 8 waves/block left only 33-64
+// blocks on 84 CUs; 1 row per block launches rows blocks and keeps them busy.
+__global__ void gemv_q8_0_f32_rows1_kernel(size_t nb,
+                                           float * __restrict__ out,
+                                           const kata::block_q8_0 * __restrict__ w,
+                                           const float * __restrict__ x) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t row = blockIdx.x;
+    const kata::block_q8_0 * wr = w + row * nb;
+    const int blk_off = wave * 8 + (lane >> 2);
+    const int sub = (lane & 3) * 8;
+    float acc = 0.0f;
+    for (size_t b = blk_off; b < nb; b += 64) {
+        const kata::block_q8_0 & blk = wr[b];
+        acc += f16_dev(blk.d) * q8_dot8(blk.qs + sub, x + b * 32 + sub);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffull, acc, off, 32);
+    __shared__ float ws[8];
+    if (lane == 0) ws[wave] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += ws[i];
+        out[row] = tot;
+    }
+}
+
+template <typename OutT>
+__global__ void dequant_q8_0_kernel(const kata::block_q8_0 * __restrict__ w,
+                                    OutT * __restrict__ out,
+                                    size_t n_blocks) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t b = idx >> 5;
+    if (b >= n_blocks) return;
+    const kata::block_q8_0 & blk = w[b];
+    const float v = f16_dev(blk.d) * static_cast<float>(blk.qs[idx & 31]);
+    out[idx] = static_cast<OutT>(v);
+}
+
+__global__ void gemm_q8_0_f32_kernel(size_t m, size_t rows, size_t nb,
+                                     float * __restrict__ out,
+                                     const kata::block_q8_0 * __restrict__ w,
+                                     const float * __restrict__ x) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t row = static_cast<size_t>(blockIdx.x) * 8 + wave;
+    const size_t tok = blockIdx.y;
+    if (row >= rows || tok >= m) return;
+    const kata::block_q8_0 * wr = w + row * nb;
+    const float * xt = x + tok * nb * 32;
+    const int blk_off = lane >> 2;
+    const int sub = (lane & 3) * 8;
+    float acc = 0.0f;
+    for (size_t b = blk_off; b < nb; b += 8) {
+        const kata::block_q8_0 & blk = wr[b];
+        const float d = f16_dev(blk.d);
+        const int8_t * qs = blk.qs + sub;
+        const float * xp = xt + b * 32 + sub;
+        float s = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) s += static_cast<float>(qs[k]) * xp[k];
+        acc += d * s;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffull, acc, off, 32);
+    if (lane == 0) out[tok * rows + row] = acc;
 }
 
 __global__ void gemv_bf16_f32_kernel(size_t rows, size_t cols,
@@ -5971,6 +6398,19 @@ __global__ void gemm_bf16_f32_kernel(size_t m, size_t rows, size_t cols,
 void gemv_typed_f32(hipStream_t stream, uint32_t ggml_type, size_t rows, size_t cols,
                     float * out, const void * w, const float * x) {
     if (rows == 0 || cols == 0) return;
+    if (ggml_type == 8) {
+        const size_t nb = cols / 32;
+        if (rows <= 512 && nb >= 64) {
+            hipLaunchKernelGGL(gemv_q8_0_f32_rows1_kernel, dim3(static_cast<unsigned int>(rows)),
+                               dim3(256), 0, stream, nb, out,
+                               static_cast<const kata::block_q8_0 *>(w), x);
+        } else {
+            hipLaunchKernelGGL(gemv_q8_0_f32_kernel, dim3(static_cast<unsigned int>((rows + 3) / 4)),
+                               dim3(128), 0, stream, rows, nb, out,
+                               static_cast<const kata::block_q8_0 *>(w), x);
+        }
+        return;
+    }
     if (ggml_type == 30) {
         hipLaunchKernelGGL(gemv_bf16_f32_kernel, dim3(static_cast<unsigned int>(rows)),
                            dim3(256), 0, stream, rows, cols, out, static_cast<const uint16_t *>(w), x);
@@ -5984,6 +6424,7 @@ void gemv_typed_f32(hipStream_t stream, uint32_t ggml_type, size_t rows, size_t 
     };
     switch (ggml_type) {
         case 10: launch(std::integral_constant<int, 10>{}); break;
+        case 13: launch(std::integral_constant<int, 13>{}); break;
         case 16: launch(std::integral_constant<int, 16>{}); break;
         case 17: launch(std::integral_constant<int, 17>{}); break;
         case 18: launch(std::integral_constant<int, 18>{}); break;
@@ -6000,6 +6441,12 @@ void dequant_typed_f16(hipStream_t stream, uint32_t ggml_type, const void * w,
     const size_t n = rows * cols;
     if (n == 0) return;
     auto * dst = static_cast<_Float16 *>(out_f16);
+    if (ggml_type == 8) {
+        const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
+        hipLaunchKernelGGL((dequant_q8_0_kernel<_Float16>), dim3(blocks), dim3(256), 0, stream,
+                           static_cast<const kata::block_q8_0 *>(w), dst, n / 32);
+        return;
+    }
     if (ggml_type == 30) {
         const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
         hipLaunchKernelGGL((dequant_bf16_kernel<_Float16>), dim3(blocks), dim3(256), 0, stream,
@@ -6014,6 +6461,7 @@ void dequant_typed_f16(hipStream_t stream, uint32_t ggml_type, const void * w,
     };
     switch (ggml_type) {
         case 10: launch(std::integral_constant<int, 10>{}); break;
+        case 13: launch(std::integral_constant<int, 13>{}); break;
         case 16: launch(std::integral_constant<int, 16>{}); break;
         case 17: launch(std::integral_constant<int, 17>{}); break;
         case 18: launch(std::integral_constant<int, 18>{}); break;
@@ -6028,6 +6476,12 @@ void dequant_typed_f16(hipStream_t stream, uint32_t ggml_type, const void * w,
 void dequant_typed_f32(hipStream_t stream, uint32_t ggml_type, const void * w,
                        float * out_f32, size_t n) {
     if (n == 0) return;
+    if (ggml_type == 8) {
+        const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
+        hipLaunchKernelGGL((dequant_q8_0_kernel<float>), dim3(blocks), dim3(256), 0, stream,
+                           static_cast<const kata::block_q8_0 *>(w), out_f32, n / 32);
+        return;
+    }
     if (ggml_type == 30) {
         const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
         hipLaunchKernelGGL((dequant_bf16_kernel<float>), dim3(blocks), dim3(256), 0, stream,
@@ -6042,6 +6496,7 @@ void dequant_typed_f32(hipStream_t stream, uint32_t ggml_type, const void * w,
     };
     switch (ggml_type) {
         case 10: launch(std::integral_constant<int, 10>{}); break;
+        case 13: launch(std::integral_constant<int, 13>{}); break;
         case 16: launch(std::integral_constant<int, 16>{}); break;
         case 17: launch(std::integral_constant<int, 17>{}); break;
         case 18: launch(std::integral_constant<int, 18>{}); break;
@@ -6055,6 +6510,13 @@ void dequant_typed_f32(hipStream_t stream, uint32_t ggml_type, const void * w,
 
 void gemm_typed_f32(hipStream_t stream, uint32_t ggml_type, const kata::GemmArgs & a) {
     if (a.m == 0 || a.rows == 0 || a.cols == 0) return;
+    if (ggml_type == 8) {
+        const dim3 g8(static_cast<unsigned int>((a.rows + 7) / 8), static_cast<unsigned int>(a.m));
+        hipLaunchKernelGGL(gemm_q8_0_f32_kernel, g8, dim3(256), 0, stream,
+                           a.m, a.rows, a.cols / 32, a.out,
+                           static_cast<const kata::block_q8_0 *>(a.w), static_cast<const float *>(a.x));
+        return;
+    }
     const dim3 grid(static_cast<unsigned int>(a.rows), static_cast<unsigned int>(a.m));
     if (ggml_type == 30) {
         hipLaunchKernelGGL(gemm_bf16_f32_kernel, grid, dim3(256), 0, stream,
@@ -6070,6 +6532,7 @@ void gemm_typed_f32(hipStream_t stream, uint32_t ggml_type, const kata::GemmArgs
     };
     switch (ggml_type) {
         case 10: launch(std::integral_constant<int, 10>{}); break;
+        case 13: launch(std::integral_constant<int, 13>{}); break;
         case 16: launch(std::integral_constant<int, 16>{}); break;
         case 17: launch(std::integral_constant<int, 17>{}); break;
         case 18: launch(std::integral_constant<int, 18>{}); break;
@@ -6294,7 +6757,8 @@ __global__ void gdn_delta_kernel(const float * __restrict__ qkv_conv,
 __global__ void gdn_norm_gated_kernel(float * __restrict__ out,
                                       const float * __restrict__ z,
                                       const float * __restrict__ w,
-                                      size_t n_vecs, size_t head_dim, float eps) {
+                                      size_t n_vecs, size_t head_dim, float eps,
+                                      bool sigmoid_z) {
     const size_t v = blockIdx.x;
     if (v >= n_vecs) return;
     const size_t tid = threadIdx.x;
@@ -6315,8 +6779,55 @@ __global__ void gdn_norm_gated_kernel(float * __restrict__ out,
     const float inv = rsqrtf(sdata[0] / static_cast<float>(head_dim) + eps);
     for (size_t i = tid; i < head_dim; i += blockDim.x) {
         const float zv_i = zv[i];
-        const float silu_z = zv_i / (1.0f + expf(-zv_i));
-        ov[i] = ov[i] * inv * w[i] * silu_z;
+        const float sig = 1.0f / (1.0f + expf(-zv_i));
+        const float gate = sigmoid_z ? sig : (zv_i * sig);
+        ov[i] = ov[i] * inv * w[i] * gate;
+    }
+}
+
+__global__ void hc_silu_scale_kernel(float * __restrict__ lo, size_t n_lo, float scale) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n_lo) {
+        const float v = lo[i] * scale;
+        lo[i] = v / (1.0f + expf(-v));
+    }
+}
+
+__global__ void hc_gate_mix_kernel(const float * __restrict__ xn,
+                                   const float * __restrict__ gate,
+                                   float * __restrict__ out,
+                                   size_t n_embd, size_t n_streams, float scale) {
+    const size_t d = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (d >= n_embd) return;
+    float s = 0.0f;
+    for (size_t h = 0; h < n_streams; ++h) {
+        const size_t idx = h * n_embd + d;
+        const float g = 1.0f / (1.0f + expf(-gate[idx]));
+        s += xn[idx] * g;
+    }
+    out[d] = s * scale;
+}
+
+__global__ void hc_combine_kernel(float * __restrict__ hc_x,
+                                  const float * __restrict__ block_out,
+                                  const float * __restrict__ inject,
+                                  size_t n_embd, size_t n_streams, float scale) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n_streams * n_embd) return;
+    const size_t h = idx / n_embd;
+    const size_t d = idx - h * n_embd;
+    const float w = 2.0f / (1.0f + expf(-inject[h] * scale));
+    hc_x[idx] += w * block_out[d];
+}
+
+__global__ void add_sigmoid_scaled_kernel(float * __restrict__ dst,
+                                          const float * __restrict__ src,
+                                          const float * __restrict__ d_logit,
+                                          size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float g = 1.0f / (1.0f + expf(-(*d_logit)));
+        dst[i] += g * src[i];
     }
 }
 
@@ -6624,7 +7135,8 @@ void gdn_conv_silu(hipStream_t stream, const float * qkv, float * conv_hist, con
 void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, const float * beta,
                const float * dt_bias, const float * ssm_a, const float * z,
                const float * ssm_norm, float * state, float * out,
-               size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps) {
+               size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps,
+               bool sigmoid_z) {
     if (m == 0 || n_v_heads == 0 || head_dim == 0) return;
     const size_t conv_dim = 2 * n_k_heads * head_dim + n_v_heads * head_dim;
     hipLaunchKernelGGL(gdn_l2_norm_qk_kernel,
@@ -6681,7 +7193,35 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
     hipLaunchKernelGGL(gdn_norm_gated_kernel,
                        dim3(static_cast<unsigned int>(m * n_v_heads)),
                        dim3(128), 0, stream,
-                       out, z, ssm_norm, m * n_v_heads, head_dim, eps);
+                       out, z, ssm_norm, m * n_v_heads, head_dim, eps, sigmoid_z);
+}
+
+void hc_silu_scale(hipStream_t stream, float * lo, size_t n_lo, float scale) {
+    if (n_lo == 0) return;
+    hipLaunchKernelGGL(hc_silu_scale_kernel, dim3(static_cast<unsigned int>((n_lo + 255) / 256)),
+                       dim3(256), 0, stream, lo, n_lo, scale);
+}
+
+void hc_gate_mix(hipStream_t stream, const float * xn, const float * gate,
+                 float * out, size_t n_embd, size_t n_streams, float scale) {
+    if (n_embd == 0) return;
+    hipLaunchKernelGGL(hc_gate_mix_kernel, dim3(static_cast<unsigned int>((n_embd + 255) / 256)),
+                       dim3(256), 0, stream, xn, gate, out, n_embd, n_streams, scale);
+}
+
+void hc_combine(hipStream_t stream, float * hc_x, const float * block_out,
+                const float * inject, size_t n_embd, size_t n_streams, float scale) {
+    const size_t tot = n_streams * n_embd;
+    if (tot == 0) return;
+    hipLaunchKernelGGL(hc_combine_kernel, dim3(static_cast<unsigned int>((tot + 255) / 256)),
+                       dim3(256), 0, stream, hc_x, block_out, inject, n_embd, n_streams, scale);
+}
+
+void add_sigmoid_scaled(hipStream_t stream, float * dst, const float * src,
+                        const float * d_logit, size_t n) {
+    if (n == 0) return;
+    hipLaunchKernelGGL(add_sigmoid_scaled_kernel, dim3(static_cast<unsigned int>((n + 255) / 256)),
+                       dim3(256), 0, stream, dst, src, d_logit, n);
 }
 
 } // namespace kata::hip_kernels

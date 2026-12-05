@@ -72,7 +72,15 @@ public:
     void synchronize() const override {}
 
     void rms_norm(const RmsNormArgs & a) const override {
-        kata::rms_norm(a.rows, a.cols, a.out, a.x, a.w, a.eps);
+        if (a.w_stride == 0) {
+            kata::rms_norm(a.rows, a.cols, a.out, a.x, a.w, a.eps);
+            return;
+        }
+        // Grouped per-row gamma: row r uses w + r * w_stride.
+        for (size_t r = 0; r < a.rows; ++r) {
+            kata::rms_norm(1, a.cols, a.out + r * a.cols, a.x + r * a.cols,
+                           a.w + r * a.w_stride, a.eps);
+        }
     }
 
     void rope(const RopeArgs & a) const override {

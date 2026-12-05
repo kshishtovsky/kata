@@ -562,6 +562,60 @@ struct TypedCase {
 
 } // namespace
 
+namespace {
+std::vector<kata::block_q5_K> random_q5_K(size_t nblocks, std::mt19937 & g) {
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::vector<kata::block_q5_K> out(nblocks);
+    for (auto & b : out) {
+        b.d = kata::f32_to_f16(0.001f + 0.01f * (byte(g) / 255.0f));
+        b.dmin = kata::f32_to_f16(0.001f + 0.01f * (byte(g) / 255.0f));
+        for (int i = 0; i < 12; ++i) b.scales[i] = (uint8_t)byte(g);
+        for (auto & v : b.qh) v = (uint8_t)byte(g);
+        for (auto & v : b.qs) v = (uint8_t)byte(g);
+    }
+    return out;
+}
+} // namespace
+
+TEST(GemvK5, Avx2MatchesRef) {
+    if (kata::cpu_isa() == kata::Isa::Scalar) GTEST_SKIP() << "no AVX2 on this host";
+    std::mt19937 g(31);
+    const size_t cols = 5 * kata::QK_K, rows = 7;
+    auto w = random_q5_K(rows * 5, g);
+    auto x = random_q8_K(5, cols, g);
+    std::vector<float> want(rows), got(rows);
+    kata::gemv_q5_K_q8_K(rows, cols, got.data(), w.data(), x.data());
+    for (size_t r = 0; r < rows; ++r) want[r] = kata::vec_dot_q5_K_q8_K_ref(cols, w.data() + r * 5, x.data());
+    for (size_t r = 0; r < rows; ++r)
+        EXPECT_NEAR(got[r], want[r], 1e-4 * std::max(1.0, double(std::fabs(want[r])))) << "row " << r;
+}
+
+TEST(GemvK5, AllQhBitsAndEdgeValues) {
+    // Every qh bit set and extreme nibbles/scales: a wrong high-bit extraction
+    // (shifted across a byte boundary or applied to the wrong sub-block) shows
+    // up as a large relative error here.
+    if (kata::cpu_isa() == kata::Isa::Scalar) GTEST_SKIP() << "no AVX2 on this host";
+    std::mt19937 g(37);
+    const size_t cols = 3 * kata::QK_K, nb = 3;
+    auto w = random_q5_K(2 * nb, g);
+    for (auto & b : w) {
+        for (auto & v : b.qh) v = 0xFF;
+        for (auto & v : b.qs) v = 0xFF;              // both nibbles at max: 31
+        for (int i = 0; i < 12; ++i) b.scales[i] = 0x3F;  // max 6-bit scale
+    }
+    auto x = random_q8_K(nb, cols, g);
+    float want = 0.0f, got = 0.0f;
+    want = kata::vec_dot_q5_K_q8_K_ref(cols, w.data(), x.data());
+    kata::gemv_q5_K_q8_K(1, cols, &got, w.data(), x.data());
+    EXPECT_GT(std::fabs(want), 1.0f);
+    EXPECT_NEAR(got, want, 1e-4 * std::fabs(want));
+    // And a zero-qh control: clearing every high bit must not change the AVX2 result.
+    for (auto & b : w) for (auto & v : b.qh) v = 0x00;
+    want = kata::vec_dot_q5_K_q8_K_ref(cols, w.data(), x.data());
+    kata::gemv_q5_K_q8_K(1, cols, &got, w.data(), x.data());
+    EXPECT_NEAR(got, want, 1e-4 * std::max(1.0f, std::fabs(want)));
+}
+
 TEST(GemvTyped, ParityAgainstFp64OracleSingleAndMultiThread) {
     const uint32_t types[] = {0, 1, 30, 8, 13, 20, 23, 10};
     const size_t cols = 2 * QK_K;  // 512: multiple of QK and QK_K
@@ -867,5 +921,38 @@ TEST(GemvTyped, TypedDirectKernelsMatchTheirDequantOracle) {
             for (size_t c = 0; c < cols; ++c) want += (double)deq[r * cols + c] * (double)xf[c];
             EXPECT_NEAR(got16[r], want, 1e-5 * std::fabs(want) + 1e-4) << "f16 row " << r;
         }
+    }
+}
+
+TEST(GemvBf16, StreamingKernelHandlesTailsAndExactValues) {
+    // Zero-alloc AVX2 bf16 path: bf16->f32 widening is exact, so this pins the
+    // 32-wide unrolled loop plus scalar tail against a float-accumulated
+    // reference, including cols not a multiple of 32.
+    if (kata::cpu_isa() == kata::Isa::Scalar) GTEST_SKIP() << "no AVX2 on this host";
+    std::mt19937 g(91);
+    std::uniform_real_distribution<float> uf(-2.0f, 2.0f);
+    for (size_t cols : {30u, 33u, 64u, 257u}) {
+        const size_t rows = 3;
+        std::vector<uint16_t> wb(rows * cols);
+        for (auto & v : wb) {
+            const float f = uf(g);
+            uint32_t bits;
+            std::memcpy(&bits, &f, 4);
+            v = (uint16_t)(bits >> 16);
+        }
+        std::vector<float> xf(cols);
+        for (auto & v : xf) v = uf(g);
+        std::vector<float> got(rows), want(rows, 0.0f);
+        kata::gemv_bf16_f32(rows, cols, got.data(), wb.data(), xf.data());
+        for (size_t r = 0; r < rows; ++r)
+            for (size_t c = 0; c < cols; ++c) {
+                uint32_t bits = (uint32_t)wb[r * cols + c] << 16;
+                float wv;
+                std::memcpy(&wv, &bits, 4);
+                want[r] += wv * xf[c];
+            }
+        for (size_t r = 0; r < rows; ++r)
+            EXPECT_NEAR(got[r], want[r], 1e-5f * std::fabs(want[r]) + 1e-4f)
+                << "cols " << cols << " row " << r;
     }
 }

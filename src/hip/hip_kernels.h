@@ -8,7 +8,7 @@
 namespace kata::hip_kernels {
 
 void rms_norm(hipStream_t stream, const float * x, const float * w, float * out,
-              size_t rows, size_t cols, float eps);
+              size_t rows, size_t cols, float eps, size_t w_stride = 0);
 
 void precompute_rope_table(hipStream_t stream, float * cos_t, float * sin_t,
                            size_t n_ctx, size_t head_dim, float theta_base);
@@ -99,7 +99,15 @@ void gdn_conv_silu(hipStream_t stream, const float * qkv, float * conv_hist, con
 void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, const float * beta,
                const float * dt_bias, const float * ssm_a, const float * z,
                const float * ssm_norm, float * state, float * out,
-               size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps);
+               size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps,
+               bool sigmoid_z = false);
+void hc_silu_scale(hipStream_t stream, float * lo, size_t n_lo, float scale);
+void hc_gate_mix(hipStream_t stream, const float * xn, const float * gate,
+                 float * out, size_t n_embd, size_t n_streams, float scale);
+void hc_combine(hipStream_t stream, float * hc_x, const float * block_out,
+                const float * inject, size_t n_embd, size_t n_streams, float scale);
+void add_sigmoid_scaled(hipStream_t stream, float * dst, const float * src,
+                        const float * d_logit, size_t n);
 void silu_mul_strided(hipStream_t stream, const float * gu, float * out, size_t m, size_t n_ff);
 void moe_prefill_route(hipStream_t stream, const kata::MoePrefillRouteArgs & a);
 void moe_prefill_gemm(hipStream_t stream, const kata::MoePrefillGemmArgs & a);
@@ -125,6 +133,12 @@ struct GemvPtrBatch16 {
 
 void gemv_q4_K_q8_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t cols,
                          const GemvPtrBatch16 & batch);
+
+void gemv_q5_K_q8_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t cols,
+                         const GemvPtrBatch16 & batch);
+
+void gemv_iq4_xs_q8_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t cols,
+                           const GemvPtrBatch16 & batch);
 
 void gemv_q6_K_q8_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t cols,
                          const GemvPtrBatch16 & batch);

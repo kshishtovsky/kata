@@ -489,6 +489,79 @@ void gemv_q6_K_q8_K_avx2_impl(size_t rows, size_t cols, float * out, const block
     }
 }
 
+// q5_K = q4_K's integer-dot scheme plus one high bit per value from qh[32]:
+// bit (2*j) of qh[l] raises the low-nibble value, bit (2*j+1) the high-nibble
+// one. 5-bit unsigned (0..31) * signed q8 fits int16 in maddubs (max pair
+// 2*31*128 = 7936) and scale(6-bit) * that fits int32 in madd — no overflow.
+__attribute__((target("avx2,f16c,fma")))
+void gemv_q5_K_q8_K_avx2_impl(size_t rows, size_t cols, float * out, const block_q5_K * w, const block_q8_K * x) {
+    const size_t nb = cols / QK_K;
+    const __m256i m4 = _mm256_set1_epi8(0x0f);
+    const __m256i m1 = _mm256_set1_epi8(0x01);
+    const __m128i m2 = _mm_set1_epi16(2);
+
+    for (size_t r = 0; r < rows; ++r) {
+        const block_q5_K * wr = w + r * nb;
+        __m256 acc = _mm256_setzero_ps();
+        __m128 acc_m = _mm_setzero_ps();
+
+        for (size_t b = 0; b < nb; ++b) {
+            if (b + 2 < nb) _mm_prefetch(reinterpret_cast<const char *>(wr + b + 2), _MM_HINT_T0);
+            const float d = x[b].d * f16_fast(wr[b].d);
+            const float dmin = -x[b].d * f16_fast(wr[b].dmin);
+
+            uint32_t utmp[4];
+            unpack_k_scales(wr[b].scales, utmp);
+            const __m128i utmps = _mm_set_epi32((int)utmp[3], (int)utmp[2], (int)utmp[1], (int)utmp[0]);
+            const __m128i sc128 = _mm_cvtepu8_epi16(utmps);
+            const __m256i scales = _mm256_set_m128i(sc128, sc128);
+            const __m128i mins = _mm_cvtepu8_epi16(_mm_unpackhi_epi64(utmps, utmps));
+
+            const __m128i q8s = _mm_hadd_epi16(_mm_loadu_si128((const __m128i *)&x[b].bsums[0]),
+                                              _mm_loadu_si128((const __m128i *)&x[b].bsums[8]));
+            const __m128i prod = _mm_madd_epi16(mins, q8s);
+            acc_m = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m);
+
+            const __m256i * q5 = (const __m256i *)wr[b].qs;
+            const __m256i * q8 = (const __m256i *)x[b].qs;
+            __m256i qhbits = _mm256_loadu_si256((const __m256i *)wr[b].qh);
+            __m256i sumi = _mm256_setzero_si256();
+            __m128i shuffle = _mm_set1_epi16(0x0100);
+
+            for (int j = 0; j < QK_K / 64; ++j) {
+                // srli_epi16 crosses byte boundaries, so mask 0x01 AFTER the
+                // shift, then raise bit 4 of the nibble value.
+                const __m256i hl = _mm256_slli_epi16(_mm256_and_si256(qhbits, m1), 4);
+                const __m256i hh = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhbits, 1), m1), 4);
+                qhbits = _mm256_srli_epi16(qhbits, 2);
+
+                const __m256i q5bits = _mm256_loadu_si256(q5 + j);
+                const __m256i q5l = _mm256_or_si256(_mm256_and_si256(q5bits, m4), hl);
+                const __m256i q5h = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4), hh);
+
+                const __m256i scale_l = _mm256_shuffle_epi8(scales, _mm256_set_m128i(shuffle, shuffle));
+                shuffle = _mm_add_epi16(shuffle, m2);
+                const __m256i scale_h = _mm256_shuffle_epi8(scales, _mm256_set_m128i(shuffle, shuffle));
+                shuffle = _mm_add_epi16(shuffle, m2);
+
+                __m256i p = _mm256_maddubs_epi16(q5l, _mm256_loadu_si256(q8 + 2 * j));
+                p = _mm256_madd_epi16(scale_l, p);
+                sumi = _mm256_add_epi32(sumi, p);
+
+                p = _mm256_maddubs_epi16(q5h, _mm256_loadu_si256(q8 + 2 * j + 1));
+                p = _mm256_madd_epi16(scale_h, p);
+                sumi = _mm256_add_epi32(sumi, p);
+            }
+
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
+        }
+
+        acc_m = _mm_add_ps(acc_m, _mm_movehl_ps(acc_m, acc_m));
+        acc_m = _mm_add_ss(acc_m, _mm_movehdup_ps(acc_m));
+        out[r] = hsum_avx2(acc) + _mm_cvtss_f32(acc_m);
+    }
+}
+
 } // namespace
 
 void gemv_q4_K_q8_K_avx2(size_t rows, size_t cols, float * out, const block_q4_K * w, const block_q8_K * x) {
@@ -721,6 +794,12 @@ float vec_dot_q5_K_q8_K_ref(size_t n, const block_q5_K * x, const block_q8_K * y
 }
 
 void gemv_q5_K_q8_K(size_t rows, size_t cols, float * out, const block_q5_K * w, const block_q8_K * x) {
+#if defined(__x86_64__) || defined(__i386__)
+    if (cpu_isa() >= Isa::Avx2) {
+        gemv_q5_K_q8_K_avx2_impl(rows, cols, out, w, x);
+        return;
+    }
+#endif
     const size_t nb = cols / QK_K;
     for (size_t r = 0; r < rows; ++r) out[r] = vec_dot_q5_K_q8_K_ref(cols, w + r * nb, x);
 }
@@ -808,6 +887,38 @@ void gemv_floatwords_f32(size_t rows, size_t cols, float * out, const uint16_t *
     gemv_f32(rows, cols, out, ws.data(), x);
 }
 
+// bf16 rows streamed straight into FMA: widen 8 uint16 -> int32, shift left 16
+// (bf16 is the top half of f32), reinterpret, FMA. No temporary weight buffer —
+// the old dequantise-then-gemv_f32 path allocated rows*cols floats per call.
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("avx2,f16c,fma")))
+void gemv_bf16_f32_avx2_impl(size_t rows, size_t cols, float * out, const uint16_t * w, const float * x) {
+    for (size_t r = 0; r < rows; ++r) {
+        const uint16_t * wr = w + r * cols;
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        size_t c = 0;
+        for (; c + 32 <= cols; c += 32) {
+            a0 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_slli_epi32(
+                     _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(wr + c + 0))), 16)),
+                 _mm256_loadu_ps(x + c + 0), a0);
+            a1 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_slli_epi32(
+                     _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(wr + c + 8))), 16)),
+                 _mm256_loadu_ps(x + c + 8), a1);
+            a2 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_slli_epi32(
+                     _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(wr + c + 16))), 16)),
+                 _mm256_loadu_ps(x + c + 16), a2);
+            a3 = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_slli_epi32(
+                     _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(wr + c + 24))), 16)),
+                 _mm256_loadu_ps(x + c + 24), a3);
+        }
+        float sum = hsum_avx2(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+        for (; c < cols; ++c) sum += bf16_bits_to_f32(wr[c]) * x[c];
+        out[r] = sum;
+    }
+}
+#endif
+
 // Byte stride of one row for the dequant-fallback types (all QK_K blocks).
 size_t fallback_row_bytes(uint32_t type, size_t cols) {
     const size_t nb = cols / QK_K;
@@ -825,6 +936,12 @@ size_t fallback_row_bytes(uint32_t type, size_t cols) {
 } // namespace
 
 void gemv_bf16_f32(size_t rows, size_t cols, float * out, const uint16_t * w, const float * x) {
+#if defined(__x86_64__) || defined(__i386__)
+    if (cpu_isa() >= Isa::Avx2) {
+        gemv_bf16_f32_avx2_impl(rows, cols, out, w, x);
+        return;
+    }
+#endif
     gemv_floatwords_f32(rows, cols, out, w, x, true);
 }
 
@@ -862,17 +979,21 @@ void gemv_typed_mt(uint32_t ggml_type, size_t rows, size_t cols, float * out, co
             });
             return;
         }
-        case 1: case 30: {  // F16 / BF16
+        case 30: {  // BF16: streaming AVX2 kernel, no per-call weight buffer
             const uint16_t * wh = static_cast<const uint16_t *>(w);
-            const bool bf = ggml_type == 30;
+            pool.run([&](unsigned t) {
+                const size_t lo = (size_t)t * chunk, hi = std::min(lo + chunk, rows);
+                if (lo < hi) gemv_bf16_f32(hi - lo, cols, out + lo, wh + lo * cols, x_f32);
+            });
+            return;
+        }
+        case 1: {  // F16
+            const uint16_t * wh = static_cast<const uint16_t *>(w);
             pool.run([&](unsigned t) {
                 const size_t lo = (size_t)t * chunk, hi = std::min(lo + chunk, rows);
                 if (lo >= hi) return;
                 std::vector<float> ws((hi - lo) * cols);
-                for (size_t i = 0; i < ws.size(); ++i) {
-                    const uint16_t h = wh[lo * cols + i];
-                    ws[i] = bf ? bf16_bits_to_f32(h) : f16_to_f32(h);
-                }
+                for (size_t i = 0; i < ws.size(); ++i) ws[i] = f16_to_f32(wh[lo * cols + i]);
                 gemv_f32(hi - lo, cols, out + lo, ws.data(), x_f32);
             });
             return;

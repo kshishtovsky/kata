@@ -22,6 +22,11 @@ struct RmsNormArgs {
     size_t rows;
     size_t cols;
     float eps;
+    // 0 (default) = one shared gamma w[0..cols) for every row, as before.
+    // Non-zero = grouped norm: row r uses w + r * w_stride (e.g. w_stride == cols
+    // turns one call over [HC_STREAMS, n_embd] x into what used to be HC_STREAMS
+    // separate rms_norm launches in gpu_hc_mix).
+    size_t w_stride = 0;
 };
 
 // Rotary position embedding applied in place to one token's head vectors.
@@ -325,7 +330,14 @@ public:
                            const float * dt_bias, const float * ssm_a, const float * z,
                            const float * ssm_norm, float * state, float * out,
                            size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim,
-                           float eps) const {}
+                           float eps, bool sigmoid_z = false) const {}
+    virtual void hc_silu_scale(float * lo, size_t n_lo, float scale) const {}
+    virtual void hc_gate_mix(const float * xn, const float * gate, float * out,
+                             size_t n_embd, size_t n_streams, float scale) const {}
+    virtual void hc_combine(float * hc_x, const float * block_out, const float * inject,
+                            size_t n_embd, size_t n_streams, float scale) const {}
+    virtual void add_sigmoid_scaled(float * dst, const float * src,
+                                    const float * d_logit, size_t n) const {}
     virtual void silu_mul_strided(const float * gu, float * out, size_t m, size_t n_ff) const {}
     virtual void vec_add(const VecAddArgs &) const = 0;
     virtual void quantize_q8_K(const float * src, void * dst_q8_K, size_t cols) const = 0;
@@ -340,6 +352,8 @@ public:
     virtual void gemv_q4_K_q8_K(const GemvArgs &) const = 0;
     virtual void gemv_q6_K_q8_K(const GemvArgs &) const = 0;
     virtual void gemv_q4_K_q8_K_ptrs(const GemvPtrsArgs &) const = 0;
+    virtual void gemv_q5_K_q8_K_ptrs(const GemvPtrsArgs &) const {}
+    virtual void gemv_iq4_xs_q8_K_ptrs(const GemvPtrsArgs &) const {}
     virtual void gemv_q6_K_q8_K_ptrs(const GemvPtrsArgs &) const = 0;
     virtual void gemv_gpu_q4_K_ptrs(const GemvPtrsArgs &) const {}
     virtual void gemv_gpu_q6_K_ptrs(const GemvPtrsArgs &) const {}

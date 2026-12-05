@@ -802,4 +802,90 @@ TEST(HipKernels, ChunkedGdnPrefillMatchesSerialRef) {
     RecordProperty("max_abs_state_diff", max_state);
 }
 
+// Closes the small-rows occupancy bug in gemv_q8_0_f32: (rows+7)/8 blocks with
+// 8 waves each left 33-64 blocks on 84 CUs for hc_down 260x8192 / shexp
+// 512x2048, and the scalar qs loads were replaced by 4-byte memcpy loads +
+// float4 x loads. Regression-pins both launch shapes (rows<=512&&nb>=64 ->
+// rows1 kernel; rows>512 -> 4-rows-per-block kernel) against the CPU oracle.
+TEST(HipKernels, GemvQ8_0SmallAndLargeRowShapesMatchCpu) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+
+    const struct { size_t rows, cols; } shapes[] = {
+        {260, 8192},   // hc_down: small rows, wide cols (rows1 kernel, nb=256)
+        {64, 2048},    // ssm_beta: tiny rows (rows1 kernel)
+        {1024, 2048},  // large rows (4-rows-per-block kernel)
+    };
+    for (const auto & sh : shapes) {
+        const size_t nb = sh.cols / 32;
+        std::vector<kata::block_q8_0> w(sh.rows * nb);
+        std::vector<float> wf(sh.rows * sh.cols);
+        for (size_t r = 0; r < sh.rows; ++r) {
+            std::vector<float> row(sh.cols);
+            for (float & v : row) v = fdist(rng);
+            kata::quantize_row_q8_0(row.data(), w.data() + r * nb, sh.cols);
+            kata::dequantize_row_q8_0(w.data() + r * nb, wf.data() + r * sh.cols, sh.cols);
+        }
+        std::vector<float> xf(sh.cols);
+        for (float & v : xf) v = fdist(rng);
+
+        std::vector<float> want(sh.rows), got(sh.rows);
+        kata::gemv_q8_0_f32_ref(sh.rows, sh.cols, want.data(), w.data(), xf.data());
+
+        auto dw = gpu->alloc_buffer(w.size() * sizeof(kata::block_q8_0));
+        dw.upload(w.data(), dw.bytes());
+        auto dx = gpu->alloc_buffer(xf.size() * sizeof(float));
+        dx.upload(xf.data(), dx.bytes());
+        auto dout = gpu->alloc_buffer(sh.rows * sizeof(float));
+        gpu->gemv_typed(8, {sh.rows, sh.cols, static_cast<float *>(dout.data()), dw.data(), dx.data()});
+        gpu->synchronize();
+        dout.download(got.data(), sh.rows * sizeof(float));
+
+        for (size_t r = 0; r < sh.rows; ++r) {
+            EXPECT_NEAR(got[r], want[r], 1e-2f * std::max(1.0f, std::fabs(want[r])))
+                << "rows=" << sh.rows << " cols=" << sh.cols << " r=" << r;
+        }
+    }
+}
+
+// RmsNormArgs::w_stride: one grouped launch over [streams, cols] x with a
+// per-row gamma must match streams separate rms_norm calls (what gpu_hc_mix
+// used to do with HC_STREAMS launches per token).
+TEST(HipKernels, RmsNormGroupedWStrideMatchesPerRowCalls) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const kata::Backend & cpu = kata::cpu_backend();
+
+    const size_t streams = 4, cols = 512, rows = streams;
+    std::mt19937 rng(909);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    std::vector<float> x(rows * cols), w(rows * cols);
+    for (float & v : x) v = fdist(rng);
+    for (float & v : w) v = fdist(rng);
+
+    std::vector<float> want(rows * cols);
+    for (size_t h = 0; h < streams; ++h) {
+        cpu.rms_norm({x.data() + h * cols, w.data() + h * cols, want.data() + h * cols,
+                      1, cols, 1e-5f});
+    }
+
+    std::vector<float> got(rows * cols);
+    auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
+    dx.upload(x.data(), dx.bytes());
+    auto dw = gpu->alloc_buffer(w.size() * sizeof(float));
+    dw.upload(w.data(), dw.bytes());
+    auto dout = gpu->alloc_buffer(got.size() * sizeof(float));
+    gpu->rms_norm({static_cast<const float *>(dx.data()), static_cast<const float *>(dw.data()),
+                   static_cast<float *>(dout.data()), rows, cols, 1e-5f, cols});
+    gpu->synchronize();
+    dout.download(got.data(), got.size() * sizeof(float));
+
+    for (size_t i = 0; i < got.size(); ++i) {
+        EXPECT_NEAR(got[i], want[i], 1e-4f * std::max(1.0f, std::fabs(want[i]))) << "idx " << i;
+    }
+}
+
 } // namespace
