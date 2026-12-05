@@ -81,7 +81,7 @@ struct Layer {
     const void * ple_key = nullptr, * ple_value = nullptr;
     const void * ple_norm_key = nullptr, * ple_norm_query = nullptr, * ple_norm_conv = nullptr;
     const void * ple_conv1d = nullptr;
-    uint32_t t_ple_key = 0, t_ple_value = 0;
+    uint32_t t_ple_key = 0, t_ple_value = 0, t_ple_conv1d = 0;
 };
 
 // Dispatches on the gguf type, so the forward pass never assumes a format.
@@ -531,7 +531,7 @@ struct Model::Impl {
             hc_x.assign(hc_dim, 0.0f);
             hc_xn.assign(hc_dim, 0.0f);
             hc_lo.assign(hc_rank + kata::HC_STREAMS, 0.0f);   // lo-rank rows + inject
-            hc_gate.assign(kata::HC_STREAMS, 0.0f);
+            hc_gate.assign(hc_dim, 0.0f);                     // per-element gate [HC * n_embd]
             hc_mixed.assign(n_embd, 0.0f);
             hc_inj_a.assign(kata::HC_STREAMS, 0.0f);
             hc_inj_f.assign(kata::HC_STREAMS, 0.0f);
@@ -1310,19 +1310,23 @@ struct Model::Impl {
         for (int h = 0; h < kata::HC_STREAMS; ++h)
             rms_norm(1, n_embd, hc_xn.data() + (size_t)h * n_embd,
                      streams + (size_t)h * n_embd, gamma + (size_t)h * n_embd, eps);
-        // One matmul for lo + inject; both are scaled by 1/HC before the split.
-        mmx(t_down, hc_rank + kata::HC_STREAMS, hc_dim, hc_lo.data(), down, hc_xn.data());
-        for (size_t i = 0; i < hc_rank + kata::HC_STREAMS; ++i) hc_lo[i] *= 0.25f;
+        // One matmul for lo + inject (or lo-only for output_hc_down when inject_out == nullptr);
+        // both are scaled by 1/HC before the split.
+        const size_t n_down = inject_out ? (hc_rank + kata::HC_STREAMS) : hc_rank;
+        mmx(t_down, n_down, hc_dim, hc_lo.data(), down, hc_xn.data());
+        for (size_t i = 0; i < n_down; ++i) hc_lo[i] *= 0.25f;
         for (size_t i = 0; i < hc_rank; ++i) {
             const float v = hc_lo[i];
             hc_lo[i] = v / (1.0f + std::exp(-v));
         }
-        mmx(t_up, kata::HC_STREAMS, hc_rank, hc_gate.data(), up, hc_lo.data());
+        // up is [hc_rank, HC * n_embd]: one sigmoid gate per element of xn.
+        mmx(t_up, hc_dim, hc_rank, hc_gate.data(), up, hc_lo.data());
+        for (size_t d = 0; d < n_embd; ++d) out[d] = 0.0f;
         for (int h = 0; h < kata::HC_STREAMS; ++h) {
-            const float g = 1.0f / (1.0f + std::exp(-hc_gate[h]));
+            const size_t off = (size_t)h * n_embd;
             for (size_t d = 0; d < n_embd; ++d) {
-                const float v = hc_xn[(size_t)h * n_embd + d] * g;
-                out[d] = (h == 0) ? v : out[d] + v;
+                const float g = 1.0f / (1.0f + std::exp(-hc_gate[off + d]));
+                out[d] += hc_xn[off + d] * g;
             }
             if (inject_out) inject_out[h] = hc_lo[hc_rank + h];
         }
@@ -1458,8 +1462,18 @@ struct Model::Impl {
         float * logits_e = d_logits.data();
         gemv_f32(n_expert, n_embd, logits_e, static_cast<const float *>(L.gate_inp), in.data());
         float * probs = d_probs.data();
-        for (size_t e = 0; e < n_expert; ++e)
-            probs[e] = sigmoid_gate ? 1.0f / (1.0f + std::exp(-logits_e[e])) : logits_e[e];
+        if (sigmoid_gate) {
+            for (size_t e = 0; e < n_expert; ++e)
+                probs[e] = 1.0f / (1.0f + std::exp(-logits_e[e]));
+        } else {
+            // qwen4exp uses SOFTMAX router gating (llama.cpp qwen4exp.cpp:1252).
+            float mx = logits_e[0];
+            for (size_t e = 1; e < n_expert; ++e) if (logits_e[e] > mx) mx = logits_e[e];
+            float sum = 0.0f;
+            for (size_t e = 0; e < n_expert; ++e) { probs[e] = std::exp(logits_e[e] - mx); sum += probs[e]; }
+            const float inv = 1.0f / sum;
+            for (size_t e = 0; e < n_expert; ++e) probs[e] *= inv;
+        }
         auto * sel = d_sel.data();
         for (size_t e = 0; e < n_expert; ++e)
             sel[e] = { probs[e], static_cast<uint32_t>(e) };   // no exp_probs_b in this arch
@@ -1612,15 +1626,18 @@ struct Model::Impl {
         // Dilated causal conv, kernel 4, dilation = ngram_size, per channel.
         // out[c] = sum_k w[c*4+k] * x[c, t-(3-k)*dil]; offsets >= 1 read the
         // per-layer history, offset 0 is the fresh row.
+        // ple_conv1d.weight is F16 in real Qwen4-35B-A3B GGUFs and F32 in unit tests.
         float * hist = ple_hist.data() + li * (3 * ple_ngram * hc_dim);
         const size_t hist_len = 3 * ple_ngram;
-        const float * cw = static_cast<const float *>(L.ple_conv1d);
+        const float * cw_f32 = (L.t_ple_conv1d == 0) ? static_cast<const float *>(L.ple_conv1d) : nullptr;
+        const uint16_t * cw_f16 = (L.t_ple_conv1d == 1) ? static_cast<const uint16_t *>(L.ple_conv1d) : nullptr;
         for (size_t c = 0; c < hc_dim; ++c) {
             float acc = 0.0f;
             for (size_t k = 0; k < 4; ++k) {
                 const long back = (long)(3 - k) * ple_ngram;
                 const float xv = (back == 0) ? ple_norm_buf[c] : hist[c * hist_len + (hist_len - back)];
-                acc += cw[c * 4 + k] * xv;
+                const float wv = cw_f32 ? cw_f32[c * 4 + k] : f16_to_f32(cw_f16[c * 4 + k]);
+                acc += wv * xv;
             }
             ple_conv_out[c] = acc / (1.0f + std::exp(-acc));
             std::memmove(hist + c * hist_len, hist + c * hist_len + 1, (hist_len - 1) * sizeof(float));
@@ -1644,12 +1661,12 @@ struct Model::Impl {
         embed(token);
         for (int h = 0; h < kata::HC_STREAMS; ++h)
             std::memcpy(hc_x.data() + (size_t)h * n_embd, x.data(), n_embd * sizeof(float));
-        for (size_t li = 0; li < n_ple_layers; ++li) {
-            const Layer & L = layers[ple_layers[li]];
-            ple_step(li, L, pos, token);
-        }
         for (size_t il = 0; il < n_layer; ++il) {
             const Layer & L = layers[il];
+            // PLE injects right before its designated layer (blk.1 in Qwen4-35B-A3B).
+            for (size_t li = 0; li < n_ple_layers; ++li) {
+                if ((size_t)ple_layers[li] == il) ple_step(li, L, pos, token);
+            }
             hc_mix(hc_x.data(), static_cast<const float *>(L.hc_attn_norm),
                    L.hc_attn_down, L.t_hc_attn_down, L.hc_attn_up, L.t_hc_attn_up,
                    hc_mixed.data(), hc_inj_a.data());
@@ -3083,6 +3100,9 @@ void Model::load(const std::string & path, size_t n_ctx) {
             m.n_expert = f.u32(k + "expert_count");
             m.n_expert_used = f.has_key(k + "expert_used_count") ? f.u32(k + "expert_used_count") : 0;
             m.n_ff_exp = f.has_key(k + "expert_feed_forward_length") ? f.u32(k + "expert_feed_forward_length") : 0;
+            // qwen4exp defaults to SOFTMAX gating (llama.cpp qwen4exp.cpp:1252) when
+            // expert_gating_func metadata is omitted; other families default to sigmoid.
+            if (m.is_qwen4exp) m.sigmoid_gate = false;
             if (f.has_key(k + "expert_gating_func")) m.sigmoid_gate = f.u32(k + "expert_gating_func") == 2;
             if (m.n_expert_used == 0 || m.n_expert_used > m.n_expert)
                 throw std::runtime_error("kata: invalid n_expert_used: " + std::to_string(m.n_expert_used));
@@ -3127,7 +3147,10 @@ void Model::load(const std::string & path, size_t n_ctx) {
         m.hc_out_norm = require(f, "output_hc_norm.weight");
         m.hc_out_down = require(f, "output_hc_down.weight"); m.t_hc_out_down = type_of(f, "output_hc_down.weight");
         m.hc_out_up = require(f, "output_hc_up.weight"); m.t_hc_out_up = type_of(f, "output_hc_up.weight");
-        m.hc_rank = (size_t)f.find("output_hc_down.weight")->dims[1] - kata::HC_STREAMS;
+        // output_hc_down.weight is [HC*D, hc_rank] (no inject rows); blk.0.hc_attn_down_inject is [HC*D, hc_rank+HC].
+        m.hc_rank = f.has_key("qwen4exp.hyper_connection.low_rank")
+            ? (size_t)f.u32("qwen4exp.hyper_connection.low_rank")
+            : (size_t)f.find("output_hc_down.weight")->dims[1];
         m.out_w = require(f, "output.weight"); m.t_out_w = type_of(f, "output.weight");
     } else {
         m.out_norm = f.find("output_norm.weight") ? require(f, "output_norm.weight") : require(f, "token_embd_norm.weight");
@@ -3273,7 +3296,7 @@ void Model::load(const std::string & path, size_t n_ctx) {
                     PL.ple_norm_key = require(f, pp + "ple_norm_key.weight");
                     PL.ple_norm_query = require(f, pp + "ple_norm_query.weight");
                     PL.ple_norm_conv = require(f, pp + "ple_norm_conv.weight");
-                    PL.ple_conv1d = require(f, pp + "ple_conv1d.weight");
+                    PL.ple_conv1d = require(f, pp + "ple_conv1d.weight"); PL.t_ple_conv1d = type_of(f, pp + "ple_conv1d.weight");
                     ++m.n_ple_layers;
                 }
             m.ple_active = m.n_ple_layers > 0;

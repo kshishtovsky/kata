@@ -714,7 +714,7 @@ struct HcFixture {
     std::vector<float> streams, gamma, down, up;
     explicit HcFixture(unsigned seed)
         : streams(HC_STREAMS * D), gamma(HC_STREAMS * D),
-          down((N_LO + HC_STREAMS) * HC_STREAMS * D), up((size_t)HC_STREAMS * N_LO) {
+          down((N_LO + HC_STREAMS) * HC_STREAMS * D), up((size_t)HC_STREAMS * D * N_LO) {
         std::mt19937 g(seed);
         std::normal_distribution<float> nd(0.0f, 1.0f);
         std::uniform_real_distribution<float> small(-0.05f, 0.05f);
@@ -761,15 +761,17 @@ TEST(HcRef, MixMatchesScalarOracle) {
         s /= HC;
         EXPECT_NEAR(lo_inject[i], (float)(s / (1.0 + std::exp(-s))), 1e-4) << "silu " << i;
     }
-    std::vector<double> gate(HC);
-    for (int h = 0; h < (int)HC; ++h) {
-        const float * w = &f.up[(size_t)h * N_LO];
-        for (size_t i = 0; i < N_LO; ++i) gate[h] += (double)w[i] * lo_inject[i];
+    std::vector<double> gate(HC * D);
+    for (size_t idx = 0; idx < HC * D; ++idx) {
+        const float * w = &f.up[idx * N_LO];
+        for (size_t i = 0; i < N_LO; ++i) gate[idx] += (double)w[i] * lo_inject[i];
     }
     for (size_t d = 0; d < D; ++d) {
         double s = 0.0;
-        for (int h = 0; h < (int)HC; ++h)
-            s += xn64[(size_t)h * D + d] * (1.0 / (1.0 + std::exp(-gate[h])));
+        for (int h = 0; h < (int)HC; ++h) {
+            const size_t idx = (size_t)h * D + d;
+            s += xn64[idx] * (1.0 / (1.0 + std::exp(-gate[idx])));
+        }
         EXPECT_NEAR(out[d], (float)(s / HC), 1e-4) << "out " << d;
     }
     for (int h = 0; h < (int)HC; ++h)

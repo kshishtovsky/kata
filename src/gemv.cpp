@@ -973,9 +973,10 @@ void hc_mix_ref(const float * streams, size_t D,
         rms_norm_ref(1, D, xn_scratch + (size_t)h * D, streams + (size_t)h * D,
                      gamma + (size_t)h * D, eps);
 
-    // One matmul for both: the hc_down rows, then the hc_inject rows.
+    // One matmul for both: the hc_down rows, then the hc_inject rows (when requested).
     const float * x = xn_scratch;
-    for (size_t r = 0; r < n_lo + HC_STREAMS; ++r) {
+    const size_t n_down = inject_out ? (n_lo + HC_STREAMS) : n_lo;
+    for (size_t r = 0; r < n_down; ++r) {
         const float * w = down + r * hc_dim;
         float s = 0.0f;
         for (size_t i = 0; i < hc_dim; ++i) s += w[i] * x[i];
@@ -985,14 +986,16 @@ void hc_mix_ref(const float * streams, size_t D,
         const float v = lo_scratch[i];
         lo_scratch[i] = v / (1.0f + std::exp(-v));  // SiLU
     }
+    // up is [n_lo, HC*D]: one sigmoid gate per element of xn (not per stream).
+    for (size_t d = 0; d < D; ++d) out[d] = 0.0f;
     for (int h = 0; h < HC_STREAMS; ++h) {
-        const float * w = up + (size_t)h * n_lo;
-        float s = 0.0f;
-        for (size_t i = 0; i < n_lo; ++i) s += w[i] * lo_scratch[i];
-        const float g = 1.0f / (1.0f + std::exp(-s));
         for (size_t d = 0; d < D; ++d) {
-            const float v = xn_scratch[(size_t)h * D + d] * g;
-            out[d] = (h == 0) ? v : out[d] + v;
+            const size_t idx = (size_t)h * D + d;
+            const float * w = up + idx * n_lo;
+            float s = 0.0f;
+            for (size_t i = 0; i < n_lo; ++i) s += w[i] * lo_scratch[i];
+            const float g = 1.0f / (1.0f + std::exp(-s));
+            out[d] += xn_scratch[idx] * g;
         }
     }
     for (size_t d = 0; d < D; ++d) out[d] /= (float)HC_STREAMS;

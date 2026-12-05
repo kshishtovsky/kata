@@ -197,17 +197,17 @@ TempModel build_tiny(bool with_ple) {
 
     b.tensor({"token_embd.weight", kF32, {E, VOCAB}});
     b.tensor({"output_hc_norm.weight", kF32, {HCD}});
-    b.tensor({"output_hc_down.weight", kF32, {HCD, RANK + HC}});
-    b.tensor({"output_hc_up.weight", kF32, {RANK, HC}});
+    b.tensor({"output_hc_down.weight", kF32, {HCD, RANK}});
+    b.tensor({"output_hc_up.weight", kF32, {RANK, HCD}});
     b.tensor({"output.weight", kF32, {E, VOCAB}});
     for (uint64_t il = 0; il < LAYERS; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
         b.tensor({p + "hc_attn_norm.weight", kF32, {HCD}});
         b.tensor({p + "hc_attn_down_inject.weight", kF32, {HCD, RANK + HC}});
-        b.tensor({p + "hc_attn_up.weight", kF32, {RANK, HC}});
+        b.tensor({p + "hc_attn_up.weight", kF32, {RANK, HCD}});
         b.tensor({p + "hc_ffn_norm.weight", kF32, {HCD}});
         b.tensor({p + "hc_ffn_down_inject.weight", kF32, {HCD, RANK + HC}});
-        b.tensor({p + "hc_ffn_up.weight", kF32, {RANK, HC}});
+        b.tensor({p + "hc_ffn_up.weight", kF32, {RANK, HCD}});
         if ((il + 1) % 4 == 0) {
             // fused per-head [q HD | gate HD] x HEADS = 32 outputs
             b.tensor({p + "attn_q.weight", kF32, {E, HEADS * 2 * HD}});

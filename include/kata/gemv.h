@@ -119,8 +119,9 @@ inline constexpr int HC_STREAMS = 4;
 //
 // hc_mix_ref: per-stream RMSNorm scaled by the folded gamma (gamma is laid out
 // stream-major, element h*D + d), one matmul down_inject [HC*D, 256 + HC]
-// scaled by 1/HC, SiLU on the 256 low-rank rows, gate = up @ lo, and
-//   out[d] = (1/HC) * sum_h xn[h*D + d] * sigmoid(gate[h])
+// scaled by 1/HC (or [HC*D, 256] when inject_out is null), SiLU on the 256
+// low-rank rows, per-element gate = up @ lo of width HC*D, and
+//   out[d] = (1/HC) * sum_h xn[h*D + d] * sigmoid(gate[h*D + d])
 // inject_out (nullable) receives the HC scatter weights for hc_combine_ref.
 // `down` and `up` are dense F32 matrices for the oracle; model.cpp drives the
 // same maths through gemv_typed_mt on the quantised weights.
