@@ -29,6 +29,9 @@ struct ModelMemoryProfile {
     size_t n_experts_per_layer = 0;
     /// Size of one (gate + up + down) expert slab.
     size_t expert_bytes = 0;
+    /// Exact per-expert sizes when mixed quantisations make layers unequal.
+    /// Empty means uniform expert_bytes for every (layer, expert).
+    std::vector<size_t> expert_bytes_by_index;
     /// Runtime GPU scratch buffers (conv state, decode/prefill activations, MoE scratch).
     size_t scratch_bytes = 0;
 

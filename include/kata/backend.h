@@ -338,6 +338,38 @@ public:
                             size_t n_embd, size_t n_streams, float scale) const {}
     virtual void add_sigmoid_scaled(float * dst, const float * src,
                                     const float * d_logit, size_t n) const {}
+    // Fused decode epilogues (Qwen4 hybrid-conv / GDN / shared-expert / attn prep).
+    // All default to empty bodies like the other GPU-only methods: parity tests
+    // in tests/test_hip_kernels.cpp catch a backend that silently does nothing.
+    // Q8_0 GEMV + silu(out*scale) on rows [0, n_silu): kills the separate
+    // hc_silu_scale launch; inject rows [n_silu, n_down) are NOT scaled.
+    virtual void hc_down_silu_q8_0(size_t n_down, size_t n_silu, size_t cols, float * out,
+                                   const void * w_q8_0, const float * x, float scale) const {}
+    // Q8_0 GEMV of w_up [n_streams * n_embd, cols] against lo, gate-mixed with
+    // xn per stream: out[d] = sum_h xn[h*n_embd+d] * sigmoid(dot(w_up[h*n_embd+d], lo)) * scale.
+    // Kills the hc_gate_mix launch and the dhc_gate round trip.
+    virtual void hc_up_gate_mix_q8_0(size_t n_embd, size_t n_streams, size_t cols,
+                                     const void * w_q8_0, const float * lo, const float * xn,
+                                     float * out, float scale) const {}
+    // One decode GDN step (m == 1): fused conv+SiLU+QK-L2 launch, delta, fast norm.
+    virtual void gdn_decode_step(const float * qkv, float * conv_hist, const float * conv_w,
+                                 float * qkv_conv, const float * alpha, const float * beta,
+                                 const float * dt_bias, const float * ssm_a, const float * z,
+                                 const float * ssm_norm, float * state, float * out,
+                                 size_t n_k_heads, size_t n_v_heads, size_t head_dim,
+                                 size_t d_conv, float eps, bool sigmoid_z) const {}
+    // Q8_0 GEMV + sigmoid(*d_logit) scaling + residual add in one launch: no
+    // gpu_shexp_out round trip, no add_sigmoid_scaled launch.
+    virtual void shexp_down_add_q8_0(size_t rows, size_t cols, float * dst,
+                                     const void * w_q8_0, const float * x,
+                                     const float * d_logit) const {}
+    // Decode QKV prep in one launch: split q/gate + per-head RMSNorm (q, k) +
+    // partial NeoX RoPE (was 5 launches per attention layer).
+    virtual void attn_qkv_prep_decode(const float * dqkv, float * dq, float * dgate,
+                                      float * dk_inout, const float * q_norm,
+                                      const float * k_norm, size_t n_head, size_t n_head_kv,
+                                      size_t head_dim, size_t rotary_dim, size_t pos,
+                                      float theta_base, float eps) const {}
     virtual void silu_mul_strided(const float * gu, float * out, size_t m, size_t n_ff) const {}
     virtual void vec_add(const VecAddArgs &) const = 0;
     virtual void quantize_q8_K(const float * src, void * dst_q8_K, size_t cols) const = 0;

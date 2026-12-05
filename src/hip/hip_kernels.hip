@@ -6872,14 +6872,19 @@ __global__ void gdn_norm_gated_kernel(float * __restrict__ out,
         const float val = ov[i];
         ss += val * val;
     }
-    __shared__ float sdata[128];
-    sdata[tid] = ss;
+    // Wave shuffle + 4 shared partials: 1 barrier instead of the 7 of the old
+    // sdata[128] tree. Decode calls this 30x/token at m*n_v_heads = 32 blocks,
+    // so the barrier count was the whole cost of the kernel.
+    const int wave = static_cast<int>(tid >> 5);
+    const int lane = static_cast<int>(tid & 31);
+    const int n_waves = static_cast<int>(blockDim.x >> 5);
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffull, ss, off, 32);
+    __shared__ float wv[8];
+    if (lane == 0) wv[wave] = ss;
     __syncthreads();
-    for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
-        __syncthreads();
-    }
-    const float inv = rsqrtf(sdata[0] / static_cast<float>(head_dim) + eps);
+    float tot = 0.0f;
+    for (int w = 0; w < n_waves; ++w) tot += wv[w];
+    const float inv = rsqrtf(tot / static_cast<float>(head_dim) + eps);
     for (size_t i = tid; i < head_dim; i += blockDim.x) {
         const float zv_i = zv[i];
         const float sig = 1.0f / (1.0f + expf(-zv_i));
@@ -7325,6 +7330,329 @@ void add_sigmoid_scaled(hipStream_t stream, float * dst, const float * src,
     if (n == 0) return;
     hipLaunchKernelGGL(add_sigmoid_scaled_kernel, dim3(static_cast<unsigned int>((n + 255) / 256)),
                        dim3(256), 0, stream, dst, src, d_logit, n);
+}
+
+// ---------------------------------------------------------------------------
+// Fused decode epilogues: each removes one (or more) launch + activation
+// round-trip per layer per token. Launch overhead on WDDM is 5-7 ms/token at
+// ~1120 launches, so every fused launch pays for itself immediately.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// hc_down Q8_0 GEMV with silu(out*scale) epilogue on rows [0, n_silu). Same
+// rows1 layout and lane mapping as gemv_q8_0_f32_rows1_kernel (wave*8 +
+// lane>>2 block stride), so per-row summation order is identical and parity
+// against gemv_q8_0_f32_ref is bit-level; inject rows pass through unscaled.
+__global__ void hc_down_silu_q8_0_kernel(size_t n_silu, size_t nb,
+                                         float * __restrict__ out,
+                                         const kata::block_q8_0 * __restrict__ w,
+                                         const float * __restrict__ x, float scale) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n_waves = static_cast<int>(blockDim.x >> 5);
+    const size_t row = blockIdx.x;
+    const kata::block_q8_0 * wr = w + row * nb;
+    const int blk_off = wave * 8 + (lane >> 2);
+    const int sub = (lane & 3) * 8;
+    const size_t stride = static_cast<size_t>(n_waves) * 8;
+    float acc = 0.0f;
+    for (size_t b = blk_off; b < nb; b += stride) {
+        const kata::block_q8_0 & blk = wr[b];
+        acc += f16_dev(blk.d) * q8_dot8(blk.qs + sub, x + b * 32 + sub);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffull, acc, off, 32);
+    __shared__ float ws[8];
+    if (lane == 0) ws[wave] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < n_waves; ++i) tot += ws[i];
+        if (row < n_silu) {
+            const float v = tot * scale;
+            tot = v / (1.0f + expf(-v));
+        }
+        out[row] = tot;
+    }
+}
+
+// hc_up Q8_0 GEMV + sigmoid gate mix: one wave32 per output d covers all
+// n_streams rows (h*n_embd+d). For nb == 8 each lane's float4 pair of lo is
+// loaded ONCE outside the stream loop and reused across streams — the lo read
+// traffic drops n_streams-fold. lane*8 == (lane>>2)*32 + (lane&3)*8 exactly
+// when only one block iteration runs, which is what nb == 8 guarantees.
+__global__ void hc_up_gate_mix_q8_0_kernel(size_t n_embd, size_t n_streams, size_t nb,
+                                           float * __restrict__ out,
+                                           const kata::block_q8_0 * __restrict__ w,
+                                           const float * __restrict__ lo,
+                                           const float * __restrict__ xn, float scale) {
+    const int lane = threadIdx.x & 31;
+    const size_t d = static_cast<size_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (d >= n_embd) return;
+    const int blk_off = lane >> 2;
+    const int sub = (lane & 3) * 8;
+    const bool nb8 = (nb == 8);
+    float4 x0, x1;
+    if (nb8) {
+        const float * xp = lo + lane * 8;
+        x0 = *reinterpret_cast<const float4 *>(xp);
+        x1 = *reinterpret_cast<const float4 *>(xp + 4);
+    }
+    float sum = 0.0f;
+    for (size_t h = 0; h < n_streams; ++h) {
+        const kata::block_q8_0 * wr = w + (h * n_embd + d) * nb;
+        float acc = 0.0f;
+        if (nb8) {
+            uint32_t q0, q1;
+            __builtin_memcpy(&q0, wr[blk_off].qs + sub, 4);
+            __builtin_memcpy(&q1, wr[blk_off].qs + sub + 4, 4);
+            acc = f16_dev(wr[blk_off].d) * q8_dot8_x(q0, q1, x0, x1);
+        } else {
+            for (size_t b = blk_off; b < nb; b += 8) {
+                const kata::block_q8_0 & blk = wr[b];
+                acc += f16_dev(blk.d) * q8_dot8(blk.qs + sub, lo + b * 32 + sub);
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffull, acc, off, 32);
+        if (lane == 0) {
+            const float g = xn[h * n_embd + d];
+            sum += g * (1.0f / (1.0f + expf(-acc)));
+        }
+    }
+    if (lane == 0) out[d] = sum * scale;
+}
+
+// Decode GDN conv + SiLU + QK L2 norm in one kernel: one block per head,
+// head h owns channels [h*head_dim, (h+1)*head_dim) of the packed
+// [2*n_k_heads q/k heads | n_v_heads v heads] row, which is exactly the order
+// gdn_l2_norm_qk_kernel normalises — so a Q/K block can L2-normalise its own
+// SiLU outputs in registers (wave shuffle + 4 shared partials, 1 barrier
+// instead of 7). 2*n_k_heads + n_v_heads blocks replace two launches.
+__global__ void gdn_conv_silu_l2_kernel(const float * __restrict__ qkv,
+                                        float * __restrict__ conv_hist,
+                                        const float * __restrict__ conv_w,
+                                        float * __restrict__ qkv_out,
+                                        size_t n_k_heads, size_t n_v_heads,
+                                        size_t head_dim, size_t d_conv, float eps) {
+    const size_t h = blockIdx.x;
+    const size_t n_heads = 2 * n_k_heads + n_v_heads;
+    if (h >= n_heads) return;
+    const size_t tid = threadIdx.x;
+    if (tid >= head_dim) return;
+    const size_t conv_dim = n_heads * head_dim;
+    const size_t c = h * head_dim + tid;
+    const float * w = conv_w + c * (d_conv + 1);
+    float h0 = conv_hist[c];
+    float h1 = (d_conv > 1) ? conv_hist[conv_dim + c] : 0.0f;
+    float h2 = (d_conv > 2) ? conv_hist[2 * conv_dim + c] : 0.0f;
+    const float x = qkv[c];
+    float sum = w[d_conv] * x;
+    if (d_conv == 3) {
+        sum += w[0] * h0 + w[1] * h1 + w[2] * h2;
+        h0 = h1; h1 = h2; h2 = x;
+    } else {
+        sum += w[0] * h0 + w[1] * h1;
+        h0 = h1; h1 = x;
+    }
+    conv_hist[c] = h0;
+    if (d_conv > 1) conv_hist[conv_dim + c] = h1;
+    if (d_conv > 2) conv_hist[2 * conv_dim + c] = h2;
+    float val = sum / (1.0f + expf(-sum));
+    if (h >= 2 * n_k_heads) {
+        qkv_out[c] = val;   // V head: no L2 norm
+        return;
+    }
+    const int wave = static_cast<int>(tid >> 5);
+    const int lane = static_cast<int>(tid & 31);
+    const int n_waves = static_cast<int>((blockDim.x + 31) >> 5);
+    float ss = val * val;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffull, ss, off, 32);
+    __shared__ float wv[32];
+    if (lane == 0) wv[wave] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int w = 0; w < n_waves; ++w) tot += wv[w];
+    const float inv = rsqrtf(tot + eps);
+    qkv_out[c] = val * inv;
+}
+
+// shexp down Q8_0 GEMV + sigmoid(*d_logit) + residual add: the 2-rows-per-wave
+// layout of gemv_q8_0_f32_kernel (shared x float4 pair per two rows) with the
+// epilogue fused into dst, eliminating the gpu_shexp_out write+read and the
+// add_sigmoid_scaled launch.
+__global__ void shexp_down_add_q8_0_kernel(size_t rows, size_t nb,
+                                           float * __restrict__ dst,
+                                           const kata::block_q8_0 * __restrict__ w,
+                                           const float * __restrict__ x,
+                                           const float * __restrict__ d_logit) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t row0 = static_cast<size_t>(blockIdx.x) * 8 + wave * 2;
+    if (row0 >= rows) return;
+    const bool two = row0 + 1 < rows;
+    const kata::block_q8_0 * wr0 = w + row0 * nb;
+    const kata::block_q8_0 * wr1 = wr0 + nb;
+    const int blk_off = lane >> 2;
+    const int sub = (lane & 3) * 8;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (size_t b = blk_off; b < nb; b += 8) {
+        const float4 x0 = *reinterpret_cast<const float4 *>(x + b * 32 + sub);
+        const float4 x1 = *reinterpret_cast<const float4 *>(x + b * 32 + sub + 4);
+        uint32_t q00, q01, q10, q11;
+        __builtin_memcpy(&q00, wr0[b].qs + sub, 4);
+        __builtin_memcpy(&q01, wr0[b].qs + sub + 4, 4);
+        acc0 += f16_dev(wr0[b].d) * q8_dot8_x(q00, q01, x0, x1);
+        if (two) {
+            __builtin_memcpy(&q10, wr1[b].qs + sub, 4);
+            __builtin_memcpy(&q11, wr1[b].qs + sub + 4, 4);
+            acc1 += f16_dev(wr1[b].d) * q8_dot8_x(q10, q11, x0, x1);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc0 += __shfl_xor_sync(0xffffffffull, acc0, off, 32);
+        acc1 += __shfl_xor_sync(0xffffffffull, acc1, off, 32);
+    }
+    const float g = 1.0f / (1.0f + expf(-(*d_logit)));
+    if (lane == 0) dst[row0] += g * acc0;
+    if (two && lane == 0) dst[row0 + 1] += g * acc1;
+}
+
+// Decode QKV prep in one launch (was split_q_gate_rows + 2x rms_norm_heads +
+// 2x rope_partial_neox). One block per head over the packed
+// dqkv = [q_and_gate (2*n_head*head_dim) | k | v] row: Q heads forward the
+// gate and write normed+rope'd q to dq, K heads norm+rope dk in place. The
+// wave-shuffle norm keeps 1 barrier, and s_v staging gives the NeoX pair
+// exchange (d, d+half) the normed values after one more barrier.
+__global__ void attn_qkv_prep_decode_kernel(const float * __restrict__ dqkv,
+                                            float * __restrict__ dq,
+                                            float * __restrict__ dgate,
+                                            float * __restrict__ dk,
+                                            const float * __restrict__ q_norm,
+                                            const float * __restrict__ k_norm,
+                                            size_t n_head, size_t n_head_kv,
+                                            size_t head_dim, size_t rotary_dim,
+                                            size_t pos, float theta_base, float eps) {
+    const size_t h = blockIdx.x;
+    const size_t d = threadIdx.x;
+    if (h >= n_head + n_head_kv || d >= head_dim) return;
+    const bool is_q = h < n_head;
+    const float * nw;
+    float val;
+    if (is_q) {
+        val = dqkv[h * 2 * head_dim + d];
+        dgate[h * head_dim + d] = dqkv[(h * 2 + 1) * head_dim + d];
+        nw = q_norm;
+    } else {
+        const size_t kh = h - n_head;
+        val = dk[kh * head_dim + d];
+        nw = k_norm;
+    }
+    const int wave = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int n_waves = static_cast<int>(blockDim.x >> 5);
+    float ss = val * val;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffull, ss, off, 32);
+    __shared__ float wv[8];
+    __shared__ float s_v[1024];
+    if (lane == 0) wv[wave] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int w = 0; w < n_waves; ++w) tot += wv[w];
+    const float v = val * rsqrtf(tot / static_cast<float>(head_dim) + eps) * nw[d];
+    s_v[d] = v;
+    __syncthreads();
+    float * dst = is_q ? (dq + h * head_dim) : (dk + (h - n_head) * head_dim);
+    const size_t half = rotary_dim >> 1;
+    if (d < half) {
+        float s, c;
+        sincosf(static_cast<float>(pos)
+                    * powf(theta_base, -2.0f * static_cast<float>(d)
+                                                / static_cast<float>(rotary_dim)), &s, &c);
+        const float x0 = s_v[d];
+        const float x1 = s_v[d + half];
+        dst[d] = x0 * c - x1 * s;
+        dst[d + half] = x0 * s + x1 * c;
+    }
+    if (d >= rotary_dim) dst[d] = s_v[d];
+}
+
+} // namespace
+
+void hc_down_silu_q8_0(hipStream_t stream, size_t n_down, size_t n_silu, size_t cols,
+                       float * out, const void * w_q8_0, const float * x, float scale) {
+    if (n_down == 0 || cols == 0) return;
+    const size_t nb = cols / 32;
+    // Same wave-count tuning as the gemv_typed_f32 q8_0 rows1 path.
+    const unsigned threads = nb <= 64 ? 128u : 256u;
+    hipLaunchKernelGGL(hc_down_silu_q8_0_kernel, dim3(static_cast<unsigned int>(n_down)),
+                       dim3(threads), 0, stream, n_silu, nb, out,
+                       static_cast<const kata::block_q8_0 *>(w_q8_0), x, scale);
+}
+
+void hc_up_gate_mix_q8_0(hipStream_t stream, size_t n_embd, size_t n_streams, size_t cols,
+                         const void * w_q8_0, const float * lo, const float * xn,
+                         float * out, float scale) {
+    if (n_embd == 0 || n_streams == 0 || cols == 0) return;
+    const size_t nb = cols / 32;
+    hipLaunchKernelGGL(hc_up_gate_mix_q8_0_kernel,
+                       dim3(static_cast<unsigned int>((n_embd + 3) / 4)), dim3(128), 0, stream,
+                       n_embd, n_streams, nb, out,
+                       static_cast<const kata::block_q8_0 *>(w_q8_0), lo, xn, scale);
+}
+
+void gdn_decode_step(hipStream_t stream, const float * qkv, float * conv_hist,
+                     const float * conv_w, float * qkv_conv, const float * alpha,
+                     const float * beta, const float * dt_bias, const float * ssm_a,
+                     const float * z, const float * ssm_norm, float * state, float * out,
+                     size_t n_k_heads, size_t n_v_heads, size_t head_dim, size_t d_conv,
+                     float eps, bool sigmoid_z) {
+    const size_t n_heads = 2 * n_k_heads + n_v_heads;
+    if (n_heads == 0 || head_dim == 0) return;
+    hipLaunchKernelGGL(gdn_conv_silu_l2_kernel, dim3(static_cast<unsigned int>(n_heads)),
+                       dim3(static_cast<unsigned int>(head_dim)), 0, stream,
+                       qkv, conv_hist, conv_w, qkv_conv, n_k_heads, n_v_heads,
+                       head_dim, d_conv, eps);
+    // gdn_delta_kernel stays its own launch: fusing it with the norm would drop
+    // the grid from 512 blocks (n_v_heads * head_dim/8, what keeps the 16 MB
+    // state matrix read/write saturated) to 32. m == 1 always takes the serial
+    // path (the chunked path needs m >= 64).
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const dim3 grid(static_cast<unsigned int>(n_v_heads),
+                    static_cast<unsigned int>((head_dim + 7) / 8));
+    hipLaunchKernelGGL(gdn_delta_kernel, grid, dim3(128), 0, stream,
+                       qkv_conv, alpha, beta, dt_bias, ssm_a, state, out,
+                       1, n_k_heads, n_v_heads, head_dim, q_scale);
+    hipLaunchKernelGGL(gdn_norm_gated_kernel, dim3(static_cast<unsigned int>(n_v_heads)),
+                       dim3(128), 0, stream,
+                       out, z, ssm_norm, n_v_heads, head_dim, eps, sigmoid_z);
+}
+
+void shexp_down_add_q8_0(hipStream_t stream, size_t rows, size_t cols, float * dst,
+                         const void * w_q8_0, const float * x, const float * d_logit) {
+    if (rows == 0 || cols == 0) return;
+    const size_t nb = cols / 32;
+    hipLaunchKernelGGL(shexp_down_add_q8_0_kernel,
+                       dim3(static_cast<unsigned int>((rows + 7) / 8)), dim3(128), 0, stream,
+                       rows, nb, dst, static_cast<const kata::block_q8_0 *>(w_q8_0),
+                       x, d_logit);
+}
+
+void attn_qkv_prep_decode(hipStream_t stream, const float * dqkv, float * dq, float * dgate,
+                          float * dk_inout, const float * q_norm, const float * k_norm,
+                          size_t n_head, size_t n_head_kv, size_t head_dim, size_t rotary_dim,
+                          size_t pos, float theta_base, float eps) {
+    if (head_dim == 0 || head_dim > 1024) return;
+    const size_t n_heads = n_head + n_head_kv;
+    hipLaunchKernelGGL(attn_qkv_prep_decode_kernel,
+                       dim3(static_cast<unsigned int>(n_heads)),
+                       dim3(static_cast<unsigned int>(head_dim)), 0, stream,
+                       dqkv, dq, dgate, dk_inout, q_norm, k_norm,
+                       n_head, n_head_kv, head_dim, rotary_dim, pos, theta_base, eps);
 }
 
 } // namespace kata::hip_kernels

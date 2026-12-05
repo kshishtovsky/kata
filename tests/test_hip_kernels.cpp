@@ -965,4 +965,268 @@ TEST(HipKernels, RmsNormGroupedWStrideMatchesPerRowCalls) {
     }
 }
 
+// One parity test for all five fused decode ops (Qwen4-35B-A3B shapes): each
+// fused call must match its unfused GPU sequence, which is exactly what the
+// lead wires into src/model.cpp — so the comparison arms run the same backend
+// methods the old code path used, not CPU approximations.
+TEST(HipKernels, FusedDecodeOpsMatchUnfusedSequences) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+
+    std::mt19937 rng(4321);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    auto randv = [&](std::vector<float> & v) { for (float & x : v) x = fdist(rng); };
+    auto dvec = [&](const std::vector<float> & v) {
+        auto buf = gpu->alloc_buffer(v.size() * sizeof(float));
+        buf.upload(v.data(), buf.bytes());
+        return buf;
+    };
+    // q8_0 weights + their exact dequantisation (the floats the GEMV sees).
+    auto dq8 = [&](size_t rows, size_t cols, std::vector<float> & wf) {
+        const size_t nb = cols / 32;
+        std::vector<kata::block_q8_0> w(rows * nb);
+        wf.resize(rows * cols);
+        for (size_t r = 0; r < rows; ++r) {
+            std::vector<float> row(cols);
+            randv(row);
+            kata::quantize_row_q8_0(row.data(), w.data() + r * nb, cols);
+            kata::dequantize_row_q8_0(w.data() + r * nb, wf.data() + r * cols, cols);
+        }
+        auto buf = gpu->alloc_buffer(w.size() * sizeof(kata::block_q8_0));
+        buf.upload(w.data(), buf.bytes());
+        return buf;
+    };
+    auto expect_near = [&](const std::vector<float> & got, const std::vector<float> & want,
+                           float tol, const char * what) {
+        ASSERT_EQ(got.size(), want.size()) << what;
+        for (size_t i = 0; i < got.size(); ++i) {
+            EXPECT_NEAR(got[i], want[i], tol * std::max(1.0f, std::fabs(want[i])))
+                << what << " idx " << i;
+        }
+    };
+
+    // 1. hc_down_silu_q8_0: [8192, 256] GEMV + silu*scale on first 2048 rows.
+    {
+        const size_t n_down = 8192, n_silu = 2048, cols = 256;
+        std::vector<float> wf, xf(cols);
+        auto dw = dq8(n_down, cols, wf);
+        randv(xf);
+        auto dx = dvec(xf);
+        auto dref = gpu->alloc_buffer(n_down * sizeof(float));
+        auto dfus = gpu->alloc_buffer(n_down * sizeof(float));
+
+        gpu->gemv_typed(8, {n_down, cols, static_cast<float *>(dref.data()), dw.data(), dx.data()});
+        gpu->hc_silu_scale(static_cast<float *>(dref.data()), n_silu, 0.7f);
+        gpu->hc_down_silu_q8_0(n_down, n_silu, cols, static_cast<float *>(dfus.data()),
+                               dw.data(), static_cast<const float *>(dx.data()), 0.7f);
+        gpu->synchronize();
+
+        std::vector<float> got(n_down), want(n_down);
+        dref.download(want.data(), want.size() * sizeof(float));
+        dfus.download(got.data(), got.size() * sizeof(float));
+        expect_near(got, want, 1e-5f, "hc_down_silu");
+    }
+
+    // 2. hc_up_gate_mix_q8_0: w_up [8192, 256] (nb == 8, the register-reuse path)
+    //    vs gemv + hc_gate_mix.
+    {
+        const size_t n_embd = 2048, n_streams = 4, cols = 256;
+        std::vector<float> wf, lo(cols), xn(n_streams * n_embd);
+        auto dw = dq8(n_streams * n_embd, cols, wf);
+        randv(lo);
+        randv(xn);
+        auto dlo = dvec(lo);
+        auto dxn = dvec(xn);
+        auto dgate = gpu->alloc_buffer(n_streams * n_embd * sizeof(float));
+        auto dref = gpu->alloc_buffer(n_embd * sizeof(float));
+        auto dfus = gpu->alloc_buffer(n_embd * sizeof(float));
+
+        gpu->gemv_typed(8, {n_streams * n_embd, cols,
+                            static_cast<float *>(dgate.data()), dw.data(), dlo.data()});
+        gpu->hc_gate_mix(static_cast<const float *>(dxn.data()),
+                         static_cast<const float *>(dgate.data()),
+                         static_cast<float *>(dref.data()), n_embd, n_streams, 1.3f);
+        gpu->hc_up_gate_mix_q8_0(n_embd, n_streams, cols, dw.data(),
+                                 static_cast<const float *>(dlo.data()),
+                                 static_cast<const float *>(dxn.data()),
+                                 static_cast<float *>(dfus.data()), 1.3f);
+        gpu->synchronize();
+
+        std::vector<float> got(n_embd), want(n_embd);
+        dref.download(want.data(), want.size() * sizeof(float));
+        dfus.download(got.data(), got.size() * sizeof(float));
+        expect_near(got, want, 1e-5f, "hc_up_gate_mix");
+    }
+
+    // 3. gdn_decode_step: conv+silu+l2 (fused) + delta + gated norm vs the
+    //    4-launch sequence. 16 k-heads / 32 v-heads / head_dim 128 / d_conv 3.
+    {
+        const size_t n_k_heads = 16, n_v_heads = 32, head_dim = 128, d_conv = 3;
+        const size_t conv_dim = 2 * n_k_heads * head_dim + n_v_heads * head_dim;
+        const float eps = 1e-6f;
+        std::vector<float> qkv(conv_dim), hist(3 * conv_dim, 0.0f), conv_w(conv_dim * 4),
+            alpha(n_v_heads), beta(n_v_heads), dt_bias(n_v_heads), ssm_a(n_v_heads),
+            z(n_v_heads * head_dim), ssm_norm(head_dim);
+        randv(qkv);
+        randv(hist);
+        randv(conv_w);
+        randv(alpha);
+        randv(beta);
+        randv(dt_bias);
+        randv(ssm_a);
+        randv(z);
+        randv(ssm_norm);
+        const size_t state_n = n_v_heads * head_dim * head_dim;
+        std::vector<float> state0(state_n);
+        randv(state0);
+
+        // Two identical device snapshots (both paths mutate hist/state).
+        auto mk = [&]() {
+            return std::make_tuple(dvec(qkv), dvec(hist), dvec(conv_w), dvec(alpha), dvec(beta),
+                                   dvec(dt_bias), dvec(ssm_a), dvec(z), dvec(ssm_norm),
+                                   dvec(state0));
+        };
+        auto [rqkv, rhist, rcw, ral, rbe, rdt, ra, rz, rn, rst] = mk();
+        auto [fqkv, fhist, fcw, fal, fbe, fdt, fa, fz, fn, fst] = mk();
+        auto rqconv = gpu->alloc_buffer(conv_dim * sizeof(float));
+        auto rfqconv = gpu->alloc_buffer(conv_dim * sizeof(float));
+        auto rout = gpu->alloc_buffer(n_v_heads * head_dim * sizeof(float));
+        auto fout = gpu->alloc_buffer(n_v_heads * head_dim * sizeof(float));
+
+        gpu->gdn_conv_silu(static_cast<const float *>(rqkv.data()),
+                           static_cast<float *>(rhist.data()),
+                           static_cast<const float *>(rcw.data()),
+                           static_cast<float *>(rqconv.data()), 1, conv_dim, d_conv);
+        gpu->gdn_delta(static_cast<const float *>(rqconv.data()),
+                       static_cast<const float *>(ral.data()),
+                       static_cast<const float *>(rbe.data()),
+                       static_cast<const float *>(rdt.data()),
+                       static_cast<const float *>(ra.data()),
+                       static_cast<const float *>(rz.data()),
+                       static_cast<const float *>(rn.data()),
+                       static_cast<float *>(rst.data()), static_cast<float *>(rout.data()),
+                       1, n_k_heads, n_v_heads, head_dim, eps, false);
+        gpu->gdn_decode_step(static_cast<const float *>(fqkv.data()),
+                             static_cast<float *>(fhist.data()),
+                             static_cast<const float *>(fcw.data()),
+                             static_cast<float *>(rfqconv.data()),
+                             static_cast<const float *>(fal.data()),
+                             static_cast<const float *>(fbe.data()),
+                             static_cast<const float *>(fdt.data()),
+                             static_cast<const float *>(fa.data()),
+                             static_cast<const float *>(fz.data()),
+                             static_cast<const float *>(fn.data()),
+                             static_cast<float *>(fst.data()), static_cast<float *>(fout.data()),
+                             n_k_heads, n_v_heads, head_dim, d_conv, eps, false);
+        gpu->synchronize();
+
+        std::vector<float> qc(rqconv.bytes() / sizeof(float)), fc(rqconv.bytes() / sizeof(float));
+        rqconv.download(qc.data(), qc.size() * sizeof(float));
+        rfqconv.download(fc.data(), fc.size() * sizeof(float));
+        expect_near(fc, qc, 1e-5f, "gdn qkv_conv");
+        std::vector<float> go(rout.bytes() / sizeof(float)), fo(rout.bytes() / sizeof(float));
+        rout.download(go.data(), go.size() * sizeof(float));
+        fout.download(fo.data(), fo.size() * sizeof(float));
+        expect_near(fo, go, 1e-4f, "gdn out");
+        std::vector<float> gs(rst.bytes() / sizeof(float)), fs(rst.bytes() / sizeof(float));
+        rst.download(gs.data(), gs.size() * sizeof(float));
+        fst.download(fs.data(), fs.size() * sizeof(float));
+        expect_near(fs, gs, 1e-4f, "gdn state");
+        std::vector<float> gh(rhist.bytes() / sizeof(float)), fh(rhist.bytes() / sizeof(float));
+        rhist.download(gh.data(), gh.size() * sizeof(float));
+        fhist.download(fh.data(), fh.size() * sizeof(float));
+        expect_near(fh, gh, 1e-5f, "gdn conv_hist");
+    }
+
+    // 4. shexp_down_add_q8_0: [2048, 512] GEMV + sigmoid(d_logit) + residual add
+    //    vs gemv into a scratch + add_sigmoid_scaled.
+    {
+        const size_t rows = 2048, cols = 512;
+        std::vector<float> wf, xf(cols), dst0(rows);
+        auto dw = dq8(rows, cols, wf);
+        randv(xf);
+        randv(dst0);
+        auto dx = dvec(xf);
+        std::vector<float> logit = {0.37f};
+        auto dlogit = dvec(logit);
+        auto dshexp = gpu->alloc_buffer(rows * sizeof(float));
+        auto rdst = dvec(dst0);
+        auto fdst = dvec(dst0);
+
+        gpu->gemv_typed(8, {rows, cols, static_cast<float *>(dshexp.data()), dw.data(), dx.data()});
+        gpu->add_sigmoid_scaled(static_cast<float *>(rdst.data()),
+                                static_cast<const float *>(dshexp.data()),
+                                static_cast<const float *>(dlogit.data()), rows);
+        gpu->shexp_down_add_q8_0(rows, cols, static_cast<float *>(fdst.data()), dw.data(),
+                                 static_cast<const float *>(dx.data()),
+                                 static_cast<const float *>(dlogit.data()));
+        gpu->synchronize();
+
+        std::vector<float> got(rows), want(rows);
+        rdst.download(want.data(), want.size() * sizeof(float));
+        fdst.download(got.data(), got.size() * sizeof(float));
+        expect_near(got, want, 1e-5f, "shexp_down_add");
+    }
+
+    // 5. attn_qkv_prep_decode: [2*16+2*2 heads | head_dim 256 | rotary 64 | pos 17]
+    //    vs split + 2x rms_norm_heads + 2x rope_partial_neox.
+    {
+        const size_t n_head = 16, n_head_kv = 2, head_dim = 256, rotary_dim = 64, pos = 17;
+        const float theta_base = 10000.0f, eps = 1e-5f;
+        const size_t dqkv_n = (2 * n_head + 2 * n_head_kv) * head_dim;
+        std::vector<float> dqkv(dqkv_n), q_norm(head_dim), k_norm(head_dim);
+        randv(dqkv);
+        randv(q_norm);
+        randv(k_norm);
+
+        // dk region aliases the dqkv buffer in the real decode path, so each
+        // arm gets its own copy of the full packed row.
+        auto [rdqkv, rdq, rdg, rqn, rkn] =
+            std::make_tuple(dvec(dqkv), gpu->alloc_buffer(n_head * head_dim * sizeof(float)),
+                            gpu->alloc_buffer(n_head * head_dim * sizeof(float)), dvec(q_norm),
+                            dvec(k_norm));
+        auto [fdqkv, fdq, fdg, fqn, fkn] =
+            std::make_tuple(dvec(dqkv), gpu->alloc_buffer(n_head * head_dim * sizeof(float)),
+                            gpu->alloc_buffer(n_head * head_dim * sizeof(float)), dvec(q_norm),
+                            dvec(k_norm));
+        float * rdk = static_cast<float *>(rdqkv.data()) + 2 * n_head * head_dim;
+        float * fdk = static_cast<float *>(fdqkv.data()) + 2 * n_head * head_dim;
+
+        gpu->split_q_gate_rows(static_cast<const float *>(rdqkv.data()),
+                               static_cast<float *>(rdq.data()),
+                               static_cast<float *>(rdg.data()), 1, n_head, head_dim);
+        gpu->rms_norm_heads(static_cast<const float *>(rdq.data()),
+                            static_cast<const float *>(rqn.data()),
+                            static_cast<float *>(rdq.data()), n_head, head_dim, eps);
+        gpu->rms_norm_heads(rdk, static_cast<const float *>(rkn.data()), rdk, n_head_kv,
+                            head_dim, eps);
+        gpu->rope_partial_neox(static_cast<float *>(rdq.data()), 1, n_head, head_dim,
+                               rotary_dim, pos, theta_base, nullptr);
+        gpu->rope_partial_neox(rdk, 1, n_head_kv, head_dim, rotary_dim, pos, theta_base, nullptr);
+        gpu->attn_qkv_prep_decode(static_cast<const float *>(fdqkv.data()),
+                                  static_cast<float *>(fdq.data()),
+                                  static_cast<float *>(fdg.data()), fdk,
+                                  static_cast<const float *>(fqn.data()),
+                                  static_cast<const float *>(fkn.data()),
+                                  n_head, n_head_kv, head_dim, rotary_dim, pos, theta_base, eps);
+        gpu->synchronize();
+
+        const size_t qn = n_head * head_dim, kn = n_head_kv * head_dim;
+        std::vector<float> gq(qn), fq(qn), gg(qn), fg(qn), gk(kn), fk(kn);
+        rdq.download(gq.data(), qn * sizeof(float));
+        fdq.download(fq.data(), qn * sizeof(float));
+        rdg.download(gg.data(), qn * sizeof(float));
+        fdg.download(fg.data(), qn * sizeof(float));
+        auto rbuf = gpu->alloc_buffer(kn * sizeof(float));
+        auto fbuf = gpu->alloc_buffer(kn * sizeof(float));
+        gpu->copy_d2d(rbuf.data(), rdk, kn * sizeof(float));
+        gpu->copy_d2d(fbuf.data(), fdk, kn * sizeof(float));
+        rbuf.download(gk.data(), kn * sizeof(float));
+        fbuf.download(fk.data(), kn * sizeof(float));
+        expect_near(fq, gq, 1e-5f, "attn q");
+        expect_near(fg, gg, 1e-5f, "attn gate");
+        expect_near(fk, gk, 1e-5f, "attn k");
+    }
+}
+
 } // namespace

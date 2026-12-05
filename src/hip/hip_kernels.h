@@ -108,6 +108,23 @@ void hc_combine(hipStream_t stream, float * hc_x, const float * block_out,
                 const float * inject, size_t n_embd, size_t n_streams, float scale);
 void add_sigmoid_scaled(hipStream_t stream, float * dst, const float * src,
                         const float * d_logit, size_t n);
+void hc_down_silu_q8_0(hipStream_t stream, size_t n_down, size_t n_silu, size_t cols,
+                       float * out, const void * w_q8_0, const float * x, float scale);
+void hc_up_gate_mix_q8_0(hipStream_t stream, size_t n_embd, size_t n_streams, size_t cols,
+                         const void * w_q8_0, const float * lo, const float * xn,
+                         float * out, float scale);
+void gdn_decode_step(hipStream_t stream, const float * qkv, float * conv_hist,
+                     const float * conv_w, float * qkv_conv, const float * alpha,
+                     const float * beta, const float * dt_bias, const float * ssm_a,
+                     const float * z, const float * ssm_norm, float * state, float * out,
+                     size_t n_k_heads, size_t n_v_heads, size_t head_dim, size_t d_conv,
+                     float eps, bool sigmoid_z);
+void shexp_down_add_q8_0(hipStream_t stream, size_t rows, size_t cols, float * dst,
+                         const void * w_q8_0, const float * x, const float * d_logit);
+void attn_qkv_prep_decode(hipStream_t stream, const float * dqkv, float * dq, float * dgate,
+                          float * dk_inout, const float * q_norm, const float * k_norm,
+                          size_t n_head, size_t n_head_kv, size_t head_dim, size_t rotary_dim,
+                          size_t pos, float theta_base, float eps);
 void silu_mul_strided(hipStream_t stream, const float * gu, float * out, size_t m, size_t n_ff);
 void moe_prefill_route(hipStream_t stream, const kata::MoePrefillRouteArgs & a);
 void moe_prefill_gemm(hipStream_t stream, const kata::MoePrefillGemmArgs & a);

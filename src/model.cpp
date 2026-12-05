@@ -3084,10 +3084,18 @@ struct Model::Impl {
             const auto * gw = static_cast<const float *>(w_norm.data());
             gpu->rms_norm({dhc_x, gw, dhc_xn, static_cast<size_t>(kata::HC_STREAMS), n_embd, eps, n_embd});
             const size_t n_down = want_inject ? (hc_rank + kata::HC_STREAMS) : hc_rank;
-            gpu_mm(*gpu, t_down, n_down, hc_dim, dhc_lo, w_down.data(), dhc_xn, daq);
-            gpu->hc_silu_scale(dhc_lo, hc_rank, hc_scale);
-            gpu_mm(*gpu, t_up, hc_dim, hc_rank, dhc_gate, w_up.data(), dhc_lo, daq);
-            gpu->hc_gate_mix(dhc_xn, dhc_gate, d_out, n_embd, kata::HC_STREAMS, hc_scale);
+            if (t_down == 8) {
+                gpu->hc_down_silu_q8_0(n_down, hc_rank, hc_dim, dhc_lo, w_down.data(), dhc_xn, hc_scale);
+            } else {
+                gpu_mm(*gpu, t_down, n_down, hc_dim, dhc_lo, w_down.data(), dhc_xn, daq);
+                gpu->hc_silu_scale(dhc_lo, hc_rank, hc_scale);
+            }
+            if (t_up == 8) {
+                gpu->hc_up_gate_mix_q8_0(n_embd, kata::HC_STREAMS, hc_rank, w_up.data(), dhc_lo, dhc_xn, d_out, hc_scale);
+            } else {
+                gpu_mm(*gpu, t_up, hc_dim, hc_rank, dhc_gate, w_up.data(), dhc_lo, daq);
+                gpu->hc_gate_mix(dhc_xn, dhc_gate, d_out, n_embd, kata::HC_STREAMS, hc_scale);
+            }
         };
 
         const bool gprof = prof;
@@ -3140,21 +3148,20 @@ struct Model::Impl {
                     // Concatenated [Q+gate (2*qw) | K (kv_stride) | V (kv_stride)]:
                     // 1 GEMV launch reads dnorm once instead of 3 launches.
                     gpu_mm(*gpu, gl.tq, 2 * qw + 2 * kv_stride, n_embd, dqkv, gl.wqkv.data(), dnorm, daq);
-                    gpu->split_q_gate_rows(dqkv, dq, dgate, 1, n_head, head_dim);
                     dk_use = dqkv + 2 * qw;
                     dv_use = dk_use + kv_stride;
                 } else {
+                    // The fused prep kernel reads Q+gate and K from dqkv even on
+                    // the fallback layout, so gather the separate GEMVs there.
                     gpu_mm(*gpu, gl.tq, 2 * qw, n_embd, dqkv, gl.wq.data(), dnorm, daq);
-                    gpu->split_q_gate_rows(dqkv, dq, dgate, 1, n_head, head_dim);
-                    gpu_mm(*gpu, gl.tk, kv_stride, n_embd, dk_use, gl.wk.data(), dnorm, daq);
+                    gpu_mm(*gpu, gl.tk, kv_stride, n_embd, dqkv + 2 * qw, gl.wk.data(), dnorm, daq);
                     gpu_mm(*gpu, gl.tv, kv_stride, n_embd, dv_use, gl.wv.data(), dnorm, daq);
+                    dk_use = dqkv + 2 * qw;
                 }
-                gpu->rms_norm_heads(dq, static_cast<const float *>(gl.q_norm.data()),
-                                    dq, n_head, head_dim, eps);
-                gpu->rms_norm_heads(dk_use, static_cast<const float *>(gl.k_norm.data()),
-                                    dk_use, n_head_kv, head_dim, eps);
-                gpu->rope_partial_neox(dq, 1, n_head, head_dim, rotary_dim, pos, rope_base, nullptr);
-                gpu->rope_partial_neox(dk_use, 1, n_head_kv, head_dim, rotary_dim, pos, rope_base, nullptr);
+                gpu->attn_qkv_prep_decode(dqkv, dq, dgate, dk_use,
+                                          static_cast<const float *>(gl.q_norm.data()),
+                                          static_cast<const float *>(gl.k_norm.data()),
+                                          n_head, n_head_kv, head_dim, rotary_dim, pos, rope_base, eps);
 
                 const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
                 if (placement.resolved.kv == Device::Gpu) {
@@ -3214,16 +3221,15 @@ struct Model::Impl {
                 gpu_mm(*gpu, gl.t_ssm_beta, 2 * ssm_dt_rank, n_embd, dspr, gl.ssm_beta.data(), dnorm, daq);
                 float * d_hist = static_cast<float *>(gpu_gdn_conv_hist.data()) + gdn_idx * (ssm_d_conv - 1) * conv_dim;
                 float * d_state = static_cast<float *>(gpu_gdn_state.data()) + gdn_idx * ssm_dt_rank * ssm_d_state * ssm_d_state;
-                gpu->gdn_conv_silu(dbcx, d_hist, static_cast<const float *>(gl.ssm_conv1d.data()),
-                                   dspr + 2 * ssm_dt_rank, 1, conv_dim, ssm_d_conv - 1);
-                gpu->gdn_delta(dspr + 2 * ssm_dt_rank,
-                               dspr + ssm_dt_rank, dspr,
-                               static_cast<const float *>(gl.ssm_dt_bias.data()),
-                               static_cast<const float *>(gl.ssm_a.data()),
-                               dbcx + conv_dim,
-                               static_cast<const float *>(gl.ssm_norm.data()),
-                               d_state, dattn,
-                               1, ssm_n_group, ssm_dt_rank, ssm_d_state, eps, true);
+                gpu->gdn_decode_step(dbcx, d_hist, static_cast<const float *>(gl.ssm_conv1d.data()),
+                                     dspr + 2 * ssm_dt_rank,
+                                     dspr + ssm_dt_rank, dspr,
+                                     static_cast<const float *>(gl.ssm_dt_bias.data()),
+                                     static_cast<const float *>(gl.ssm_a.data()),
+                                     dbcx + conv_dim,
+                                     static_cast<const float *>(gl.ssm_norm.data()),
+                                     d_state, dattn,
+                                     ssm_n_group, ssm_dt_rank, ssm_d_state, ssm_d_conv - 1, eps, true);
                 gpu_mm(*gpu, gl.t_ssm_out, n_embd, ssm_d_inner, dspr, gl.ssm_out.data(), dattn, daq);
                 gpu->hc_combine(dhc_x, dspr, dhc_lo + hc_rank, n_embd, kata::HC_STREAMS, hc_scale);
                 ++gdn_idx;
@@ -3287,7 +3293,7 @@ struct Model::Impl {
             // Shared expert computes into gpu_shexp_out/gpu_shexp_logit using dnorm + dgate/dup
             // (disjoint from ddown and gpu_moe_gu), so on CPU/hybrid MoE layers we queue it
             // BEFORE run_cpu_experts() to overlap GPU shared-expert work with CPU MoE GEMVs.
-            auto launch_shexp_compute = [&]() {
+            auto launch_shexp_compute = [&](bool fused_down = false) {
                 if (!gl.shexp_gu.valid() && !gl.shexp_gate.valid()) return;
                 gpu->gemv_f32({1, n_embd, static_cast<float *>(gpu_shexp_logit.data()),
                                static_cast<const float *>(gl.shexp_gate_inp.data()), dnorm});
@@ -3302,8 +3308,14 @@ struct Model::Impl {
                     gpu_mm(*gpu, gl.t_shexp_u, n_ff_exp, n_embd, dup, gl.shexp_up.data(), dnorm, daq);
                     gpu->silu_mul({dgate, dup, dgate, n_ff_exp});
                 }
-                gpu_mm(*gpu, gl.t_shexp_d, n_embd, n_ff_exp,
-                       static_cast<float *>(gpu_shexp_out.data()), gl.shexp_down.data(), dgate, daq);
+                if (fused_down && gl.t_shexp_d == 8) {
+                    // ddown already contains the full routed sum on this path.
+                    gpu->shexp_down_add_q8_0(n_embd, n_ff_exp, ddown, gl.shexp_down.data(), dgate,
+                                             static_cast<const float *>(gpu_shexp_logit.data()));
+                } else {
+                    gpu_mm(*gpu, gl.t_shexp_d, n_embd, n_ff_exp,
+                           static_cast<float *>(gpu_shexp_out.data()), gl.shexp_down.data(), dgate, daq);
+                }
             };
             bool shexp_launched = false;
 
@@ -3471,9 +3483,14 @@ struct Model::Impl {
             {
                 const auto ts = gtick();
                 if (gl.shexp_gu.valid() || gl.shexp_gate.valid()) {
-                    if (!shexp_launched) launch_shexp_compute();
-                    gpu->add_sigmoid_scaled(ddown, static_cast<const float *>(gpu_shexp_out.data()),
-                                            static_cast<const float *>(gpu_shexp_logit.data()), n_embd);
+                    if (!shexp_launched) {
+                        launch_shexp_compute(true);
+                    } else {
+                        // The deferred hybrid/CPU path must consume gpu_shexp_out;
+                        // reusing dgate here races the queued gate GEMV with CPU work.
+                        gpu->add_sigmoid_scaled(ddown, static_cast<const float *>(gpu_shexp_out.data()),
+                                                static_cast<const float *>(gpu_shexp_logit.data()), n_embd);
+                    }
                 }
                 gpu->hc_combine(dhc_x, ddown, dhc_lo + hc_rank, n_embd, kata::HC_STREAMS, hc_scale);
                 gadd(t_shexp, ts);
@@ -3887,6 +3904,18 @@ void Model::load(const std::string & path, size_t n_ctx) {
         mem_prof.scratch_bytes = conv_bytes + decode_scratch + prefill_fixed + prefill_moe + rope_bytes;
     }
     const Backend * gpu = gpu_backend();
+    if (m.is_qwen4exp) {
+        // GDN history/state are model-owned device buffers, not GGUF tensors.
+        // Account for their real 32 MB footprint before choosing expert residency.
+        const size_t conv_dim = 2 * m.ssm_n_group * m.ssm_d_state + m.ssm_d_inner;
+        const size_t gdn_layers = m.n_layer - (m.n_layer + 3) / 4;
+        mem_prof.scratch_bytes += gdn_layers * (
+            (m.ssm_d_conv - 1) * conv_dim * sizeof(float) +
+            m.ssm_dt_rank * m.ssm_d_state * m.ssm_d_state * sizeof(float));
+    }
+    // Mixed Qwen4 quants make expert slabs layer-dependent. Sum gate+up+down
+    // exactly once per (layer, expert), rather than averaging over all tensors.
+    std::vector<size_t> qwen4_layer_exp_bytes(m.n_layer, 0);
     for (const GgufTensor & t : f.tensors()) {
         // qwen4exp keeps token_embd, per_layer_token_embd (10.7 GiB), PLE
         // projections, indexer, and blk.>=n_layer (MTP draft layer) on CPU,
@@ -3907,12 +3936,26 @@ void Model::load(const std::string & path, size_t n_ctx) {
                             t.name.find("ffn_up_exps.weight") != std::string::npos ||
                             t.name.find("ffn_down_exps.weight") != std::string::npos;
         if (is_exp) {
-            if (m.n_expert > 0) mem_prof.expert_bytes += t_bytes / m.n_expert;
+            if (m.n_expert > 0) {
+                mem_prof.expert_bytes += t_bytes / m.n_expert;
+                if (m.is_qwen4exp && t.name.rfind("blk.", 0) == 0) {
+                    const size_t il = std::stoull(t.name.substr(4, t.name.find('.', 4) - 4));
+                    if (il < qwen4_layer_exp_bytes.size())
+                        qwen4_layer_exp_bytes[il] += t_bytes / m.n_expert;
+                }
+            }
         } else {
             mem_prof.fixed_bytes += t_bytes;
         }
     }
     if (m.n_moe_layer > 0) mem_prof.expert_bytes /= m.n_moe_layer;
+    if (m.is_qwen4exp && m.n_expert > 0) {
+        mem_prof.expert_bytes_by_index.resize(mem_prof.total_experts());
+        for (size_t il = 0; il < m.n_moe_layer; ++il)
+            std::fill(mem_prof.expert_bytes_by_index.begin() + il * m.n_expert,
+                      mem_prof.expert_bytes_by_index.begin() + (il + 1) * m.n_expert,
+                      qwen4_layer_exp_bytes[il]);
+    }
     const DeviceCaps caps = gpu ? gpu->device_caps() : DeviceCaps{};
     m.placement = resolve_placement(m.cfg.placement, mem_prof, caps);
 

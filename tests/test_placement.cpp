@@ -128,6 +128,35 @@ TEST(Placement, RejectsImpossiblePlacementsLoudly) {
     EXPECT_THROW((void)kata::resolve_placement(bad_bmp, p, gpu_with_vram(16384)), std::runtime_error);
 }
 
+TEST(Placement, MixedQuantLayersUseExactBytesAndWholeLayers) {
+    // Qwen4 tail: blk.32..39 are 562 MiB while earlier layers are 448 MiB.
+    // A 450 MiB remainder must not split one heavy layer into 204/256 experts.
+    kata::ModelMemoryProfile p;
+    p.n_moe_layers = 3;
+    p.n_experts_per_layer = 4;
+    p.expert_bytes = 100;
+    p.expert_bytes_by_index = {100, 100, 100, 100,
+                               100, 100, 100, 100,
+                               140, 140, 140, 140};
+    kata::Placement req;
+    req.auto_place = true;
+    req.vram_budget_bytes = 450;
+    const kata::DeviceCaps caps = gpu_with_vram(1);
+    const kata::PlacementPlan plan = kata::resolve_placement(req, p, caps);
+    EXPECT_EQ(plan.experts_on_gpu_count, 4u);
+    EXPECT_EQ(plan.experts_vram_bytes, 400u);
+    EXPECT_EQ(plan.vram_required_bytes, 400u);
+    for (size_t e = 0; e < 4; ++e) EXPECT_EQ(plan.resolved.expert_bitmap[e], 1);
+    for (size_t e = 4; e < p.total_experts(); ++e) EXPECT_EQ(plan.resolved.expert_bitmap[e], 0);
+
+    req.vram_budget_bytes = 560;
+    const kata::PlacementPlan tail = kata::resolve_placement(req, p, caps);
+    EXPECT_EQ(tail.experts_on_gpu_count, 4u);
+    EXPECT_EQ(tail.experts_vram_bytes, 400u);
+    EXPECT_EQ(tail.resolved.expert_bitmap[0], 1);
+    EXPECT_EQ(tail.resolved.expert_bitmap[8], 0);
+}
+
 TEST(Placement, AutoPlaceLongContextWindows64k128k256k) {
     // 7900 XT-like 20464 MiB VRAM with 1536 MiB WDDM headroom + ~128 MiB scratch.
     const kata::DeviceCaps gpu = gpu_with_vram(20000);

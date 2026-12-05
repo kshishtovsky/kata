@@ -3589,3 +3589,5 @@ Note the numbering collisions: the `EXP-0095`/`EXP-0097` mentions in
 | EXP-0103 | GPU perplexity quality gate | SHIPPED | `tools/pata_ppl.cpp:20`; `KATA_PPL_GPU=1`, commit `b9b2146` |
 | EXP-0104 | TileMix FP16 LDS tiles | SHIPPED-UNMEASURED | `src/hip/hip_kernels.hip:2907`; commit `8835e79` |
 | EXP-0105 | Sparse prefill | SHIPPED-UNMEASURED | commit `8835e79` | |
+
+| EXP-0106 | Qwen4 fused decode + exact mixed-quant placement | PASSED | `docs/experiments/EXP-0106.md`: coherent greedy Qwen4-35B-A3B decode, **70.43 tok/s** at 18500 MiB budget and **68.22 tok/s** default auto; HC/GDN/attn-prep/shared-expert launch fusion, exact per-layer expert bytes, GDN scratch accounting, 2 GiB WDDM headroom. Standalone fused-kernel tests passed while model output was corrupt; bisect found the shared-expert deferred join was reusing live `dgate`, proving model-level greedy validation is mandatory. |

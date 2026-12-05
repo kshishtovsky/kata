@@ -5,8 +5,9 @@ runtime dependencies.
 
 ## Status
 
-Hybrid CPU/HIP (RDNA3 `gfx1100`) inference for `lfm2moe` (attention + shortconv)
-and `qwen35` (Gated DeltaNet + periodic Gated Full Attention), with heatmap-based
+Hybrid CPU/HIP (RDNA3 `gfx1100`) inference for `lfm2moe` (attention + shortconv),
+`qwen35` (Gated DeltaNet + periodic Gated Full Attention), and `qwen4exp` (4-stream
+Hyper-Connections, PLE, GDN, 256-expert MoE), with heatmap-based
 hybrid placement (per-stage CPU vs VRAM residency), BPE tokenizer loaded from the
 GGUF, an OpenAI-compatible HTTP/SSE server, and optional rocBLAS/hipBLASLt loaded
 at runtime (`KATA_USE_ROCBLAS` / `KATA_USE_HIPBLASLT`).

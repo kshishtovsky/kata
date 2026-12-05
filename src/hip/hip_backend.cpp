@@ -485,6 +485,44 @@ public:
         hip_kernels::add_sigmoid_scaled(stream_, dst, src, d_logit, n);
     }
 
+    void hc_down_silu_q8_0(size_t n_down, size_t n_silu, size_t cols, float * out,
+                           const void * w_q8_0, const float * x, float scale) const override {
+        hip_kernels::hc_down_silu_q8_0(stream_, n_down, n_silu, cols, out, w_q8_0, x, scale);
+    }
+
+    void hc_up_gate_mix_q8_0(size_t n_embd, size_t n_streams, size_t cols,
+                             const void * w_q8_0, const float * lo, const float * xn,
+                             float * out, float scale) const override {
+        hip_kernels::hc_up_gate_mix_q8_0(stream_, n_embd, n_streams, cols, w_q8_0, lo, xn,
+                                         out, scale);
+    }
+
+    void gdn_decode_step(const float * qkv, float * conv_hist, const float * conv_w,
+                         float * qkv_conv, const float * alpha, const float * beta,
+                         const float * dt_bias, const float * ssm_a, const float * z,
+                         const float * ssm_norm, float * state, float * out,
+                         size_t n_k_heads, size_t n_v_heads, size_t head_dim,
+                         size_t d_conv, float eps, bool sigmoid_z) const override {
+        hip_kernels::gdn_decode_step(stream_, qkv, conv_hist, conv_w, qkv_conv, alpha, beta,
+                                     dt_bias, ssm_a, z, ssm_norm, state, out,
+                                     n_k_heads, n_v_heads, head_dim, d_conv, eps, sigmoid_z);
+    }
+
+    void shexp_down_add_q8_0(size_t rows, size_t cols, float * dst,
+                             const void * w_q8_0, const float * x,
+                             const float * d_logit) const override {
+        hip_kernels::shexp_down_add_q8_0(stream_, rows, cols, dst, w_q8_0, x, d_logit);
+    }
+
+    void attn_qkv_prep_decode(const float * dqkv, float * dq, float * dgate, float * dk_inout,
+                              const float * q_norm, const float * k_norm, size_t n_head,
+                              size_t n_head_kv, size_t head_dim, size_t rotary_dim, size_t pos,
+                              float theta_base, float eps) const override {
+        hip_kernels::attn_qkv_prep_decode(stream_, dqkv, dq, dgate, dk_inout, q_norm, k_norm,
+                                          n_head, n_head_kv, head_dim, rotary_dim, pos,
+                                          theta_base, eps);
+    }
+
     void silu_mul_strided(const float * gu, float * out, size_t m, size_t n_ff) const override {
         hip_kernels::silu_mul_strided(stream_, gu, out, m, n_ff);
     }
