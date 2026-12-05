@@ -53,7 +53,8 @@ void run_chunk(const std::vector<float> & bcx, const std::vector<float> & kern,
     float * bx = seq.data() + hist * nc;
     kata::shortconv_bx(bcx.data(), bx, m, nc);
     kata::shortconv_conv(bx, bcx.data(), m, nc, ntaps, kern.data(), out.data());
-    std::memcpy(seq.data(), seq.data() + m * nc, hist * nc * sizeof(float));
+    // Ranges overlap when m < hist (the single-row-chunk test); memcpy would be UB.
+    std::memmove(seq.data(), seq.data() + m * nc, hist * nc * sizeof(float));
 }
 
 } // namespace
@@ -68,9 +69,13 @@ TEST(ShortConv, MatchesDefinitionOnAContiguousChunk) {
     run_chunk(bcx, kern, seq, m, nc, ntaps, got);
     reference(std::vector<float>(hist * nc, 0.0f), bcx, kern, m, nc, ntaps, want);
 
-    // The vector path contracts into an FMA; the reference does not, so allow
-    // a few ulps rather than demanding bit equality.
-    for (size_t i = 0; i < got.size(); ++i) ASSERT_NEAR(got[i], want[i], 1e-7f) << "index " << i;
+    // The vector path contracts into an FMA; the reference does not, so use a
+    // relative tolerance: the gap is a few ulps of the magnitude (an absolute
+    // 1e-7 failed at values near 0.61 on amdclang).
+    for (size_t i = 0; i < got.size(); ++i) {
+        const float scale = std::fmax(1.0f, std::fmax(std::fabs(got[i]), std::fabs(want[i])));
+        ASSERT_NEAR(got[i], want[i], 1e-6f * scale) << "index " << i;
+    }
 }
 
 TEST(ShortConv, HistoryCarriesAcrossChunksLikeOneLongRun) {

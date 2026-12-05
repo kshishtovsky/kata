@@ -6328,6 +6328,19 @@ namespace {
 // pass over chunk_states then applies S_start <- exp(g_total)·S_start + S_local
 // so the expensive per-chunk work stays parallel while the inter-chunk
 // recurrence is O(n_chunks · head_dim²) instead of O(m · head_dim²).
+// T2.3: Chunked UT-transform GDN prefill (FLA / Yang et al. 2024).
+// For a chunk of length cl <= CHUNK with incoming state S_in:
+//   S_t = exp(g_t) S_{t-1} + b_t (v_t - exp(g_t) S_{t-1} k_t) k_t^T
+// With cumulative log-decay G_r = sum_{i=0..r} g_i:
+//   T_{r,c} = I + tril(b_r exp(G_r - G_c) (k_r . k_c), -1)  (note: + sign!)
+//   A = T^{-1}  (unit lower triangular)
+//   W = A * (b_r exp(G_r) k_r)         [cl x D]
+//   U = A * (b_r v_r)                  [cl x D]
+//   U_new = U - W * S_in^T             (where S_in is [D_v x D_k], row-major [v][k])
+//   S_end = exp(G_{cl-1}) S_in + sum_{r=0..cl-1} U_new[r] (exp(G_{cl-1} - G_r) k_r)^T
+// Note: each chunk's T^{-1}, W, U are completely independent of S_in; the
+// inter-chunk recurrence only multiplies S_in by W (a [cl x D] GEMM) and
+// updates S_end. Output is computed directly via intra-chunk attention + S_in * q.
 __global__ void gdn_chunk_coeffs_kernel(const float * __restrict__ qkv_conv,
                                         const float * __restrict__ alpha,
                                         const float * __restrict__ beta,
@@ -6335,9 +6348,7 @@ __global__ void gdn_chunk_coeffs_kernel(const float * __restrict__ qkv_conv,
                                         const float * __restrict__ ssm_a,
                                         size_t m, size_t n_k_heads, size_t n_v_heads,
                                         size_t head_dim, size_t chunk, size_t n_chunks,
-                                        float * __restrict__ p_mat,
                                         float * __restrict__ u_mat,
-                                        float * __restrict__ t_mat,
                                         float * __restrict__ w_mat,
                                         float * __restrict__ g_cum) {
     const size_t vh = blockIdx.x;
@@ -6353,204 +6364,215 @@ __global__ void gdn_chunk_coeffs_kernel(const float * __restrict__ qkv_conv,
     const float dt_b = dt_bias[vh];
     const float a_val = ssm_a[vh];
 
-    // Per-chunk scalar decays (only the first `cl` threads compute them).
+    __shared__ float s_g[16];
+    __shared__ float s_b[16];
+    __shared__ float s_T[16][16];
+    __shared__ float s_A[16][16];
+
     if (tid < cl) {
         const size_t tok = tok0 + tid;
         const float al = alpha[tok * n_v_heads + vh] + dt_b;
         const float sp = (al > 20.0f) ? al : log1pf(expf(al));
-        g_cum[(vh * n_chunks + ci) * chunk + tid] = a_val * sp;
+        s_g[tid] = a_val * sp;
+        s_b[tid] = 1.0f / (1.0f + expf(-beta[tok * n_v_heads + vh]));
     }
     __syncthreads();
 
-    // g_cum holds log-decay per token; prefix-scan it serially (chunk ≤ 64).
+    // Prefix sum of log-decay within chunk: G_r = sum_{i=0..r} g_i.
     if (tid == 0) {
         float acc = 0.0f;
         for (size_t i = 0; i < cl; ++i) {
-            acc += g_cum[(vh * n_chunks + ci) * chunk + i];
+            acc += s_g[i];
+            s_g[i] = acc;
             g_cum[(vh * n_chunks + ci) * chunk + i] = acc;
         }
     }
     __syncthreads();
-    const float g_total = g_cum[(vh * n_chunks + ci) * chunk + (cl - 1)];
 
-    // w = exp(g_total - g_i) * β_i * k_i ; p = β_i * k_i ; u = β_i * v_i
-    for (size_t i = tid; i < cl * head_dim; i += blockDim.x) {
-        const size_t r = i / head_dim;
-        const size_t d = i % head_dim;
-        const size_t tok = tok0 + r;
-        const float * row = qkv_conv + tok * conv_dim;
-        const float k_i = row[key_dim + kh * head_dim + d];
-        const float b = 1.0f / (1.0f + expf(-beta[tok * n_v_heads + vh]));
-        const float gi = g_cum[(vh * n_chunks + ci) * chunk + r];
-        p_mat[((vh * n_chunks + ci) * chunk + r) * head_dim + d] = b * k_i;
-        u_mat[((vh * n_chunks + ci) * chunk + r) * head_dim + d] = b * row[2 * key_dim + vh * head_dim + d];
-        w_mat[((vh * n_chunks + ci) * chunk + r) * head_dim + d] = expf(g_total - gi) * b * k_i;
-    }
-    __syncthreads();
-
-    // T = I - tril(p·k^T, -1), then forward-substitution invert in place.
-    for (size_t i = tid; i < cl * cl; i += blockDim.x) {
-        const size_t r = i / cl, c = i % cl;
-        float acc = 0.0f;
+    // Build T_{r,c} = b_r * exp(G_r - G_c) * (k_r . k_c) for r > c, I on diag.
+    // Loop with stride blockDim.x so cl * cl up to 256 (CHUNK=16) is covered.
+    for (size_t idx = tid; idx < cl * cl; idx += blockDim.x) {
+        const size_t r = idx / cl;
+        const size_t c = idx % cl;
+        float val = (r == c) ? 1.0f : 0.0f;
         if (r > c) {
-            const float * pr = p_mat + ((vh * n_chunks + ci) * chunk + r) * head_dim;
-            const float * row = qkv_conv + (tok0 + c) * conv_dim + key_dim + kh * head_dim;
-            for (size_t d = 0; d < head_dim; ++d) acc += pr[d] * row[d];
+            const float * kr = qkv_conv + (tok0 + r) * conv_dim + key_dim + kh * head_dim;
+            const float * kc = qkv_conv + (tok0 + c) * conv_dim + key_dim + kh * head_dim;
+            float dot = 0.0f;
+            for (size_t d = 0; d < head_dim; ++d) dot += kr[d] * kc[d];
+            val = s_b[r] * expf(s_g[r] - s_g[c]) * dot;
         }
-        t_mat[((vh * n_chunks + ci) * chunk + r) * chunk + c] = (r == c) ? 1.0f : -acc;
+        s_T[r][c] = val;
+        s_A[r][c] = (r == c) ? 1.0f : 0.0f;
     }
     __syncthreads();
-    // Invert lower-triangular unit matrix by repeated substitution per column.
-    // Column `c` is finalised in iteration c; later columns read only finalised
-    // entries from earlier columns plus the same-column entries above the
-    // diagonal, which are computed in increasing r order within the iteration.
-    for (size_t c = 0; c < cl; ++c) {
-        if (tid == 0) {
-            for (size_t r = c + 1; r < cl; ++r) {
-                float acc = t_mat[((vh * n_chunks + ci) * chunk + r) * chunk + c];
-                for (size_t k = c; k < r; ++k) {
-                    acc -= t_mat[((vh * n_chunks + ci) * chunk + r) * chunk + k]
-                         * t_mat[((vh * n_chunks + ci) * chunk + k) * chunk + c];
-                }
-                t_mat[((vh * n_chunks + ci) * chunk + r) * chunk + c] = acc;
+
+    // Forward-substitution inversion A = T^{-1} (cl <= 16).
+    // Row r depends on rows c..r-1; parallelise over columns c < r.
+    for (size_t r = 1; r < cl; ++r) {
+        if (tid < r) {
+            const size_t c = tid;
+            float sum = 0.0f;
+            for (size_t j = c; j < r; ++j) sum += s_T[r][j] * s_A[j][c];
+            s_A[r][c] = -sum;
+        }
+        __syncthreads();
+    }
+
+    // U[r, d] = sum_{c<=r} A[r,c] * (b_c * v_c[d])
+    // W[r, d] = sum_{c<=r} A[r,c] * (b_c * exp(G_c) * k_c[d])
+    // Each thread tid == d handles all r = 0..cl-1 for column d (head_dim == 128).
+    if (tid < head_dim) {
+        const size_t d = tid;
+        float bv[16];
+        float bgek[16];
+        for (size_t c = 0; c < cl; ++c) {
+            const float * row = qkv_conv + (tok0 + c) * conv_dim;
+            bv[c] = s_b[c] * row[2 * key_dim + vh * head_dim + d];
+            bgek[c] = s_b[c] * expf(s_g[c]) * row[key_dim + kh * head_dim + d];
+        }
+        for (size_t r = 0; r < cl; ++r) {
+            float su = 0.0f, sw = 0.0f;
+            for (size_t c = 0; c <= r; ++c) {
+                const float a_rc = s_A[r][c];
+                su += a_rc * bv[c];
+                sw += a_rc * bgek[c];
             }
+            u_mat[((vh * n_chunks + ci) * chunk + r) * head_dim + d] = su;
+            w_mat[((vh * n_chunks + ci) * chunk + r) * head_dim + d] = sw;
         }
-        __syncthreads();
-    }
-
-    // U = T⁻¹ · u ; W = T⁻¹ · w
-    for (size_t i = tid; i < cl * head_dim; i += blockDim.x) {
-        const size_t r = i / head_dim, d = i % head_dim;
-        float su = 0.0f, sw = 0.0f;
-        for (size_t k = 0; k <= r; ++k) {
-            const float tv = t_mat[((vh * n_chunks + ci) * chunk + r) * chunk + k];
-            su += tv * u_mat[((vh * n_chunks + ci) * chunk + k) * head_dim + d];
-            sw += tv * w_mat[((vh * n_chunks + ci) * chunk + k) * head_dim + d];
-        }
-        u_mat[((vh * n_chunks + ci) * chunk + r) * head_dim + d] = su;
-        w_mat[((vh * n_chunks + ci) * chunk + r) * head_dim + d] = sw;
     }
 }
 
-// Local chunk contribution S_local = Σ_i U_i k_i^T (no cross-chunk reads).
-__global__ void gdn_chunk_state_kernel(const float * __restrict__ qkv_conv,
-                                       size_t m, size_t n_k_heads, size_t n_v_heads,
-                                       size_t head_dim, size_t chunk, size_t n_chunks,
-                                       const float * __restrict__ u_mat,
-                                       const float * __restrict__ g_cum,
-                                       float * __restrict__ chunk_states) {
-    const size_t vh = blockIdx.x;
-    const size_t ci = blockIdx.y;
-    const size_t j0 = static_cast<size_t>(blockIdx.z) * 8;
-    const size_t tid = threadIdx.x;
-    if (vh >= n_v_heads || ci >= n_chunks || j0 >= head_dim) return;
-    const size_t key_dim = n_k_heads * head_dim;
-    const size_t conv_dim = 2 * key_dim + n_v_heads * head_dim;
-    const size_t kh = vh % n_k_heads;
-    const size_t tok0 = ci * chunk;
-    const size_t cl = (tok0 + chunk <= m) ? chunk : (m - tok0);
-    float * s_head = chunk_states + ((vh * n_chunks + ci) * head_dim) * head_dim;
-
-    for (size_t i = tid; i < 8 * head_dim; i += blockDim.x) {
-        const size_t r = i / head_dim, d = i % head_dim;
-        float acc = 0.0f;
-        for (size_t t = 0; t < cl; ++t) {
-            const float u = u_mat[((vh * n_chunks + ci) * chunk + t) * head_dim + j0 + r];
-            const float k = qkv_conv[(tok0 + t) * conv_dim + key_dim + kh * head_dim + d];
-            acc += u * k;
-        }
-        s_head[(j0 + r) * head_dim + d] = acc;
-    }
-}
-
-// Sequential inter-chunk recurrence, one block per (v_head, row-tile):
-// S_0 = exp(g_0)·S_init + L_0 ; S_ci = exp(g_ci)·S_{ci-1} + L_ci.
-// chunk_states[vh][ci] enters holding L_ci and leaves holding S_ci.
-__global__ void gdn_chunk_accumulate_kernel(size_t n_v_heads, size_t head_dim,
-                                            size_t chunk, size_t n_chunks,
-                                            const float * __restrict__ g_cum,
-                                            const float * __restrict__ init_state,
-                                            float * __restrict__ chunk_states) {
+// Inter-chunk recurrence + output per (v_head, 8-row value tile).
+// Holds the 8 rows of state S[j0..j0+7, 0..127] in registers across all chunks,
+// doing 0 global state spills and 16x fewer barriers than token-serial gdn_delta_kernel.
+__global__ void gdn_chunk_recurrence_out_kernel(const float * __restrict__ qkv_conv,
+                                                const float * __restrict__ u_mat,
+                                                const float * __restrict__ w_mat,
+                                                const float * __restrict__ g_cum,
+                                                float * __restrict__ state,
+                                                float * __restrict__ out,
+                                                size_t m, size_t n_k_heads, size_t n_v_heads,
+                                                size_t head_dim, size_t chunk, size_t n_chunks,
+                                                float q_scale) {
     const size_t vh = blockIdx.x;
     const size_t j0 = static_cast<size_t>(blockIdx.y) * 8;
-    const size_t tid = threadIdx.x;
     if (vh >= n_v_heads || j0 >= head_dim) return;
-    for (size_t ci = 0; ci < n_chunks; ++ci) {
-        const float g_total = g_cum[(vh * n_chunks + ci) * chunk + (chunk - 1)];
-        float * s_head = chunk_states + ((vh * n_chunks + ci) * head_dim) * head_dim;
-        const float * prev = (ci == 0) ? (init_state + vh * head_dim * head_dim)
-                                       : (chunk_states + ((vh * n_chunks + ci - 1) * head_dim) * head_dim);
-        for (size_t i = tid; i < 8 * head_dim; i += blockDim.x) {
-            const size_t r = i / head_dim, d = i % head_dim;
-            const float p = prev[(j0 + r) * head_dim + d];
-            s_head[(j0 + r) * head_dim + d] = expf(g_total) * p + s_head[(j0 + r) * head_dim + d];
-        }
-        __syncthreads();
-    }
-}
-
-// Serial scan within one chunk, starting from chunk_states[ci-1].
-__global__ void gdn_chunk_scan_kernel(const float * __restrict__ qkv_conv,
-                                      const float * __restrict__ alpha,
-                                      const float * __restrict__ beta,
-                                      const float * __restrict__ dt_bias,
-                                      const float * __restrict__ ssm_a,
-                                      size_t m, size_t n_k_heads, size_t n_v_heads,
-                                      size_t head_dim, size_t chunk, size_t n_chunks,
-                                      float q_scale,
-                                      const float * __restrict__ chunk_states,
-                                      float * __restrict__ out) {
-    const size_t vh = blockIdx.x;
-    const size_t j0 = static_cast<size_t>(blockIdx.y) * 8;
-    const size_t ci = blockIdx.z;
-    if (vh >= n_v_heads || j0 >= head_dim || ci >= n_chunks) return;
-    const size_t tid = threadIdx.x;
+    const size_t tid = threadIdx.x;  // 0..127 == k-dimension d
     const size_t wave = tid >> 5;
     const size_t lane = tid & 31;
+
     const size_t key_dim = n_k_heads * head_dim;
     const size_t conv_dim = 2 * key_dim + n_v_heads * head_dim;
     const size_t kh = vh % n_k_heads;
-    const size_t tok0 = ci * chunk;
-    const size_t cl = (tok0 + chunk <= m) ? chunk : (m - tok0);
 
-    const float * s_src = chunk_states + ((vh * n_chunks + ci) * head_dim) * head_dim;
+    float * s_head = state + vh * head_dim * head_dim;
     float s[8];
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        s[r] = (tid < head_dim) ? s_src[(j0 + r) * head_dim + tid] : 0.0f;
+        s[r] = (tid < head_dim) ? s_head[(j0 + r) * head_dim + tid] : 0.0f;
     }
-    const float dt_b = dt_bias[vh];
-    const float a_val = ssm_a[vh];
-    __shared__ float red[4];
 
-    for (size_t r_tok = 0; r_tok < cl; ++r_tok) {
-        const size_t tok = tok0 + r_tok;
-        const float * row = qkv_conv + tok * conv_dim;
-        const float q_i = (tid < head_dim) ? (row[kh * head_dim + tid] * q_scale) : 0.0f;
-        const float k_i = (tid < head_dim) ? row[key_dim + kh * head_dim + tid] : 0.0f;
-        const float * v_row = row + 2 * key_dim + vh * head_dim;
-        const float al = alpha[tok * n_v_heads + vh] + dt_b;
-        const float sp = (al > 20.0f) ? al : log1pf(expf(al));
-        const float g = expf(a_val * sp);
-        const float b = 1.0f / (1.0f + expf(-beta[tok * n_v_heads + vh]));
+    __shared__ float s_g[16];
+    __shared__ float s_unew[16][8];   // u_new[t][r] for the 8 value rows of this block
+    __shared__ float s_qkt[16][16];   // M[t, c] = exp(G_t - G_c) * (q_t . k_c) * q_scale (c <= t)
+    __shared__ float s_sq[16][8];     // (S_in * q_t)[r] * exp(G_t) * q_scale
+    __shared__ float red[4][8];
+
+    for (size_t ci = 0; ci < n_chunks; ++ci) {
+        const size_t tok0 = ci * chunk;
+        const size_t cl = (tok0 + chunk <= m) ? chunk : (m - tok0);
+
+        if (tid < cl) s_g[tid] = g_cum[(vh * n_chunks + ci) * chunk + tid];
+        __syncthreads();
+        const float g_total = s_g[cl - 1];
+
+        // 1. Compute u_new[t][r] = U[t][j0+r] - (S_in[j0+r, :] . W[t, :])
+        //    and s_sq[t][r]      = exp(G_t) * (S_in[j0+r, :] . q_t) * q_scale
+        for (size_t t = 0; t < cl; ++t) {
+            const float wt = (tid < head_dim)
+                ? w_mat[((vh * n_chunks + ci) * chunk + t) * head_dim + tid] : 0.0f;
+            const float qt = (tid < head_dim)
+                ? (qkv_conv[(tok0 + t) * conv_dim + kh * head_dim + tid] * q_scale) : 0.0f;
+            const float eg = expf(s_g[t]);
+
+            // Reduce 8 rows of (s[r] * wt) across 128 threads in one barrier.
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                float v = s[r] * wt;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffull, v, off, 32);
+                if (lane == 0) red[wave][r] = v;
+            }
+            __syncthreads();
+            if (tid < 8) {
+                const float sw = red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
+                const float u = u_mat[((vh * n_chunks + ci) * chunk + t) * head_dim + j0 + tid];
+                s_unew[t][tid] = u - sw;
+            }
+
+            // Reduce 8 rows of (s[r] * qt) across 128 threads in one barrier.
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                float v = s[r] * qt;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffull, v, off, 32);
+                if (lane == 0) red[wave][r] = v;
+            }
+            __syncthreads();
+            if (tid < 8) {
+                const float sq = red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
+                s_sq[t][tid] = eg * sq;
+            }
+            __syncthreads();
+        }
+
+        // 2. Intra-chunk causal attention matrix M[t, c] = exp(G_t - G_c) * (q_t . k_c) * q_scale.
+        //    128 threads cover up to cl*(cl+1)/2 <= 136 entries in 2 iterations.
+        for (size_t idx = tid; idx < cl * cl; idx += blockDim.x) {
+            const size_t t = idx / cl;
+            const size_t c = idx % cl;
+            float val = 0.0f;
+            if (c <= t) {
+                const float * qt = qkv_conv + (tok0 + t) * conv_dim + kh * head_dim;
+                const float * kc = qkv_conv + (tok0 + c) * conv_dim + key_dim + kh * head_dim;
+                float dot = 0.0f;
+                for (size_t d = 0; d < head_dim; ++d) dot += qt[d] * kc[d];
+                val = expf(s_g[t] - s_g[c]) * dot * q_scale;
+            }
+            s_qkt[t][c] = val;
+        }
+        __syncthreads();
+
+        // 3. Emit outputs: out[tok0+t, vh, j0+r] = s_sq[t][r] + sum_{c<=t} M[t, c] * u_new[c][r].
+        //    cl * 8 <= 128 threads -> 1 thread per (t, r), no barrier needed.
+        if (tid < cl * 8) {
+            const size_t t = tid >> 3;
+            const size_t r = tid & 7;
+            float acc = s_sq[t][r];
+            for (size_t c = 0; c <= t; ++c) acc += s_qkt[t][c] * s_unew[c][r];
+            out[((tok0 + t) * n_v_heads + vh) * head_dim + j0 + r] = acc;
+        }
+
+        // 4. Advance register state: S_end = exp(G_{cl-1}) S_in + sum_t u_new[t] * (exp(G_{cl-1} - G_t) k_t)^T.
+        const float eg_tot = expf(g_total);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) s[r] *= eg_tot;
+        for (size_t t = 0; t < cl; ++t) {
+            const float kt = (tid < head_dim)
+                ? (expf(g_total - s_g[t]) * qkv_conv[(tok0 + t) * conv_dim + key_dim + kh * head_dim + tid])
+                : 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) s[r] += s_unew[t][r] * kt;
+        }
+        __syncthreads();
+    }
+
+    if (tid < head_dim) {
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            s[r] *= g;
-            float vp = s[r] * k_i;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) vp += __shfl_xor_sync(0xffffffffull, vp, off, 32);
-            if (lane == 0) red[wave] = vp;
-            __syncthreads();
-            const float v_pred = red[0] + red[1] + red[2] + red[3];
-            const float delta = b * (v_row[j0 + r] - v_pred);
-            s[r] += k_i * delta;
-            float o_val = s[r] * q_i;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) o_val += __shfl_xor_sync(0xffffffffull, o_val, off, 32);
-            if (lane == 0) red[wave] = o_val;
-            __syncthreads();
-            if (tid == 0) out[(tok * n_v_heads + vh) * head_dim + j0 + r] = red[0] + red[1] + red[2] + red[3];
-            __syncthreads();
+            s_head[(j0 + r) * head_dim + tid] = s[r];
         }
     }
 }
@@ -6613,65 +6635,39 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
     const dim3 grid(static_cast<unsigned int>(n_v_heads),
                     static_cast<unsigned int>((head_dim + 7) / 8));
 
-    // T2.3: chunked path only pays off past the barrier-tax crossover and only
-    // where the extra scratch fits; decode (m==1) and short prompts stay serial.
+    // T2.3: chunked UT-transform path cuts barriers ~8x and holds state in
+    // registers across chunks. Decode (m==1) and short prompts stay serial.
+    // ponytail: per-call hipMalloc scratch; reuse a persistent slab if prefill
+    // call count ever shows allocator overhead.
     constexpr size_t CHUNK = 16;
     const bool use_chunked = (m >= 64 && head_dim == 128);
     if (use_chunked) {
         const size_t n_chunks = (m + CHUNK - 1) / CHUNK;
-        const size_t states_bytes = n_v_heads * n_chunks * head_dim * head_dim * sizeof(float);
-        const size_t ph_bytes = n_v_heads * n_chunks * CHUNK * head_dim * sizeof(float);
-        const size_t t_bytes = n_v_heads * n_chunks * CHUNK * CHUNK * sizeof(float);
+        const size_t uw_bytes = n_v_heads * n_chunks * CHUNK * head_dim * sizeof(float);
         const size_t g_bytes = n_v_heads * n_chunks * CHUNK * sizeof(float);
         float * scratch = nullptr;
-        const size_t total = states_bytes + 3 * ph_bytes + t_bytes + g_bytes;
+        const size_t total = 2 * uw_bytes + g_bytes;
         if (hipMalloc(&scratch, total) == hipSuccess) {
-            float * chunk_states = scratch;
-            float * p_mat = scratch + states_bytes / sizeof(float);
-            float * u_mat = p_mat + ph_bytes / sizeof(float);
-            float * w_mat = u_mat + ph_bytes / sizeof(float);
-            float * t_mat = w_mat + ph_bytes / sizeof(float);
-            float * g_cum = t_mat + t_bytes / sizeof(float);
+            float * u_mat = scratch;
+            float * w_mat = u_mat + uw_bytes / sizeof(float);
+            float * g_cum = w_mat + uw_bytes / sizeof(float);
 
-            // Seed: chunk_states initially holds only the local contribution;
-            // gdn_chunk_accumulate_kernel applies the incoming state and the
-            // inter-chunk recurrence in one sequential pass per head/row-tile.
             hipLaunchKernelGGL(gdn_chunk_coeffs_kernel,
                                dim3(static_cast<unsigned int>(n_v_heads),
                                     static_cast<unsigned int>(n_chunks)),
                                dim3(128), 0, stream,
                                qkv_conv, alpha, beta, dt_bias, ssm_a,
                                m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
-                               p_mat, u_mat, t_mat, w_mat, g_cum);
-            hipLaunchKernelGGL(gdn_chunk_state_kernel,
-                               dim3(static_cast<unsigned int>(n_v_heads),
-                                    static_cast<unsigned int>(n_chunks),
-                                    static_cast<unsigned int>((head_dim + 7) / 8)),
-                               dim3(128), 0, stream,
-                               qkv_conv, m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
-                               u_mat, g_cum, chunk_states);
-            hipLaunchKernelGGL(gdn_chunk_accumulate_kernel,
-                               dim3(static_cast<unsigned int>(n_v_heads),
-                                    static_cast<unsigned int>((head_dim + 7) / 8)),
-                               dim3(128), 0, stream,
-                               n_v_heads, head_dim, CHUNK, n_chunks,
-                               g_cum, state, chunk_states);
-            hipLaunchKernelGGL(gdn_chunk_scan_kernel,
-                               dim3(static_cast<unsigned int>(n_v_heads),
-                                    static_cast<unsigned int>((head_dim + 7) / 8),
-                                    static_cast<unsigned int>(n_chunks)),
-                               dim3(128), 0, stream,
-                               qkv_conv, alpha, beta, dt_bias, ssm_a,
+                               u_mat, w_mat, g_cum);
+            hipLaunchKernelGGL(gdn_chunk_recurrence_out_kernel,
+                               grid, dim3(128), 0, stream,
+                               qkv_conv, u_mat, w_mat, g_cum, state, out,
                                m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
-                               q_scale, chunk_states, out);
-            // Final state = last chunk's state.
-            for (size_t vh = 0; vh < n_v_heads; ++vh) {
-                hipMemcpyAsync(state + vh * head_dim * head_dim,
-                               chunk_states + (vh * n_chunks + (n_chunks - 1)) * head_dim * head_dim,
-                               head_dim * head_dim * sizeof(float),
-                               hipMemcpyDeviceToDevice, stream);
-            }
-            hipFree(scratch);
+                               q_scale);
+            // Synchronize before hipFree: HIP's hipFree can sync or race if
+            // async kernels still read scratch.
+            (void)hipStreamSynchronize(stream);
+            (void)hipFree(scratch);
         } else {
             hipLaunchKernelGGL(gdn_delta_kernel, grid, dim3(128), 0, stream,
                                qkv_conv, alpha, beta, dt_bias, ssm_a, state, out,
