@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <cstring>
 #include <string>
@@ -65,12 +66,22 @@ public:
         });
         return *this;
     }
+    // ARRAY (type 9) of INT32 (elem type 5).
+    GgufBuilder & kv_i32_array(const std::string & k, const std::vector<int32_t> & v) {
+        kv_.push_back([k, v](Writer & w) {
+            w.str(k); w.le<uint32_t>(9); w.le<uint32_t>(5);
+            w.le<uint64_t>(v.size());
+            for (int32_t x : v) w.le<int32_t>(x);
+        });
+        return *this;
+    }
     GgufBuilder & tensor(const TensorSpec & t) {
         tensors_.push_back(t);
         return *this;
     }
     GgufBuilder & version(uint32_t v) { version_ = v; return *this; }
     GgufBuilder & magic(uint32_t m) { magic_ = m; return *this; }
+    GgufBuilder & fill(uint8_t v) { fill_ = v; return *this; }
 
     std::vector<uint8_t> build() {
         Writer w;
@@ -102,25 +113,39 @@ public:
             w.le<uint64_t>(offsets[i]);
         }
         w.pad_to(32);
-        // Data section: zeroes of the right total length.
-        w.b.resize(w.b.size() + cursor, 0);
+        // Data section: filler bytes of the right total length, so a shard
+        // mismatch shows up as wrong bytes rather than identical zeroes.
+        w.b.resize(w.b.size() + cursor, fill_);
         return w.b;
     }
 
     // Writes to a temp file and hands the path back; the caller owns removal.
+    // Fall back to the current directory when the system temp dir rejects the
+    // write (locked-down Windows runners map TMP to a non-writable location).
     std::string write_temp(const char * tag) {
+        const std::string name = "kata_gguf_test_" + std::string(tag) + ".gguf";
+        std::error_code ec;
+        const auto tmp = std::filesystem::temp_directory_path(ec);
+        if (!ec) {
+            const std::string path = (tmp / name).string();
+            if (write_file(path)) return path;
+        }
+        return write_file(name) ? name : std::string();
+    }
+
+    bool write_file(const std::string & path) {
         const std::vector<uint8_t> bytes = build();
-        const std::string path = std::string("/tmp/kata_gguf_test_") + tag + ".gguf";
         FILE * f = std::fopen(path.c_str(), "wb");
-        if (!f) return {};
+        if (!f) return false;
         std::fwrite(bytes.data(), 1, bytes.size(), f);
         std::fclose(f);
-        return path;
+        return true;
     }
 
 private:
     uint32_t magic_ = GGUF_MAGIC;
     uint32_t version_ = 3;
+    uint8_t fill_ = 0;
     std::vector<std::function<void(Writer &)>> kv_;
     std::vector<TensorSpec> tensors_;
 };
@@ -133,6 +158,20 @@ public:
 private:
     std::string path_;
 };
+
+std::string temp_path(const std::string & name) {
+    std::error_code ec;
+    const auto tmp = std::filesystem::temp_directory_path(ec);
+    if (!ec) {
+        const std::string probe = (tmp / "kata_gguf_probe.tmp").string();
+        if (FILE * f = std::fopen(probe.c_str(), "wb")) {
+            std::fclose(f);
+            std::remove(probe.c_str());
+            return (tmp / name).string();
+        }
+    }
+    return name;
+}
 
 } // namespace
 
@@ -161,6 +200,7 @@ TEST(Gguf, ReadsMetadataAndFindsTensors) {
     EXPECT_EQ(g.find("b.weight")->dims[0], 512u);
     EXPECT_EQ(g.find("b.weight")->dims[1], 2u);
     EXPECT_EQ(g.find("b.weight")->type, kQ4_K);
+    EXPECT_EQ(g.shard_count(), 1u);
     std::remove(path.c_str());
 }
 
@@ -198,7 +238,8 @@ TEST(Gguf, RejectsUnsupportedVersion) {
 
 TEST(Gguf, RejectsMissingFile) {
     kata::GgufFile g;
-    EXPECT_THROW(g.open("/tmp/kata_does_not_exist_xyz.gguf"), std::runtime_error);
+    EXPECT_THROW(g.open((std::filesystem::temp_directory_path() /
+                         "kata_does_not_exist_xyz.gguf").string()), std::runtime_error);
 }
 
 TEST(Gguf, RejectsMissingKeyRatherThanReturningZero) {
@@ -220,7 +261,7 @@ TEST(Gguf, RejectsTruncatedFile) {
     b.tensor({"w", kQ4_K, {2048, 4}});
     std::vector<uint8_t> bytes = b.build();
     bytes.resize(bytes.size() / 2);   // cut the data section in half
-    const std::string path = "/tmp/kata_gguf_test_trunc.gguf";
+    const std::string path = temp_path("kata_gguf_test_trunc.gguf");
     FILE * f = std::fopen(path.c_str(), "wb");
     ASSERT_NE(f, nullptr);
     std::fwrite(bytes.data(), 1, bytes.size(), f);
@@ -265,5 +306,112 @@ TEST(Gguf, AlignmentFallsBackTo32WhenAbsent) {
     kata::GgufFile g;
     g.open(path);
     EXPECT_EQ(g.alignment(), 32u);
+    std::remove(path.c_str());
+}
+
+TEST(Gguf, OpensMultiShardFromAnyShardPath) {
+    const std::string p1 = temp_path("kata_gguf_test_model-00001-of-00002.gguf");
+    const std::string p2 = temp_path("kata_gguf_test_model-00002-of-00002.gguf");
+    ASSERT_TRUE(GgufBuilder().kv_u32("blk", 1).fill(0xAA).tensor({"w1", kQ4_K, {2048, 4}}).write_file(p1));
+    ASSERT_TRUE(GgufBuilder().fill(0xBB).tensor({"w2", kQ4_K, {512, 2}}).write_file(p2));
+
+    // Opened via shard 2: the reader must normalise to the full shard set.
+    kata::GgufFile g;
+    g.open(p2);
+    ASSERT_EQ(g.shard_count(), 2u);
+    EXPECT_EQ(g.shard_path(0), p1);
+    EXPECT_EQ(g.shard_path(1), p2);
+    EXPECT_EQ(g.u32("blk"), 1u);   // metadata comes from shard 1
+
+    const auto * w1 = g.find("w1");
+    const auto * w2 = g.find("w2");
+    ASSERT_NE(w1, nullptr);
+    ASSERT_NE(w2, nullptr);
+    EXPECT_EQ(w1->shard_idx, 0u);
+    EXPECT_EQ(w2->shard_idx, 1u);
+
+    // Bytes must come from the right shard's mapping.
+    EXPECT_EQ(*static_cast<const uint8_t *>(g.data(*w1)), 0xAA);
+    EXPECT_EQ(*static_cast<const uint8_t *>(g.data(*w2)), 0xBB);
+
+    // tensor_file_offset is the shard-local data-section offset.
+    kata::GgufFile single;
+    single.open(p1);
+    const auto * w1s = single.find("w1");
+    ASSERT_NE(w1s, nullptr);
+    EXPECT_EQ(g.tensor_file_offset(*w1), single.tensor_file_offset(*w1s));
+    // w2 is shard 2's first tensor: its absolute offset is shard 2's data
+    // section start, not 0.
+    kata::GgufFile single2;
+    single2.open(p2);
+    const auto * w2s = single2.find("w2");
+    ASSERT_NE(w2s, nullptr);
+    EXPECT_EQ(g.tensor_file_offset(*w2), single2.tensor_file_offset(*w2s));
+    EXPECT_GT(g.tensor_file_offset(*w2), 0u);
+
+    // A missing shard must be a clear error, not a half-open model.
+    std::remove(p1.c_str());
+    kata::GgufFile bad;
+    EXPECT_THROW(bad.open(p1), std::runtime_error);
+    std::remove(p2.c_str());
+}
+
+TEST(Gguf, SliceRowsIsByteExactAcrossTypes) {
+    // cols=256 is a multiple of every block size here.
+    struct Case { uint32_t type; size_t bs, ts; const char * name; };
+    const Case cases[] = {
+        {0, 1, 4, "F32"}, {12, 256, 144, "Q4_K"}, {14, 256, 210, "Q6_K"},
+        {8, 32, 34, "Q8_0"}, {30, 1, 2, "BF16"}, {20, 32, 18, "IQ4_NL"},
+    };
+    for (const auto & c : cases) {
+        GgufBuilder b;
+        b.tensor({"w", c.type, {256, 8}});
+        const std::string path = b.write_temp("slice");
+        ASSERT_FALSE(path.empty()) << c.name;
+        kata::GgufFile g;
+        g.open(path);
+        const auto * t = g.find("w");
+        ASSERT_NE(t, nullptr) << c.name;
+
+        const uint64_t row_bytes = (256u / c.bs) * c.ts;
+        const kata::GgufTensor s = g.slice_rows(*t, 3, 2);
+        EXPECT_EQ(s.dims[0], 256u) << c.name;
+        EXPECT_EQ(s.dims[1], 2u) << c.name;
+        EXPECT_EQ(s.dims.size(), 2u) << c.name;
+        EXPECT_EQ(s.offset, t->offset + 3u * row_bytes) << c.name;
+        EXPECT_EQ(s.n_bytes, 2u * row_bytes) << c.name;
+        EXPECT_EQ(s.shard_idx, t->shard_idx) << c.name;
+        EXPECT_EQ(static_cast<const uint8_t *>(g.data(s)) -
+                  static_cast<const uint8_t *>(g.data(*t)), (ptrdiff_t)(3u * row_bytes)) << c.name;
+
+        // Out-of-range slices must throw, not clamp.
+        EXPECT_THROW(g.slice_rows(*t, 7, 2), std::runtime_error) << c.name;
+        EXPECT_THROW(g.slice_rows(*t, 0, 9), std::runtime_error) << c.name;
+        std::remove(path.c_str());
+    }
+}
+
+TEST(Gguf, ReadsI64MetadataArrays) {
+    GgufBuilder b;
+    b.kv_str("general.architecture", "qwen35")
+     .kv_i32_array("qwen35.feed_forward_length", {1024, 2048, -3})
+     .kv_i32_array("tokenizer.ggml.token_type", {1, 2})
+     .tensor({"w", kQ4_K, {256, 1}});
+    const std::string path = b.write_temp("i64arr");
+    kata::GgufFile g;
+    g.open(path);
+
+    const auto & ff = g.get_i64_array("qwen35.feed_forward_length");
+    ASSERT_EQ(ff.size(), 3u);
+    EXPECT_EQ(ff[0], 1024);
+    EXPECT_EQ(ff[1], 2048);
+    EXPECT_EQ(ff[2], -3);
+    EXPECT_TRUE(g.has_key("qwen35.feed_forward_length"));
+    EXPECT_THROW(g.get_i64_array("absent"), std::runtime_error);
+
+    // The legacy tokenizer i32 API is intact.
+    const auto & tt = g.i32_array("tokenizer.ggml.token_type");
+    ASSERT_EQ(tt.size(), 2u);
+    EXPECT_EQ(tt[1], 2);
     std::remove(path.c_str());
 }

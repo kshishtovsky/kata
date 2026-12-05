@@ -16,6 +16,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <dlfcn.h>
 #endif
 
 namespace kata {
@@ -25,6 +27,59 @@ void hip_check(hipError_t err, const char * what) {
     if (err != hipSuccess) {
         throw std::runtime_error(std::string("kata hip: ") + what + ": " + hipGetErrorString(err));
     }
+}
+
+// One-time runtime-DLL discovery for rocblas / hipblasLt (ADR 0002: resolved
+// once at init, never per call). Replaces the machine-specific hardcoded
+// G:\llm\bin\rocm fallback. Order: explicit env override -> bare name
+// (standard DLL search / PATH / executable dir) -> $ROCM_PATH|$HIP_PATH ->
+// directory of this executable. Returns nullptr when nothing loads.
+// maybe_unused: Windows-only today; keeps the Linux dlopen path warning-free.
+[[maybe_unused]] void * load_rocm_dll(const char * env_override, const char * dll_name) {
+#ifdef _WIN32
+    auto try_load = [](const std::string & path) -> void * {
+        return LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    };
+    void * h = nullptr;
+    if (env_override && env_override[0]) h = try_load(env_override);
+    if (!h) h = LoadLibraryA(dll_name);
+    if (!h) {
+        for (const char * root : {"ROCM_PATH", "HIP_PATH"}) {
+            if (const char * base = std::getenv(root)) {
+                h = try_load(std::string(base) + "\\bin\\" + dll_name);
+                if (h) break;
+            }
+        }
+    }
+    if (!h) {
+        char exe[MAX_PATH] = {0};
+        if (GetModuleFileNameA(nullptr, exe, MAX_PATH) > 0) {
+            std::string dir(exe);
+            const size_t slash = dir.find_last_of("\\/");
+            if (slash != std::string::npos) {
+                dir.resize(slash + 1);
+                h = try_load(dir + dll_name);
+            }
+        }
+    }
+    return h;
+#else
+    auto try_open = [](const std::string & path) -> void * {
+        return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    };
+    void * h = nullptr;
+    if (env_override && env_override[0]) h = try_open(env_override);
+    if (!h) h = dlopen(dll_name, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        for (const char * root : {"ROCM_PATH", "HIP_PATH"}) {
+            if (const char * base = std::getenv(root)) {
+                h = try_open(std::string(base) + "/lib/" + dll_name);
+                if (h) break;
+            }
+        }
+    }
+    return h;
+#endif
 }
 
 class HipBufferImpl final : public DeviceBufferImpl {
@@ -530,15 +585,7 @@ private:
     void init_hipblas() {
 #ifdef _WIN32
         if (!std::getenv("KATA_USE_ROCBLAS")) return;
-        HMODULE mod = LoadLibraryA("rocblas.dll");
-        if (!mod) {
-            if (const char * env = std::getenv("KATA_ROCBLAS_PATH")) {
-                mod = LoadLibraryExA(env, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-            }
-        }
-        if (!mod) {
-            mod = LoadLibraryExA("G:\\llm\\bin\\rocm\\rocblas.dll", nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-        }
+        HMODULE mod = static_cast<HMODULE>(load_rocm_dll(std::getenv("KATA_ROCBLAS_PATH"), "rocblas.dll"));
         if (!mod) return;
         auto create_fn = reinterpret_cast<rocblas_create_fn>(GetProcAddress(mod, "rocblas_create_handle"));
         auto destroy_fn = reinterpret_cast<rocblas_destroy_fn>(GetProcAddress(mod, "rocblas_destroy_handle"));
@@ -641,15 +688,7 @@ private:
     void init_hipblaslt() {
 #ifdef _WIN32
         if (!std::getenv("KATA_USE_HIPBLASLT")) return;
-        HMODULE mod = LoadLibraryA("libhipblaslt.dll");
-        if (!mod) {
-            if (const char * env = std::getenv("KATA_HIPBLASLT_PATH")) {
-                mod = LoadLibraryExA(env, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-            }
-        }
-        if (!mod) {
-            mod = LoadLibraryExA("G:\\llm\\bin\\rocm\\libhipblaslt.dll", nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-        }
+        HMODULE mod = static_cast<HMODULE>(load_rocm_dll(std::getenv("KATA_HIPBLASLT_PATH"), "libhipblaslt.dll"));
         if (!mod) return;
         auto create_fn = reinterpret_cast<lt_create_fn>(GetProcAddress(mod, "hipblasLtCreate"));
         auto destroy_fn = reinterpret_cast<lt_destroy_fn>(GetProcAddress(mod, "hipblasLtDestroy"));

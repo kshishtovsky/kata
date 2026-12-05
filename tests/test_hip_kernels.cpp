@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "kata/backend.h"
+#include "kata/gemv.h"
 #include "kata/gguf.h"
 #include "kata/quant.h"
 
@@ -699,6 +700,106 @@ TEST(HipKernels, TypedQuantDequantAndGemvMatchCpu) {
             }
         }
     }
+}
+
+TEST(HipKernels, ChunkedGdnPrefillMatchesSerialRef) {
+    // T2.3 regression pin: the chunked (UT-transform) GDN prefill path must
+    // reproduce the serial gdn_step_ref recurrence exactly in structure. A
+    // wrong T^-1, decay prefix, or chunk-entry state shows up immediately as
+    // drifting outputs/state, even though every chunk looks locally plausible.
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+
+    constexpr size_t m = 97;          // not a multiple of CHUNK=16 on purpose
+    constexpr size_t n_k_heads = 4, n_v_heads = 8, head_dim = 128;
+    constexpr float eps = 1e-6f;
+    const size_t key_dim = n_k_heads * head_dim;
+    const size_t conv_dim = 2 * key_dim + n_v_heads * head_dim;
+
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
+    std::vector<float> qkv(m * conv_dim), z(m * n_v_heads * head_dim);
+    for (float & v : qkv) v = nd(rng);
+    for (float & v : z) v = nd(rng);
+    std::vector<float> alpha(m * n_v_heads), beta(m * n_v_heads);
+    for (float & v : alpha) v = uf(rng);
+    for (float & v : beta) v = uf(rng);
+    std::vector<float> dt_bias(n_v_heads), ssm_a(n_v_heads), ssm_norm(head_dim);
+    for (float & v : dt_bias) v = uf(rng);
+    for (float & v : ssm_a) v = -std::fabs(uf(rng)) - 0.01f;  // decay < 1
+    for (float & v : ssm_norm) v = std::fabs(nd(rng)) + 0.1f;
+
+    // CPU oracle: one gdn_step_ref per token, then the same gated RMS norm.
+    std::vector<float> qkv_ref = qkv;
+    std::vector<float> ref_state(n_v_heads * head_dim * head_dim, 0.0f);
+    std::vector<float> want(m * n_v_heads * head_dim);
+    std::vector<float> step_qkv(qkv_ref.begin(), qkv_ref.begin() + conv_dim);
+    for (size_t t = 0; t < m; ++t) {
+        std::copy(qkv_ref.begin() + t * conv_dim, qkv_ref.begin() + (t + 1) * conv_dim, step_qkv.begin());
+        kata::gdn_step_ref(step_qkv.data(), alpha.data() + t * n_v_heads,
+                           beta.data() + t * n_v_heads, dt_bias.data(), ssm_a.data(),
+                           ref_state.data(), want.data() + t * n_v_heads * head_dim,
+                           n_k_heads, n_v_heads, head_dim, eps);
+        for (size_t vh = 0; vh < n_v_heads; ++vh) {
+            float * o = want.data() + (t * n_v_heads + vh) * head_dim;
+            const float * zr = z.data() + (t * n_v_heads + vh) * head_dim;
+            double ss = 0.0;
+            for (size_t d = 0; d < head_dim; ++d) ss += (double)o[d] * o[d];
+            const float inv = 1.0f / std::sqrt((float)(ss / head_dim) + eps);
+            for (size_t d = 0; d < head_dim; ++d) {
+                const float g = zr[d] / (1.0f + std::exp(-zr[d]));
+                o[d] = o[d] * inv * ssm_norm[d] * g;
+            }
+        }
+    }
+
+    auto dqkv = gpu->alloc_buffer(qkv.size() * sizeof(float));
+    auto dalpha = gpu->alloc_buffer(alpha.size() * sizeof(float));
+    auto dbeta = gpu->alloc_buffer(beta.size() * sizeof(float));
+    auto ddtb = gpu->alloc_buffer(dt_bias.size() * sizeof(float));
+    auto dssa = gpu->alloc_buffer(ssm_a.size() * sizeof(float));
+    auto dz = gpu->alloc_buffer(z.size() * sizeof(float));
+    auto dnorm = gpu->alloc_buffer(ssm_norm.size() * sizeof(float));
+    auto dstate = gpu->alloc_buffer(ref_state.size() * sizeof(float));
+    auto dout = gpu->alloc_buffer(want.size() * sizeof(float));
+    dqkv.upload(qkv.data(), qkv.size() * sizeof(float));
+    dalpha.upload(alpha.data(), alpha.size() * sizeof(float));
+    dbeta.upload(beta.data(), beta.size() * sizeof(float));
+    ddtb.upload(dt_bias.data(), dt_bias.size() * sizeof(float));
+    dssa.upload(ssm_a.data(), ssm_a.size() * sizeof(float));
+    dz.upload(z.data(), z.size() * sizeof(float));
+    dnorm.upload(ssm_norm.data(), ssm_norm.size() * sizeof(float));
+    std::vector<float> zeros(ref_state.size(), 0.0f);
+    dstate.upload(zeros.data(), zeros.size() * sizeof(float));
+
+    gpu->gdn_delta(static_cast<const float *>(dqkv.data()),
+                   static_cast<const float *>(dalpha.data()),
+                   static_cast<const float *>(dbeta.data()),
+                   static_cast<const float *>(ddtb.data()),
+                   static_cast<const float *>(dssa.data()),
+                   static_cast<const float *>(dz.data()),
+                   static_cast<const float *>(dnorm.data()),
+                   static_cast<float *>(dstate.data()),
+                   static_cast<float *>(dout.data()),
+                   m, n_k_heads, n_v_heads, head_dim, eps);
+    gpu->synchronize();
+
+    std::vector<float> got(want.size()), got_state(ref_state.size());
+    dout.download(got.data(), got.size() * sizeof(float));
+    dstate.download(got_state.data(), got_state.size() * sizeof(float));
+
+    double max_out = 0.0, max_state = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        max_out = std::max(max_out, (double)std::fabs(got[i] - want[i]));
+        EXPECT_NEAR(got[i], want[i], 2e-3f * std::max(1.0f, std::fabs(want[i]))) << "out idx " << i;
+    }
+    for (size_t i = 0; i < got_state.size(); ++i) {
+        max_state = std::max(max_state, (double)std::fabs(got_state[i] - ref_state[i]));
+        EXPECT_NEAR(got_state[i], ref_state[i], 2e-3f * std::max(1.0f, std::fabs(ref_state[i]))) << "state idx " << i;
+    }
+    RecordProperty("max_abs_out_diff", max_out);
+    RecordProperty("max_abs_state_diff", max_state);
 }
 
 } // namespace

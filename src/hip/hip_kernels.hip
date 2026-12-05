@@ -53,7 +53,31 @@ __device__ __forceinline__ int sdot4_dev(int a, int b, int c) {
 #endif
 }
 
-// Vectorised dword-loaded q6_K x q8_K sub-block dot product (EXP-0095).
+// Signed-signed variant for q6_K values stored biased by -32 in 6 bits.
+__device__ __forceinline__ int sdot4_ss_dev(int a, int b, int c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_sdot4(a, b, c, false);
+#else
+    (void)a; (void)b;
+    return c;
+#endif
+}
+
+// EXP-0095 sdot4 rewrite: unpack two 6-bit values into one signed byte each and
+// feed the hardware 4-way signed dot instead of 4 scalar imads. This cuts the
+// q6_K dequant dot from 16 imads + 16 sign-extends to 8 v_dot4_i32_i8 per lane.
+__device__ __forceinline__ unsigned int q6_pack4_dev(unsigned int lo, unsigned int hi, int shift) {
+    // lo/hi carry 4 bytes each; take 4 low bits of lo and 2 high bits of hi and
+    // sign-bias by -32, producing 4 signed bytes in one dword.
+    unsigned int r = 0;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int q = static_cast<int>(((lo >> (8 * k)) & 0x0Fu) | (((hi >> (8 * k + shift)) & 3u) << 4)) - 32;
+        r |= (static_cast<unsigned int>(q) & 0xFFu) << (8 * k);
+    }
+    return r;
+}
+
 __device__ inline float q6_K_block_dot(const kata::block_q6_K & blk,
                                        const kata::block_q8_K & ab,
                                        int lane) {
@@ -76,21 +100,17 @@ __device__ inline float q6_K_block_dot(const kata::block_q6_K & blk,
         __builtin_memcpy(&q8_2, q8 + l0 + 64, 4);
         __builtin_memcpy(&q8_3, q8 + l0 + 96, 4);
 
+        const unsigned int w0 = q6_pack4_dev(ql0, qh0, 0);
+        const unsigned int w1 = q6_pack4_dev(ql1, qh0, 2);
+        const unsigned int w2 = q6_pack4_dev(ql0 >> 4, qh0, 4);
+        const unsigned int w3 = q6_pack4_dev(ql1 >> 4, qh0, 6);
+
         int a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-        for (int k = 0; k < 4; ++k) {
-            const int sh = k * 8;
-            const unsigned int qlb = (ql0 >> sh) & 0xffu;
-            const unsigned int qlb2 = (ql1 >> sh) & 0xffu;
-            const unsigned int qhb = (qh0 >> sh) & 0xffu;
-            const int q1 = static_cast<int>((qlb & 0x0fu) | (((qhb >> 0) & 3u) << 4)) - 32;
-            const int q2 = static_cast<int>((qlb2 & 0x0fu) | (((qhb >> 2) & 3u) << 4)) - 32;
-            const int q3 = static_cast<int>((qlb >> 4) | (((qhb >> 4) & 3u) << 4)) - 32;
-            const int q4 = static_cast<int>((qlb2 >> 4) | (((qhb >> 6) & 3u) << 4)) - 32;
-            a0 += q1 * static_cast<int>(static_cast<signed char>((q8_0 >> sh) & 0xffu));
-            a1 += q2 * static_cast<int>(static_cast<signed char>((q8_1 >> sh) & 0xffu));
-            a2 += q3 * static_cast<int>(static_cast<signed char>((q8_2 >> sh) & 0xffu));
-            a3 += q4 * static_cast<int>(static_cast<signed char>((q8_3 >> sh) & 0xffu));
-        }
+        a0 = sdot4_ss_dev(static_cast<int>(w0), static_cast<int>(q8_0), a0);
+        a1 = sdot4_ss_dev(static_cast<int>(w1), static_cast<int>(q8_1), a1);
+        a2 = sdot4_ss_dev(static_cast<int>(w2), static_cast<int>(q8_2), a2);
+        a3 = sdot4_ss_dev(static_cast<int>(w3), static_cast<int>(q8_3), a3);
+
         const signed char * sc = blk.scales + half * 8;
         blk_sum += static_cast<float>(sc[is + 0]) * static_cast<float>(a0)
                  + static_cast<float>(sc[is + 2]) * static_cast<float>(a1)
@@ -535,22 +555,28 @@ __global__ void attn_decode_splitk_kernel(const float * __restrict__ q,
     const size_t lane = threadIdx.x & 31;
     const size_t wave = threadIdx.x >> 5; // 0..3
     const size_t qh0 = kvh * group;
-    const size_t d0 = lane;
-    const size_t d1 = lane + 32;
-    const bool has0 = d0 < head_dim;
-    const bool has1 = d1 < head_dim;
+    // T2.1: support head_dim up to 256 (Qwen4-35B-A3B / Qwen3.5). Each lane
+    // covers up to 8 dims (32 lanes * 8 = 256); smaller head_dim just masks
+    // the tail, so one kernel serves 64/128/256 without a separate slow path.
+    constexpr size_t MAX_D_PER_LANE = 8;
+    const size_t d_per_lane = (head_dim + 31) / 32;
+    const size_t d_base = lane * d_per_lane;
 
     const size_t head_off = kvh * n_ctx * head_dim;
     const size_t n_blk = head_dim >> 5;
     const size_t s_head_off = kvh * n_ctx * n_blk;
 
-    float q0[8] = {}, q1[8] = {};
-    float acc0[8] = {}, acc1[8] = {};
+    float q_reg[8][MAX_D_PER_LANE] = {};
+    float acc[8][MAX_D_PER_LANE] = {};
     float m_max[8], l_sum[8];
     const float sl2 = scale * ATTN_LOG2E;
     for (size_t g = 0; g < group && g < 8; ++g) {
-        q0[g] = has0 ? q[(qh0 + g) * head_dim + d0] * sl2 : 0.0f;
-        q1[g] = has1 ? q[(qh0 + g) * head_dim + d1] * sl2 : 0.0f;
+        for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+            const size_t d = d_base + j;
+            q_reg[g][j] = (j < d_per_lane && d < head_dim)
+                              ? q[(qh0 + g) * head_dim + d] * sl2
+                              : 0.0f;
+        }
         m_max[g] = -1e30f;
         l_sum[g] = 0.0f;
     }
@@ -559,60 +585,54 @@ __global__ void attn_decode_splitk_kernel(const float * __restrict__ q,
     const size_t t_start = split * chunk;
     const size_t t_end = (t_start + chunk < kv_len) ? (t_start + chunk) : kv_len;
     for (size_t t = t_start + wave; t < t_end; t += 4) {
-        float k0 = 0.0f, k1 = 0.0f, v0 = 0.0f, v1 = 0.0f;
-        if constexpr (DType == kata::KvDtype::Fp32) {
-            const float * kh = static_cast<const float *>(k_cache) + head_off;
-            const float * vh = static_cast<const float *>(v_cache) + head_off;
-            k0 = has0 ? kh[t * head_dim + d0] : 0.0f;
-            k1 = has1 ? kh[t * head_dim + d1] : 0.0f;
-            v0 = has0 ? vh[t * head_dim + d0] : 0.0f;
-            v1 = has1 ? vh[t * head_dim + d1] : 0.0f;
-        } else if constexpr (DType == kata::KvDtype::Fp16) {
-            const _Float16 * kh = static_cast<const _Float16 *>(k_cache) + head_off;
-            const _Float16 * vh = static_cast<const _Float16 *>(v_cache) + head_off;
-            k0 = has0 ? static_cast<float>(kh[t * head_dim + d0]) : 0.0f;
-            k1 = has1 ? static_cast<float>(kh[t * head_dim + d1]) : 0.0f;
-            v0 = has0 ? static_cast<float>(vh[t * head_dim + d0]) : 0.0f;
-            v1 = has1 ? static_cast<float>(vh[t * head_dim + d1]) : 0.0f;
-        } else if constexpr (DType == kata::KvDtype::Int8) {
-            const int8_t * kh = static_cast<const int8_t *>(k_cache) + head_off;
-            const int8_t * vh = static_cast<const int8_t *>(v_cache) + head_off;
-            const _Float16 * ksh = static_cast<const _Float16 *>(k_scales) + s_head_off;
-            const _Float16 * vsh = static_cast<const _Float16 *>(v_scales) + s_head_off;
-            const float ks0 = static_cast<float>(ksh[t * n_blk + 0]);
-            const float vs0 = static_cast<float>(vsh[t * n_blk + 0]);
-            const float ks1 = (n_blk > 1) ? static_cast<float>(ksh[t * n_blk + 1]) : 0.0f;
-            const float vs1 = (n_blk > 1) ? static_cast<float>(vsh[t * n_blk + 1]) : 0.0f;
-            k0 = has0 ? static_cast<float>(kh[t * head_dim + d0]) * ks0 : 0.0f;
-            k1 = has1 ? static_cast<float>(kh[t * head_dim + d1]) * ks1 : 0.0f;
-            v0 = has0 ? static_cast<float>(vh[t * head_dim + d0]) * vs0 : 0.0f;
-            v1 = has1 ? static_cast<float>(vh[t * head_dim + d1]) * vs1 : 0.0f;
-        } else if constexpr (DType == kata::KvDtype::Int4) {
-            const size_t byte_stride = head_dim >> 1;
-            const size_t b_head_off = kvh * n_ctx * byte_stride;
-            const uint8_t * kh = static_cast<const uint8_t *>(k_cache) + b_head_off;
-            const uint8_t * vh = static_cast<const uint8_t *>(v_cache) + b_head_off;
-            const _Float16 * ksh = static_cast<const _Float16 *>(k_scales) + s_head_off;
-            const _Float16 * vsh = static_cast<const _Float16 *>(v_scales) + s_head_off;
-            const float ks0 = static_cast<float>(ksh[t * n_blk + 0]);
-            const float vs0 = static_cast<float>(vsh[t * n_blk + 0]);
-            const float ks1 = (n_blk > 1) ? static_cast<float>(ksh[t * n_blk + 1]) : 0.0f;
-            const float vs1 = (n_blk > 1) ? static_cast<float>(vsh[t * n_blk + 1]) : 0.0f;
-            const uint8_t kb0 = has0 ? kh[t * byte_stride + (d0 >> 1)] : 0x88;
-            const uint8_t kb1 = has1 ? kh[t * byte_stride + (d1 >> 1)] : 0x88;
-            const uint8_t vb0 = has0 ? vh[t * byte_stride + (d0 >> 1)] : 0x88;
-            const uint8_t vb1 = has1 ? vh[t * byte_stride + (d1 >> 1)] : 0x88;
-            const int kq0 = static_cast<int>((d0 & 1) ? (kb0 >> 4) : (kb0 & 0x0F)) - 8;
-            const int kq1 = static_cast<int>((d1 & 1) ? (kb1 >> 4) : (kb1 & 0x0F)) - 8;
-            const int vq0 = static_cast<int>((d0 & 1) ? (vb0 >> 4) : (vb0 & 0x0F)) - 8;
-            const int vq1 = static_cast<int>((d1 & 1) ? (vb1 >> 4) : (vb1 & 0x0F)) - 8;
-            k0 = has0 ? static_cast<float>(kq0) * ks0 : 0.0f;
-            k1 = has1 ? static_cast<float>(kq1) * ks1 : 0.0f;
-            v0 = has0 ? static_cast<float>(vq0) * vs0 : 0.0f;
-            v1 = has1 ? static_cast<float>(vq1) * vs1 : 0.0f;
+        float k_reg[MAX_D_PER_LANE] = {};
+        float v_reg[MAX_D_PER_LANE] = {};
+        for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+            const size_t d = d_base + j;
+            const bool has = (j < d_per_lane && d < head_dim);
+            if (!has) continue;
+            if constexpr (DType == kata::KvDtype::Fp32) {
+                const float * kh = static_cast<const float *>(k_cache) + head_off;
+                const float * vh = static_cast<const float *>(v_cache) + head_off;
+                k_reg[j] = kh[t * head_dim + d];
+                v_reg[j] = vh[t * head_dim + d];
+            } else if constexpr (DType == kata::KvDtype::Fp16) {
+                const _Float16 * kh = static_cast<const _Float16 *>(k_cache) + head_off;
+                const _Float16 * vh = static_cast<const _Float16 *>(v_cache) + head_off;
+                k_reg[j] = static_cast<float>(kh[t * head_dim + d]);
+                v_reg[j] = static_cast<float>(vh[t * head_dim + d]);
+            } else if constexpr (DType == kata::KvDtype::Int8) {
+                const int8_t * kh = static_cast<const int8_t *>(k_cache) + head_off;
+                const int8_t * vh = static_cast<const int8_t *>(v_cache) + head_off;
+                const _Float16 * ksh = static_cast<const _Float16 *>(k_scales) + s_head_off;
+                const _Float16 * vsh = static_cast<const _Float16 *>(v_scales) + s_head_off;
+                const float ks = static_cast<float>(ksh[t * n_blk + (d >> 5)]);
+                const float vs = static_cast<float>(vsh[t * n_blk + (d >> 5)]);
+                k_reg[j] = static_cast<float>(kh[t * head_dim + d]) * ks;
+                v_reg[j] = static_cast<float>(vh[t * head_dim + d]) * vs;
+            } else if constexpr (DType == kata::KvDtype::Int4) {
+                const size_t byte_stride = head_dim >> 1;
+                const size_t b_head_off = kvh * n_ctx * byte_stride;
+                const uint8_t * kh = static_cast<const uint8_t *>(k_cache) + b_head_off;
+                const uint8_t * vh = static_cast<const uint8_t *>(v_cache) + b_head_off;
+                const _Float16 * ksh = static_cast<const _Float16 *>(k_scales) + s_head_off;
+                const _Float16 * vsh = static_cast<const _Float16 *>(v_scales) + s_head_off;
+                const float ks = static_cast<float>(ksh[t * n_blk + (d >> 5)]);
+                const float vs = static_cast<float>(vsh[t * n_blk + (d >> 5)]);
+                const uint8_t kb = kh[t * byte_stride + (d >> 1)];
+                const uint8_t vb = vh[t * byte_stride + (d >> 1)];
+                const int kq = static_cast<int>((d & 1) ? (kb >> 4) : (kb & 0x0F)) - 8;
+                const int vq = static_cast<int>((d & 1) ? (vb >> 4) : (vb & 0x0F)) - 8;
+                k_reg[j] = static_cast<float>(kq) * ks;
+                v_reg[j] = static_cast<float>(vq) * vs;
+            }
         }
         for (size_t g = 0; g < group && g < 8; ++g) {
-            float dot = q0[g] * k0 + q1[g] * k1;
+            float dot = 0.0f;
+            #pragma unroll
+            for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+                dot += q_reg[g][j] * k_reg[j];
+            }
             for (int off = 16; off > 0; off >>= 1) {
                 dot += __shfl_xor_sync(0xffffffffull, dot, off, 32);
             }
@@ -622,21 +642,26 @@ __global__ void attn_decode_splitk_kernel(const float * __restrict__ q,
             const float p = exp2f(score - m_new);
             l_sum[g] = l_sum[g] * alpha + p;
             m_max[g] = m_new;
-            acc0[g] = acc0[g] * alpha + p * v0;
-            acc1[g] = acc1[g] * alpha + p * v1;
+            #pragma unroll
+            for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+                acc[g][j] = acc[g][j] * alpha + p * v_reg[j];
+            }
         }
     }
 
     __shared__ float sm[4][8];
     __shared__ float sl[4][8];
-    __shared__ float sa[4][8][64];
+    __shared__ float sa[4][8][256];
     for (size_t g = 0; g < group && g < 8; ++g) {
         if (lane == 0) {
             sm[wave][g] = m_max[g];
             sl[wave][g] = l_sum[g];
         }
-        if (has0) sa[wave][g][d0] = acc0[g];
-        if (has1) sa[wave][g][d1] = acc1[g];
+        #pragma unroll
+        for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+            const size_t d = d_base + j;
+            if (j < d_per_lane && d < head_dim) sa[wave][g][d] = acc[g][j];
+        }
     }
     __syncthreads();
 
@@ -648,14 +673,17 @@ __global__ void attn_decode_splitk_kernel(const float * __restrict__ q,
                 if (sl[w][g] > 0.0f && sm[w][g] > mt) mt = sm[w][g];
             }
             float lt = 0.0f;
-            float a0 = 0.0f, a1 = 0.0f;
+            float a_out[MAX_D_PER_LANE] = {};
             for (int w = 0; w < 4; ++w) {
                 const float lw = sl[w][g];
                 if (lw > 0.0f) {
                     const float aw = exp2f(sm[w][g] - mt);
                     lt += lw * aw;
-                    if (has0) a0 += sa[w][g][d0] * aw;
-                    if (has1) a1 += sa[w][g][d1] * aw;
+                    #pragma unroll
+                    for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+                        const size_t d = d_base + j;
+                        if (j < d_per_lane && d < head_dim) a_out[j] += sa[w][g][d] * aw;
+                    }
                 }
             }
             float * dst = split_scratch + ((kvh * ATTN_SPLIT_K + split) * group + g) * stride;
@@ -663,8 +691,11 @@ __global__ void attn_decode_splitk_kernel(const float * __restrict__ q,
                 dst[0] = mt;
                 dst[1] = lt;
             }
-            if (has0) dst[2 + d0] = a0;
-            if (has1) dst[2 + d1] = a1;
+            #pragma unroll
+            for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+                const size_t d = d_base + j;
+                if (j < d_per_lane && d < head_dim) dst[2 + d] = a_out[j];
+            }
         }
     }
 }
@@ -1136,6 +1167,76 @@ __global__ void moe_topk_wave64_kernel(size_t n_expert, size_t n_expert_used,
             const float inv = 1.0f / fmaxf(wsum, 6.103515625e-5f);
             for (size_t i = 0; i < n_expert_used; ++i) sc->weights[i] *= inv;
         }
+    }
+}
+
+// T2.2: wave32 256-expert top-k router for Qwen4-35B-A3B (E=256, top-8).
+// One wave32 (32 threads) covers 256 experts: each lane holds 8 candidates in
+// registers, and each of the 8 selection rounds is a full-warp argmax reduction.
+// Replaces the 1-thread `moe_topk_prepare_kernel` for n_expert > 64.
+__global__ void moe_topk_wave32_e256_kernel(size_t n_expert, size_t n_expert_used,
+                                            size_t n_embd, size_t n_ff_exp,
+                                            bool sigmoid_gate,
+                                            const float * __restrict__ exp_probs_b,
+                                            const void * const * __restrict__ exp_gate_ptrs,
+                                            const void * const * __restrict__ exp_up_ptrs,
+                                            const void * const * __restrict__ exp_down_ptrs,
+                                            const void * d_aq, float * d_gu, float * d_down,
+                                            void * d_aq_down, MoeDeviceScratch * sc) {
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int n_cand = static_cast<int>((n_expert + 31) / 32); // 8 for E=256
+    float v[8];
+    int idx[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) { v[c] = -1e38f; idx[c] = -1; }
+    for (int c = 0; c < n_cand && c < 8; ++c) {
+        const int e = c * 32 + lane;
+        if (e < static_cast<int>(n_expert)) {
+            const float l = sc->logits[e];
+            const float p = sigmoid_gate ? (1.0f / (1.0f + expf(-l))) : l;
+            v[c] = p + exp_probs_b[e];
+            idx[c] = e;
+        }
+    }
+    float wsum = 0.0f;
+    const size_t st = (n_ff_exp / kata::QK_K) * sizeof(kata::block_q8_K);
+    for (size_t i = 0; i < n_expert_used; ++i) {
+        int best_idx = idx[0];
+        float best_val = v[0];
+        #pragma unroll
+        for (int c = 1; c < 8; ++c) {
+            if (v[c] > best_val || (v[c] == best_val && idx[c] >= 0 && (best_idx < 0 || idx[c] < best_idx))) {
+                best_val = v[c];
+                best_idx = idx[c];
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffull, best_val, off);
+            const int oi = __shfl_xor_sync(0xffffffffull, best_idx, off);
+            if (ov > best_val || (ov == best_val && oi >= 0 && (best_idx < 0 || oi < best_idx))) {
+                best_val = ov;
+                best_idx = oi;
+            }
+        }
+        if (lane == 0 && best_idx >= 0) {
+            const float l = sc->logits[best_idx];
+            const float p = sigmoid_gate ? (1.0f / (1.0f + expf(-l))) : l;
+            sc->weights[i] = p;
+            wsum += p;
+            sc->w_gu[2*i] = exp_gate_ptrs[best_idx]; sc->w_gu[2*i+1] = exp_up_ptrs[best_idx];
+            sc->out_gu[2*i] = d_gu + 2*i*n_ff_exp; sc->out_gu[2*i+1] = d_gu + (2*i+1)*n_ff_exp;
+            sc->x_gu[2*i] = d_aq; sc->x_gu[2*i+1] = d_aq;
+            sc->w_d[i] = exp_down_ptrs[best_idx]; sc->out_d[i] = d_down + i*n_embd;
+            sc->x_d[i] = static_cast<const char *>(d_aq_down) + i*st;
+        }
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if (idx[c] == best_idx) v[c] = -1e38f;
+        }
+    }
+    if (lane == 0) {
+        const float inv = 1.0f / fmaxf(wsum, 6.103515625e-5f);
+        for (size_t i = 0; i < n_expert_used; ++i) sc->weights[i] *= inv;
     }
 }
 
@@ -1700,7 +1801,7 @@ void attn_decode(hipStream_t stream, const float * q, const void * k_cache,
                  kata::KvDtype kv_dtype, const void * k_scales, const void * v_scales) {
     if (n_heads == 0 || (n_kv == 0 && !d_pos) || head_dim == 0) return;
     const size_t group = n_heads / n_kv_heads;
-    if (split_scratch && head_dim <= 64 && n_kv_heads <= 16 && group <= 8) {
+    if (split_scratch && head_dim <= 256 && n_kv_heads <= 16 && group <= 8) {
         if (kv_dtype == kata::KvDtype::Int8) {
             hipLaunchKernelGGL(attn_decode_splitk_kernel<kata::KvDtype::Int8>,
                                dim3(static_cast<unsigned int>(n_kv_heads), ATTN_SPLIT_K),
@@ -1785,7 +1886,8 @@ void moe_gpu_layer(hipStream_t stream, const kata::MoeGpuLayerArgs & a) {
         hipLaunchKernelGGL(moe_router_gemv_kernel, dim3(static_cast<unsigned int>(a.n_expert)),
                            dim3(256), 0, stream,
                            a.n_expert, a.n_embd, a.gate_inp, a.d_in, sc);
-        hipLaunchKernelGGL(moe_topk_prepare_kernel, dim3(1), dim3(1), 0, stream,
+        // T2.2: 32-lane register top-k replaces the 1-thread fallback (E=256).
+        hipLaunchKernelGGL(moe_topk_wave32_e256_kernel, dim3(1), dim3(32), 0, stream,
                            a.n_expert, a.n_expert_used, a.n_embd, a.n_ff_exp,
                            a.sigmoid_gate, a.exp_probs_b,
                            a.exp_gate_ptrs, a.exp_up_ptrs, a.exp_down_ptrs,
@@ -6213,6 +6315,240 @@ __global__ void gdn_norm_gated_kernel(float * __restrict__ out,
 
 } // namespace
 
+namespace {
+// T2.3: chunked GDN prefill. Each chunk computes its *local* contribution
+// S_local = Σ_i U_i k_i^T and cumulative log-decay g_total; a tiny sequential
+// pass over chunk_states then applies S_start <- exp(g_total)·S_start + S_local
+// so the expensive per-chunk work stays parallel while the inter-chunk
+// recurrence is O(n_chunks · head_dim²) instead of O(m · head_dim²).
+__global__ void gdn_chunk_coeffs_kernel(const float * __restrict__ qkv_conv,
+                                        const float * __restrict__ alpha,
+                                        const float * __restrict__ beta,
+                                        const float * __restrict__ dt_bias,
+                                        const float * __restrict__ ssm_a,
+                                        size_t m, size_t n_k_heads, size_t n_v_heads,
+                                        size_t head_dim, size_t chunk, size_t n_chunks,
+                                        float * __restrict__ p_mat,
+                                        float * __restrict__ u_mat,
+                                        float * __restrict__ t_mat,
+                                        float * __restrict__ w_mat,
+                                        float * __restrict__ g_cum) {
+    const size_t vh = blockIdx.x;
+    const size_t ci = blockIdx.y;
+    const size_t tid = threadIdx.x;
+    if (vh >= n_v_heads || ci >= n_chunks) return;
+    const size_t key_dim = n_k_heads * head_dim;
+    const size_t conv_dim = 2 * key_dim + n_v_heads * head_dim;
+    const size_t kh = vh % n_k_heads;
+    const size_t tok0 = ci * chunk;
+    const size_t cl = (tok0 + chunk <= m) ? chunk : (m - tok0);
+
+    const float dt_b = dt_bias[vh];
+    const float a_val = ssm_a[vh];
+
+    // Per-chunk scalar decays (only the first `cl` threads compute them).
+    if (tid < cl) {
+        const size_t tok = tok0 + tid;
+        const float al = alpha[tok * n_v_heads + vh] + dt_b;
+        const float sp = (al > 20.0f) ? al : log1pf(expf(al));
+        g_cum[(vh * n_chunks + ci) * chunk + tid] = a_val * sp;
+    }
+    __syncthreads();
+
+    // g_cum holds log-decay per token; prefix-scan it serially (chunk ≤ 64).
+    if (tid == 0) {
+        float acc = 0.0f;
+        for (size_t i = 0; i < cl; ++i) {
+            acc += g_cum[(vh * n_chunks + ci) * chunk + i];
+            g_cum[(vh * n_chunks + ci) * chunk + i] = acc;
+        }
+    }
+    __syncthreads();
+    const float g_total = g_cum[(vh * n_chunks + ci) * chunk + (cl - 1)];
+
+    // w = exp(g_total - g_i) * β_i * k_i ; p = β_i * k_i ; u = β_i * v_i
+    for (size_t i = tid; i < cl * head_dim; i += blockDim.x) {
+        const size_t r = i / head_dim;
+        const size_t d = i % head_dim;
+        const size_t tok = tok0 + r;
+        const float * row = qkv_conv + tok * conv_dim;
+        const float k_i = row[key_dim + kh * head_dim + d];
+        const float b = 1.0f / (1.0f + expf(-beta[tok * n_v_heads + vh]));
+        const float gi = g_cum[(vh * n_chunks + ci) * chunk + r];
+        p_mat[((vh * n_chunks + ci) * chunk + r) * head_dim + d] = b * k_i;
+        u_mat[((vh * n_chunks + ci) * chunk + r) * head_dim + d] = b * row[2 * key_dim + vh * head_dim + d];
+        w_mat[((vh * n_chunks + ci) * chunk + r) * head_dim + d] = expf(g_total - gi) * b * k_i;
+    }
+    __syncthreads();
+
+    // T = I - tril(p·k^T, -1), then forward-substitution invert in place.
+    for (size_t i = tid; i < cl * cl; i += blockDim.x) {
+        const size_t r = i / cl, c = i % cl;
+        float acc = 0.0f;
+        if (r > c) {
+            const float * pr = p_mat + ((vh * n_chunks + ci) * chunk + r) * head_dim;
+            const float * row = qkv_conv + (tok0 + c) * conv_dim + key_dim + kh * head_dim;
+            for (size_t d = 0; d < head_dim; ++d) acc += pr[d] * row[d];
+        }
+        t_mat[((vh * n_chunks + ci) * chunk + r) * chunk + c] = (r == c) ? 1.0f : -acc;
+    }
+    __syncthreads();
+    // Invert lower-triangular unit matrix by repeated substitution per column.
+    // Column `c` is finalised in iteration c; later columns read only finalised
+    // entries from earlier columns plus the same-column entries above the
+    // diagonal, which are computed in increasing r order within the iteration.
+    for (size_t c = 0; c < cl; ++c) {
+        if (tid == 0) {
+            for (size_t r = c + 1; r < cl; ++r) {
+                float acc = t_mat[((vh * n_chunks + ci) * chunk + r) * chunk + c];
+                for (size_t k = c; k < r; ++k) {
+                    acc -= t_mat[((vh * n_chunks + ci) * chunk + r) * chunk + k]
+                         * t_mat[((vh * n_chunks + ci) * chunk + k) * chunk + c];
+                }
+                t_mat[((vh * n_chunks + ci) * chunk + r) * chunk + c] = acc;
+            }
+        }
+        __syncthreads();
+    }
+
+    // U = T⁻¹ · u ; W = T⁻¹ · w
+    for (size_t i = tid; i < cl * head_dim; i += blockDim.x) {
+        const size_t r = i / head_dim, d = i % head_dim;
+        float su = 0.0f, sw = 0.0f;
+        for (size_t k = 0; k <= r; ++k) {
+            const float tv = t_mat[((vh * n_chunks + ci) * chunk + r) * chunk + k];
+            su += tv * u_mat[((vh * n_chunks + ci) * chunk + k) * head_dim + d];
+            sw += tv * w_mat[((vh * n_chunks + ci) * chunk + k) * head_dim + d];
+        }
+        u_mat[((vh * n_chunks + ci) * chunk + r) * head_dim + d] = su;
+        w_mat[((vh * n_chunks + ci) * chunk + r) * head_dim + d] = sw;
+    }
+}
+
+// Local chunk contribution S_local = Σ_i U_i k_i^T (no cross-chunk reads).
+__global__ void gdn_chunk_state_kernel(const float * __restrict__ qkv_conv,
+                                       size_t m, size_t n_k_heads, size_t n_v_heads,
+                                       size_t head_dim, size_t chunk, size_t n_chunks,
+                                       const float * __restrict__ u_mat,
+                                       const float * __restrict__ g_cum,
+                                       float * __restrict__ chunk_states) {
+    const size_t vh = blockIdx.x;
+    const size_t ci = blockIdx.y;
+    const size_t j0 = static_cast<size_t>(blockIdx.z) * 8;
+    const size_t tid = threadIdx.x;
+    if (vh >= n_v_heads || ci >= n_chunks || j0 >= head_dim) return;
+    const size_t key_dim = n_k_heads * head_dim;
+    const size_t conv_dim = 2 * key_dim + n_v_heads * head_dim;
+    const size_t kh = vh % n_k_heads;
+    const size_t tok0 = ci * chunk;
+    const size_t cl = (tok0 + chunk <= m) ? chunk : (m - tok0);
+    float * s_head = chunk_states + ((vh * n_chunks + ci) * head_dim) * head_dim;
+
+    for (size_t i = tid; i < 8 * head_dim; i += blockDim.x) {
+        const size_t r = i / head_dim, d = i % head_dim;
+        float acc = 0.0f;
+        for (size_t t = 0; t < cl; ++t) {
+            const float u = u_mat[((vh * n_chunks + ci) * chunk + t) * head_dim + j0 + r];
+            const float k = qkv_conv[(tok0 + t) * conv_dim + key_dim + kh * head_dim + d];
+            acc += u * k;
+        }
+        s_head[(j0 + r) * head_dim + d] = acc;
+    }
+}
+
+// Sequential inter-chunk recurrence, one block per (v_head, row-tile):
+// S_0 = exp(g_0)·S_init + L_0 ; S_ci = exp(g_ci)·S_{ci-1} + L_ci.
+// chunk_states[vh][ci] enters holding L_ci and leaves holding S_ci.
+__global__ void gdn_chunk_accumulate_kernel(size_t n_v_heads, size_t head_dim,
+                                            size_t chunk, size_t n_chunks,
+                                            const float * __restrict__ g_cum,
+                                            const float * __restrict__ init_state,
+                                            float * __restrict__ chunk_states) {
+    const size_t vh = blockIdx.x;
+    const size_t j0 = static_cast<size_t>(blockIdx.y) * 8;
+    const size_t tid = threadIdx.x;
+    if (vh >= n_v_heads || j0 >= head_dim) return;
+    for (size_t ci = 0; ci < n_chunks; ++ci) {
+        const float g_total = g_cum[(vh * n_chunks + ci) * chunk + (chunk - 1)];
+        float * s_head = chunk_states + ((vh * n_chunks + ci) * head_dim) * head_dim;
+        const float * prev = (ci == 0) ? (init_state + vh * head_dim * head_dim)
+                                       : (chunk_states + ((vh * n_chunks + ci - 1) * head_dim) * head_dim);
+        for (size_t i = tid; i < 8 * head_dim; i += blockDim.x) {
+            const size_t r = i / head_dim, d = i % head_dim;
+            const float p = prev[(j0 + r) * head_dim + d];
+            s_head[(j0 + r) * head_dim + d] = expf(g_total) * p + s_head[(j0 + r) * head_dim + d];
+        }
+        __syncthreads();
+    }
+}
+
+// Serial scan within one chunk, starting from chunk_states[ci-1].
+__global__ void gdn_chunk_scan_kernel(const float * __restrict__ qkv_conv,
+                                      const float * __restrict__ alpha,
+                                      const float * __restrict__ beta,
+                                      const float * __restrict__ dt_bias,
+                                      const float * __restrict__ ssm_a,
+                                      size_t m, size_t n_k_heads, size_t n_v_heads,
+                                      size_t head_dim, size_t chunk, size_t n_chunks,
+                                      float q_scale,
+                                      const float * __restrict__ chunk_states,
+                                      float * __restrict__ out) {
+    const size_t vh = blockIdx.x;
+    const size_t j0 = static_cast<size_t>(blockIdx.y) * 8;
+    const size_t ci = blockIdx.z;
+    if (vh >= n_v_heads || j0 >= head_dim || ci >= n_chunks) return;
+    const size_t tid = threadIdx.x;
+    const size_t wave = tid >> 5;
+    const size_t lane = tid & 31;
+    const size_t key_dim = n_k_heads * head_dim;
+    const size_t conv_dim = 2 * key_dim + n_v_heads * head_dim;
+    const size_t kh = vh % n_k_heads;
+    const size_t tok0 = ci * chunk;
+    const size_t cl = (tok0 + chunk <= m) ? chunk : (m - tok0);
+
+    const float * s_src = chunk_states + ((vh * n_chunks + ci) * head_dim) * head_dim;
+    float s[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        s[r] = (tid < head_dim) ? s_src[(j0 + r) * head_dim + tid] : 0.0f;
+    }
+    const float dt_b = dt_bias[vh];
+    const float a_val = ssm_a[vh];
+    __shared__ float red[4];
+
+    for (size_t r_tok = 0; r_tok < cl; ++r_tok) {
+        const size_t tok = tok0 + r_tok;
+        const float * row = qkv_conv + tok * conv_dim;
+        const float q_i = (tid < head_dim) ? (row[kh * head_dim + tid] * q_scale) : 0.0f;
+        const float k_i = (tid < head_dim) ? row[key_dim + kh * head_dim + tid] : 0.0f;
+        const float * v_row = row + 2 * key_dim + vh * head_dim;
+        const float al = alpha[tok * n_v_heads + vh] + dt_b;
+        const float sp = (al > 20.0f) ? al : log1pf(expf(al));
+        const float g = expf(a_val * sp);
+        const float b = 1.0f / (1.0f + expf(-beta[tok * n_v_heads + vh]));
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s[r] *= g;
+            float vp = s[r] * k_i;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) vp += __shfl_xor_sync(0xffffffffull, vp, off, 32);
+            if (lane == 0) red[wave] = vp;
+            __syncthreads();
+            const float v_pred = red[0] + red[1] + red[2] + red[3];
+            const float delta = b * (v_row[j0 + r] - v_pred);
+            s[r] += k_i * delta;
+            float o_val = s[r] * q_i;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) o_val += __shfl_xor_sync(0xffffffffull, o_val, off, 32);
+            if (lane == 0) red[wave] = o_val;
+            __syncthreads();
+            if (tid == 0) out[(tok * n_v_heads + vh) * head_dim + j0 + r] = red[0] + red[1] + red[2] + red[3];
+            __syncthreads();
+        }
+    }
+}
+} // namespace
+
 void split_q_gate_rows(hipStream_t stream, const float * qg, float * q, float * gate,
                        size_t m, size_t n_heads, size_t head_dim) {
     const size_t total = m * n_heads * head_dim;
@@ -6269,9 +6605,76 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     const dim3 grid(static_cast<unsigned int>(n_v_heads),
                     static_cast<unsigned int>((head_dim + 7) / 8));
-    hipLaunchKernelGGL(gdn_delta_kernel, grid, dim3(128), 0, stream,
-                       qkv_conv, alpha, beta, dt_bias, ssm_a, state, out,
-                       m, n_k_heads, n_v_heads, head_dim, q_scale);
+
+    // T2.3: chunked path only pays off past the barrier-tax crossover and only
+    // where the extra scratch fits; decode (m==1) and short prompts stay serial.
+    constexpr size_t CHUNK = 16;
+    const bool use_chunked = (m >= 64 && head_dim == 128);
+    if (use_chunked) {
+        const size_t n_chunks = (m + CHUNK - 1) / CHUNK;
+        const size_t states_bytes = n_v_heads * n_chunks * head_dim * head_dim * sizeof(float);
+        const size_t ph_bytes = n_v_heads * n_chunks * CHUNK * head_dim * sizeof(float);
+        const size_t t_bytes = n_v_heads * n_chunks * CHUNK * CHUNK * sizeof(float);
+        const size_t g_bytes = n_v_heads * n_chunks * CHUNK * sizeof(float);
+        float * scratch = nullptr;
+        const size_t total = states_bytes + 3 * ph_bytes + t_bytes + g_bytes;
+        if (hipMalloc(&scratch, total) == hipSuccess) {
+            float * chunk_states = scratch;
+            float * p_mat = scratch + states_bytes / sizeof(float);
+            float * u_mat = p_mat + ph_bytes / sizeof(float);
+            float * w_mat = u_mat + ph_bytes / sizeof(float);
+            float * t_mat = w_mat + ph_bytes / sizeof(float);
+            float * g_cum = t_mat + t_bytes / sizeof(float);
+
+            // Seed: chunk_states initially holds only the local contribution;
+            // gdn_chunk_accumulate_kernel applies the incoming state and the
+            // inter-chunk recurrence in one sequential pass per head/row-tile.
+            hipLaunchKernelGGL(gdn_chunk_coeffs_kernel,
+                               dim3(static_cast<unsigned int>(n_v_heads),
+                                    static_cast<unsigned int>(n_chunks)),
+                               dim3(128), 0, stream,
+                               qkv_conv, alpha, beta, dt_bias, ssm_a,
+                               m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
+                               p_mat, u_mat, t_mat, w_mat, g_cum);
+            hipLaunchKernelGGL(gdn_chunk_state_kernel,
+                               dim3(static_cast<unsigned int>(n_v_heads),
+                                    static_cast<unsigned int>(n_chunks),
+                                    static_cast<unsigned int>((head_dim + 7) / 8)),
+                               dim3(128), 0, stream,
+                               qkv_conv, m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
+                               u_mat, g_cum, chunk_states);
+            hipLaunchKernelGGL(gdn_chunk_accumulate_kernel,
+                               dim3(static_cast<unsigned int>(n_v_heads),
+                                    static_cast<unsigned int>((head_dim + 7) / 8)),
+                               dim3(128), 0, stream,
+                               n_v_heads, head_dim, CHUNK, n_chunks,
+                               g_cum, state, chunk_states);
+            hipLaunchKernelGGL(gdn_chunk_scan_kernel,
+                               dim3(static_cast<unsigned int>(n_v_heads),
+                                    static_cast<unsigned int>((head_dim + 7) / 8),
+                                    static_cast<unsigned int>(n_chunks)),
+                               dim3(128), 0, stream,
+                               qkv_conv, alpha, beta, dt_bias, ssm_a,
+                               m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
+                               q_scale, chunk_states, out);
+            // Final state = last chunk's state.
+            for (size_t vh = 0; vh < n_v_heads; ++vh) {
+                hipMemcpyAsync(state + vh * head_dim * head_dim,
+                               chunk_states + (vh * n_chunks + (n_chunks - 1)) * head_dim * head_dim,
+                               head_dim * head_dim * sizeof(float),
+                               hipMemcpyDeviceToDevice, stream);
+            }
+            hipFree(scratch);
+        } else {
+            hipLaunchKernelGGL(gdn_delta_kernel, grid, dim3(128), 0, stream,
+                               qkv_conv, alpha, beta, dt_bias, ssm_a, state, out,
+                               m, n_k_heads, n_v_heads, head_dim, q_scale);
+        }
+    } else {
+        hipLaunchKernelGGL(gdn_delta_kernel, grid, dim3(128), 0, stream,
+                           qkv_conv, alpha, beta, dt_bias, ssm_a, state, out,
+                           m, n_k_heads, n_v_heads, head_dim, q_scale);
+    }
     hipLaunchKernelGGL(gdn_norm_gated_kernel,
                        dim3(static_cast<unsigned int>(m * n_v_heads)),
                        dim3(128), 0, stream,

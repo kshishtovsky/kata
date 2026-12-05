@@ -41,6 +41,9 @@ struct Config {
     KvDtype gpu_kv_dtype = KvDtype::Int8;
     // P7: two-stage GPU argmax and 4-byte D2H for greedy decode.
     bool gpu_argmax = false;
+    // Speculative draft-graph overdraw (KATA_SPEC_TOPK). 0 = 1 (no overdraw);
+    // env and explicit values are clamped to >= 1.
+    size_t spec_topk = 0;
 };
 
 // Explicit values win, then KATA_* environment variables, then the defaults.

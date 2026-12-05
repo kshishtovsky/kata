@@ -5,20 +5,32 @@ runtime dependencies.
 
 ## Status
 
-Phase B (minimal working inference), iteration 001: q4_0 x q8_0 GEMV kernel.
+Hybrid CPU/HIP (RDNA3 `gfx1100`) inference for `lfm2moe` (attention + shortconv)
+and `qwen35` (Gated DeltaNet + periodic Gated Full Attention), with heatmap-based
+hybrid placement (per-stage CPU vs VRAM residency), BPE tokenizer loaded from the
+GGUF, an OpenAI-compatible HTTP/SSE server, and optional rocBLAS/hipBLASLt loaded
+at runtime (`KATA_USE_ROCBLAS` / `KATA_USE_HIPBLASLT`).
 
 ## Build
 
-    cmake -S . -B build -G Ninja
-    cmake --build build --target bench_gemv kata_tests
+Windows/ROCm committed trees use **MinGW Makefiles**:
+
+    cmake -S . -B build -G "MinGW Makefiles"          # CPU: KATA_HIP=OFF
+    cmake --build build --target kata_tests kata_run bench_gemv
     ./build/kata_tests
-    ./build/bench_gemv --mb 512        # force DRAM-bound measurement
+
+HIP tree: `cmake -S . -B build-hip -G "MinGW Makefiles" -DKATA_HIP=ON -DKATA_HIP_ARCH=gfx1100`.
+
+## Run
+
+    ./build/kata_run <model.gguf> <tok,tok,...> [--n-ctx N] [--gen N]
+    ./build/kata_run <model.gguf> --serve [--host 127.0.0.1] [--port 8080]   # HTTP/SSE
 
 ## Layout
 
-    include/kata/   public headers: types, quant, cpu, gemv
-    src/            implementation
-    bench/          benchmark harnesses (bench_gemv, bench_vs_ggml)
+    include/kata/   public headers: types, quant, cpu, backend, device, placement, model
+    src/            implementation (src/hip/ = RDNA3 kernels)
+    bench/          benchmark harnesses
     tests/          gtest suites
     docs/           experiment log, research, architecture
 

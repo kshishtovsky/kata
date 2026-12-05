@@ -83,4 +83,21 @@ TEST(Config, DescribeNamesTheResultsChangingKnobs) {
     EXPECT_NE(s.find("kv_int8_min_kv=2048"), std::string::npos) << s;
 }
 
+// KATA_SPEC_TOPK used to be read by a static getenv lambda inside
+// forward_gpu (src/model.cpp) -- off the ADR 0002 single-resolution path and
+// invisible to describe(). It now resolves like every other knob.
+TEST(Config, SpecTopkDefaultsToOneAndHonoursEnvironment) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_EQ(none.spec_topk, 1u);
+    EnvGuard g("KATA_SPEC_TOPK", "3");
+    const kata::Config c = kata::resolve_config(kata::Config());
+    EXPECT_EQ(c.spec_topk, 3u);
+    EXPECT_NE(kata::describe(c).find("spec_topk=3"), std::string::npos);
+    // explicit 0 falls back to the same default the env-unset case had
+    kata::Config want;
+    want.spec_topk = 4;
+    EXPECT_EQ(kata::resolve_config(want).spec_topk, 4u);
+    EXPECT_TRUE(kata::describe(none).find("spec_topk") == std::string::npos);
+}
+
 } // namespace

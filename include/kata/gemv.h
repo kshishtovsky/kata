@@ -75,4 +75,61 @@ void gemv_q4_0_q8_0_mt(size_t rows, size_t cols, float * out, const block_q4_0 *
 void gemv_q4_0_q8_0_auto(size_t rows, size_t cols, float * out, const block_q4_0 * w, const block_q8_0 * x);
 void gemv_q4_0_q8_0_auto(size_t rows, size_t cols, float * out, const block_q4_0 * w, const block_q8_0 * x, unsigned n_threads);
 
+// ---- additional ggml formats (Qwen4 CPU fallback / miss-expert paths) ------
+// Scalar reference oracles; the typed dispatcher below routes to the AVX2
+// q4_K/q6_K/f32 paths where those exist.
+float vec_dot_q5_K_q8_K_ref(size_t n, const block_q5_K * x, const block_q8_K * y);
+void gemv_q5_K_q8_K    (size_t rows, size_t cols, float * out, const block_q5_K * w, const block_q8_K * x);
+void gemv_q8_0_f32_ref (size_t rows, size_t cols, float * out, const block_q8_0 * w, const float * x);
+void gemv_iq4_xs_q8_K  (size_t rows, size_t cols, float * out, const block_iq4_xs * w, const block_q8_K * x);
+void gemv_iq4_nl_f32   (size_t rows, size_t cols, float * out, const block_iq4_nl * w, const float * x);
+void gemv_bf16_f32     (size_t rows, size_t cols, float * out, const uint16_t * w, const float * x);
+void gemv_f16_f32      (size_t rows, size_t cols, float * out, const uint16_t * w, const float * x);
+
+// Generic typed GEMV: y[r] = dot(w_row_r, x_f32), multi-threaded over rows.
+// Fast integer-dot path for Q4_K, Q6_K, Q5_K, Q8_0, IQ4_XS, IQ4_NL; AVX2/F32 path
+// for BF16/F16/F32; fallback dequantize_row + dot for remaining IQ types.
+// `x_q8k` may be null: if the chosen path needs a q8_K row it is quantised once
+// from `x_f32`. Supported ggml_type ids: 0, 1, 8, 10, 12, 13, 14, 16, 17, 18,
+// 20, 21, 22, 23, 29, 30.
+void gemv_typed_mt(uint32_t ggml_type, size_t rows, size_t cols,
+                   float * out, const void * w,
+                   const float * x_f32, const block_q8_K * x_q8k,
+                   ThreadPool & pool);
+
+// ---- Gated DeltaNet / hyper-connection CPU reference primitives -----------
+// Single-token Gated DeltaNet recurrence, scalar oracle for the gdn_delta
+// kernel (src/hip/hip_kernels.hip:6112). `qkv` holds one token of the
+// conv+SiLU output laid out [q heads | k heads | v heads] with per-head
+// head_dim; q and k are L2-normalised per key head here (eps inside the sqrt,
+// like gdn_l2_norm_qk_kernel) and q is scaled by 1/sqrt(head_dim). `state` is
+// [n_v_heads][head_dim][head_dim] with element state[vh*head_dim*head_dim +
+// v*head_dim + k], matching the kernel's s_head[(j0+r)*head_dim + tid]. alpha
+// -> softplus(+dt_bias) -> decay g = exp(ssm_a * sp); beta -> sigmoid gate b.
+void gdn_step_ref(const float * qkv, const float * alpha, const float * beta,
+                  const float * dt_bias, const float * ssm_a,
+                  float * state, float * out,
+                  size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps);
+
+inline constexpr int HC_STREAMS = 4;
+
+// Hyper-connection step, phase 1 (before the layer): mix the HC_STREAMS
+// residual streams (streams[h*D + d], stream 0 is the base) into the layer
+// input. Dynamic mix weights come from the RMS-normalised streams through a
+// per-stream linear projection:
+//   a[h]    = tanh(mix_b[h] + sum_j dot(mix_w[(h*HC + j)*D ..], rmsnorm(s_j)))
+//   layer_in[d] = sum_h (1 + a[h]) * expand[h*D + d] * streams[h*D + d]
+// coeffs receives the HC_STREAMS mix weights for testing / phase 2.
+void hc_mix_in_ref(const float * streams, size_t D,
+                   const float * expand, const float * mix_w, const float * mix_b,
+                   float * layer_in, float * coeffs, float eps);
+
+// Phase 2 (after the layer ran on layer_in): update the streams in place.
+//   w[h]    = tanh(upd_b[h] + sum_j dot(upd_w[(h*HC + j)*D ..], rmsnorm(s_j)))
+//   streams[0] = layer_out; streams[h] = w[h]*streams[h] + (1-w[h])*layer_out
+// Gates are read from the pre-update streams.
+void hc_mix_out_ref(float * streams, size_t D,
+                    const float * upd_w, const float * upd_b,
+                    const float * layer_out, float * gates, float eps);
+
 } // namespace kata

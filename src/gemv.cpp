@@ -1,13 +1,16 @@
 #include "kata/gemv.h"
 #include "kata/simd.h"
+#include "kata/iq_tables.h"
 
 #include <map>
 #include <memory>
 #include <mutex>
+#include <vector>
 #include "kata/cpu.h"
 #include "kata/quant.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -683,6 +686,321 @@ void gemv_f32(size_t rows, size_t cols, float * out, const float * w, const floa
     }
 #endif
     gemv_f32_ref(rows, cols, out, w, x);
+}
+
+// ------------------------------------------- q5_K / q8_0 / iq4_xs / iq4_nl
+
+float vec_dot_q5_K_q8_K_ref(size_t n, const block_q5_K * x, const block_q8_K * y) {
+    // q4_K's integer-dot scheme (value*acc - min*sum) plus the qh high bit.
+    float sum = 0.0f;
+    for (size_t b = 0; b < n / QK_K; ++b) {
+        const float d = f16_to_f32(x[b].d) * y[b].d;
+        const float dmin = f16_to_f32(x[b].dmin) * y[b].d;
+        int is = 0;
+        const uint8_t * q = x[b].qs;
+        const uint8_t * qh = x[b].qh;
+        for (int j = 0; j < QK_K; j += 64) {
+            uint8_t sc, m;
+            q4_K_scale_min(is + 0, x[b].scales, &sc, &m);
+            int acc1 = 0, acc2 = 0, sy1 = 0, sy2 = 0;
+            for (int l = 0; l < 32; ++l) {
+                acc1 += ((q[l] & 0x0F) + ((qh[l] >> is) & 1) * 16) * (int)y[b].qs[j + l];
+                acc2 += ((q[l] >> 4) + ((qh[l] >> (is + 1)) & 1) * 16) * (int)y[b].qs[j + 32 + l];
+                sy1 += (int)y[b].qs[j + l];
+                sy2 += (int)y[b].qs[j + 32 + l];
+            }
+            sum += d * (float)sc * (float)acc1 - dmin * (float)m * (float)sy1;
+            q4_K_scale_min(is + 1, x[b].scales, &sc, &m);
+            sum += d * (float)sc * (float)acc2 - dmin * (float)m * (float)sy2;
+            q += 32;
+            is += 2;
+        }
+    }
+    return sum;
+}
+
+void gemv_q5_K_q8_K(size_t rows, size_t cols, float * out, const block_q5_K * w, const block_q8_K * x) {
+    const size_t nb = cols / QK_K;
+    for (size_t r = 0; r < rows; ++r) out[r] = vec_dot_q5_K_q8_K_ref(cols, w + r * nb, x);
+}
+
+void gemv_q8_0_f32_ref(size_t rows, size_t cols, float * out, const block_q8_0 * w, const float * x) {
+    // ponytail: scalar only; the AVX2 q8_0 kernels are wired to a q8_0
+    // activation, not f32 — add a dpbusd path if this ever leaves the
+    // miss-expert fallback.
+    const size_t nb = cols / QK;
+    for (size_t r = 0; r < rows; ++r) {
+        const block_q8_0 * wr = w + r * nb;
+        float sum = 0.0f;
+        for (size_t b = 0; b < nb; ++b) {
+            float acc = 0.0f;
+            for (int j = 0; j < QK; ++j) acc += (float)wr[b].qs[j] * x[b * QK + j];
+            sum += f16_to_f32(wr[b].d) * acc;
+        }
+        out[r] = sum;
+    }
+}
+
+void gemv_iq4_xs_q8_K(size_t rows, size_t cols, float * out, const block_iq4_xs * w, const block_q8_K * x) {
+    // value = d * (ls - 32) * kvalues[nibble], so the dot stays all-integer
+    // per sub-block like q4_K.
+    const size_t nb = cols / QK_K;
+    for (size_t r = 0; r < rows; ++r) {
+        const block_iq4_xs * wr = w + r * nb;
+        float sum = 0.0f;
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t * qs = wr[b].qs;
+            const int8_t * q8 = x[b].qs;
+            int block = 0;
+            for (int ib = 0; ib < QK_K / 32; ++ib) {
+                const int ls = ((wr[b].scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) |
+                               (((wr[b].scales_h >> (2 * ib)) & 3) << 4);
+                int acc = 0;
+                for (int j = 0; j < 16; ++j) {
+                    acc += (int)kvalues_iq4nl[qs[j] & 0x0F] * (int)q8[j + 0];
+                    acc += (int)kvalues_iq4nl[qs[j] >> 4]   * (int)q8[j + 16];
+                }
+                block += (ls - 32) * acc;
+                qs += 16;
+                q8 += 32;  // each sub-block consumes 32 q8_K activations
+            }
+            sum += f16_to_f32(wr[b].d) * x[b].d * (float)block;
+        }
+        out[r] = sum;
+    }
+}
+
+void gemv_iq4_nl_f32(size_t rows, size_t cols, float * out, const block_iq4_nl * w, const float * x) {
+    const size_t nb = cols / QK;
+    for (size_t r = 0; r < rows; ++r) {
+        const block_iq4_nl * wr = w + r * nb;
+        float sum = 0.0f;
+        for (size_t b = 0; b < nb; ++b) {
+            float acc = 0.0f;
+            for (int j = 0; j < QK / 2; ++j) {
+                acc += (float)kvalues_iq4nl[wr[b].qs[j] & 0x0F] * x[b * QK + j];
+                acc += (float)kvalues_iq4nl[wr[b].qs[j] >> 4]   * x[b * QK + j + QK / 2];
+            }
+            sum += f16_to_f32(wr[b].d) * acc;
+        }
+        out[r] = sum;
+    }
+}
+
+namespace {
+// bf16 is f32 with the low half of the mantissa chopped off, so one shift.
+inline float bf16_bits_to_f32(uint16_t h) {
+    const uint32_t bits = (uint32_t)h << 16;
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+// bf16/f16 rows converted to f32 once per call, then the existing best f32
+// GEMV. One extra pass over the weights: acceptable for the CPU fallback,
+// where the weights are being streamed from DRAM anyway.
+void gemv_floatwords_f32(size_t rows, size_t cols, float * out, const uint16_t * w,
+                         const float * x, bool is_bf16) {
+    std::vector<float> ws((size_t)rows * cols);
+    for (size_t i = 0; i < ws.size(); ++i)
+        ws[i] = is_bf16 ? bf16_bits_to_f32(w[i]) : f16_to_f32(w[i]);
+    gemv_f32(rows, cols, out, ws.data(), x);
+}
+
+// Byte stride of one row for the dequant-fallback types (all QK_K blocks).
+size_t fallback_row_bytes(uint32_t type, size_t cols) {
+    const size_t nb = cols / QK_K;
+    switch (type) {
+        case 10: return nb * 84;   // Q2_K
+        case 16: return nb * 66;   // IQ2_XXS
+        case 17: return nb * 74;   // IQ2_XS
+        case 18: return nb * 98;   // IQ3_XXS
+        case 21: return nb * 110;  // IQ3_S
+        case 22: return nb * 82;   // IQ2_S
+        case 29: return nb * 56;   // IQ1_M
+        default: return 0;
+    }
+}
+} // namespace
+
+void gemv_bf16_f32(size_t rows, size_t cols, float * out, const uint16_t * w, const float * x) {
+    gemv_floatwords_f32(rows, cols, out, w, x, true);
+}
+
+void gemv_f16_f32(size_t rows, size_t cols, float * out, const uint16_t * w, const float * x) {
+    gemv_floatwords_f32(rows, cols, out, w, x, false);
+}
+
+// ------------------------------------------------------------- gemv_typed_mt
+
+void gemv_typed_mt(uint32_t ggml_type, size_t rows, size_t cols, float * out, const void * w,
+                   const float * x_f32, const block_q8_K * x_q8k, ThreadPool & pool) {
+    // K-quant integer-dot paths want a q8_K activation row; quantise once.
+    std::vector<block_q8_K> q8_buf;
+    if (!x_q8k) {
+        switch (ggml_type) {
+            case 10: case 12: case 13: case 14: case 23: {
+                q8_buf.resize(cols / QK_K);
+                quantize_row_q8_K(x_f32, q8_buf.data(), cols);
+                x_q8k = q8_buf.data();
+                break;
+            }
+            default: break;
+        }
+    }
+
+    const unsigned nt = pool.size();
+    const size_t chunk = (rows + nt - 1) / nt;
+
+    switch (ggml_type) {
+        case 0: {  // F32
+            const float * wf = static_cast<const float *>(w);
+            pool.run([&](unsigned t) {
+                const size_t lo = (size_t)t * chunk, hi = std::min(lo + chunk, rows);
+                if (lo < hi) gemv_f32(hi - lo, cols, out + lo, wf + lo * cols, x_f32);
+            });
+            return;
+        }
+        case 1: case 30: {  // F16 / BF16
+            const uint16_t * wh = static_cast<const uint16_t *>(w);
+            const bool bf = ggml_type == 30;
+            pool.run([&](unsigned t) {
+                const size_t lo = (size_t)t * chunk, hi = std::min(lo + chunk, rows);
+                if (lo >= hi) return;
+                std::vector<float> ws((hi - lo) * cols);
+                for (size_t i = 0; i < ws.size(); ++i) {
+                    const uint16_t h = wh[lo * cols + i];
+                    ws[i] = bf ? bf16_bits_to_f32(h) : f16_to_f32(h);
+                }
+                gemv_f32(hi - lo, cols, out + lo, ws.data(), x_f32);
+            });
+            return;
+        }
+        case 12: {
+            const block_q4_K * wk = static_cast<const block_q4_K *>(w);
+            gemv_q4_K_q8_K_mt(rows, cols, out, wk, x_q8k, pool);
+            return;
+        }
+        case 14: {
+            const block_q6_K * wk = static_cast<const block_q6_K *>(w);
+            gemv_q6_K_q8_K_mt(rows, cols, out, wk, x_q8k, pool);
+            return;
+        }
+        default: break;
+    }
+
+    // Scalar row-chunked paths (new formats + dequant fallback).
+    pool.run([&](unsigned t) {
+        const size_t lo = (size_t)t * chunk, hi = std::min(lo + chunk, rows);
+        if (lo >= hi) return;
+        const size_t nr = hi - lo;
+        switch (ggml_type) {
+            case 8:  gemv_q8_0_f32_ref(nr, cols, out + lo, static_cast<const block_q8_0 *>(w) + lo * (cols / QK), x_f32); break;
+            case 13: gemv_q5_K_q8_K(nr, cols, out + lo, static_cast<const block_q5_K *>(w) + lo * (cols / QK_K), x_q8k); break;
+            case 20: gemv_iq4_nl_f32(nr, cols, out + lo, static_cast<const block_iq4_nl *>(w) + lo * (cols / QK), x_f32); break;
+            case 23: gemv_iq4_xs_q8_K(nr, cols, out + lo, static_cast<const block_iq4_xs *>(w) + lo * (cols / QK_K), x_q8k); break;
+            default: {
+                // Remaining IQ / Q2_K types: dequantise this worker's rows and
+                // reuse the f32 kernel. Slower, but never throws.
+                std::vector<float> ws(nr * cols);
+                for (size_t r = 0; r < nr; ++r)
+                    dequantize_row(ggml_type, static_cast<const uint8_t *>(w) + (lo + r) * fallback_row_bytes(ggml_type, cols),
+                                   ws.data() + r * cols, cols);
+                gemv_f32(nr, cols, out + lo, ws.data(), x_f32);
+                break;
+            }
+        }
+    });
+}
+
+// -------------------------------------------- GDN / hyper-connection oracles
+
+void gdn_step_ref(const float * qkv, const float * alpha, const float * beta,
+                  const float * dt_bias, const float * ssm_a,
+                  float * state, float * out,
+                  size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps) {
+    const size_t key_dim = n_k_heads * head_dim;
+    const float q_scale = 1.0f / std::sqrt((float)head_dim);
+    std::vector<float> q(head_dim), k(head_dim), v(head_dim);
+
+    for (size_t vh = 0; vh < n_v_heads; ++vh) {
+        const size_t kh = vh % n_k_heads;
+        for (size_t i = 0; i < head_dim; ++i) {
+            q[i] = qkv[kh * head_dim + i];
+            k[i] = qkv[key_dim + kh * head_dim + i];
+            v[i] = qkv[2 * key_dim + vh * head_dim + i];
+        }
+        // L2 normalise q and k, eps inside the sqrt (gdn_l2_norm_qk_kernel).
+        float qss = 0.0f, kss = 0.0f;
+        for (size_t i = 0; i < head_dim; ++i) { qss += q[i] * q[i]; kss += k[i] * k[i]; }
+        const float qinv = 1.0f / std::sqrt(qss + eps);
+        const float kinv = 1.0f / std::sqrt(kss + eps);
+        for (size_t i = 0; i < head_dim; ++i) {
+            q[i] = q[i] * qinv * q_scale;
+            k[i] = k[i] * kinv;
+        }
+
+        const float al = alpha[vh] + dt_bias[vh];
+        const float sp = (al > 20.0f) ? al : std::log1pf(std::exp(al));
+        const float g = std::exp(ssm_a[vh] * sp);
+        const float b = 1.0f / (1.0f + std::exp(-beta[vh]));
+
+        float * s_head = state + vh * head_dim * head_dim;
+        for (size_t j = 0; j < head_dim; ++j) {
+            float * sj = s_head + j * head_dim;  // state[vh][v][k], row-major
+            for (size_t i = 0; i < head_dim; ++i) sj[i] *= g;
+            float v_pred = 0.0f;
+            for (size_t i = 0; i < head_dim; ++i) v_pred += sj[i] * k[i];
+            const float delta = b * (v[j] - v_pred);
+            for (size_t i = 0; i < head_dim; ++i) sj[i] += k[i] * delta;
+            float o = 0.0f;
+            for (size_t i = 0; i < head_dim; ++i) o += sj[i] * q[i];
+            out[vh * head_dim + j] = o;
+        }
+    }
+}
+
+namespace {
+void hc_gates(const float * streams, size_t D, const float * lw, const float * lb,
+              float * gates, float eps) {
+    for (int h = 0; h < HC_STREAMS; ++h) {
+        float logit = lb[h];
+        for (int j = 0; j < HC_STREAMS; ++j) {
+            const float * s = streams + (size_t)j * D;
+            float ss = 0.0f;
+            for (size_t d = 0; d < D; ++d) ss += s[d] * s[d];
+            const float inv = 1.0f / std::sqrt(ss / (float)D + eps);
+            const float * wrow = lw + ((size_t)h * HC_STREAMS + j) * D;
+            float dot = 0.0f;
+            for (size_t d = 0; d < D; ++d) dot += wrow[d] * s[d] * inv;
+            logit += dot;
+        }
+        gates[h] = std::tanh(logit);
+    }
+}
+} // namespace
+
+void hc_mix_in_ref(const float * streams, size_t D,
+                   const float * expand, const float * mix_w, const float * mix_b,
+                   float * layer_in, float * coeffs, float eps) {
+    hc_gates(streams, D, mix_w, mix_b, coeffs, eps);
+    for (size_t d = 0; d < D; ++d) {
+        float sum = 0.0f;
+        for (int h = 0; h < HC_STREAMS; ++h)
+            sum += (1.0f + coeffs[h]) * expand[(size_t)h * D + d] * streams[(size_t)h * D + d];
+        layer_in[d] = sum;
+    }
+}
+
+void hc_mix_out_ref(float * streams, size_t D,
+                    const float * upd_w, const float * upd_b,
+                    const float * layer_out, float * gates, float eps) {
+    hc_gates(streams, D, upd_w, upd_b, gates, eps);  // pre-update streams
+    for (size_t d = 0; d < D; ++d) streams[0 * D + d] = layer_out[d];
+    for (int h = 1; h < HC_STREAMS; ++h) {
+        float * s = streams + (size_t)h * D;
+        for (size_t d = 0; d < D; ++d) s[d] = gates[h] * s[d] + (1.0f - gates[h]) * layer_out[d];
+    }
 }
 
 } // namespace kata

@@ -33,6 +33,12 @@ float vec_dot_q4_0_q8_0_ref(size_t n, const block_q4_0 * x, const block_q8_0 * y
 void   dequantize_row_q6_K(const block_q6_K * x, float * y, size_t n);
 float  vec_dot_q6_K_q8_K_ref(size_t n, const block_q6_K * x, const block_q8_K * y);
 
+// q5_K / q8_0 / iq4_nl: Qwen4 Q4_K_M / UD-Q4_K_M formats the CPU miss-expert
+// path has to dequantise even though no kata quantiser produces them.
+void dequantize_row_q5_K(const block_q5_K * x, float * y, size_t n);
+void dequantize_row_q8_0(const block_q8_0 * x, float * y, size_t n);
+void dequantize_row_iq4_nl(const block_iq4_nl * x, float * y, size_t n);
+
 // BF16, Q2_K, and IQ1_M / IQ2_* / IQ3_* / IQ4_XS dequantizers + unified dispatcher.
 void dequantize_row_bf16(const uint16_t * x, float * y, size_t n);
 void dequantize_row_q2_K(const block_q2_K * x, float * y, size_t n);

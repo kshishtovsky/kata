@@ -536,6 +536,54 @@ void dequantize_row_iq1_m(const block_iq1_m * x, float * y, size_t n) {
     }
 }
 
+void dequantize_row_q5_K(const block_q5_K * x, float * y, size_t n) {
+    // Same 6-bit scale packing as q4_K; the fifth bit of each value is bit `is`
+    // (or `is+1` for the second sub-block of the pair) of qh[l]. qh does not
+    // advance across the loop: all 8 sub-blocks share the same 32 bytes, one
+    // bit position each.
+    const size_t nb = n / QK_K;
+    for (size_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d);
+        const float dmin = f16_to_f32(x[i].dmin);
+        const uint8_t * ql = x[i].qs;
+        const uint8_t * qh = x[i].qh;
+        int is = 0;
+        for (int j = 0; j < QK_K; j += 64) {
+            uint8_t sc, m;
+            q4_K_scale_min(is + 0, x[i].scales, &sc, &m);
+            const float d1 = d * (float)sc, m1 = dmin * (float)m;
+            q4_K_scale_min(is + 1, x[i].scales, &sc, &m);
+            const float d2 = d * (float)sc, m2 = dmin * (float)m;
+            for (int l = 0; l < 32; ++l) {
+                const bool hi1 = qh[l] & (1 << (is + 0));
+                const bool hi2 = qh[l] & (1 << (is + 1));
+                y[i * QK_K + j + l]      = d1 * (float)((ql[l] & 0x0F) + (hi1 ? 16 : 0)) - m1;
+                y[i * QK_K + j + 32 + l] = d2 * (float)((ql[l] >> 4)   + (hi2 ? 16 : 0)) - m2;
+            }
+            ql += 32;
+            is += 2;
+        }
+    }
+}
+
+void dequantize_row_q8_0(const block_q8_0 * x, float * y, size_t n) {
+    for (size_t b = 0; b < n / QK; ++b) {
+        const float d = f16_to_f32(x[b].d);
+        for (int j = 0; j < QK; ++j) y[b * QK + j] = d * (float)x[b].qs[j];
+    }
+}
+
+void dequantize_row_iq4_nl(const block_iq4_nl * x, float * y, size_t n) {
+    // Low nibble of byte j -> value j, high nibble -> value j+16 (ggml order).
+    for (size_t b = 0; b < n / QK; ++b) {
+        const float d = f16_to_f32(x[b].d);
+        for (int j = 0; j < QK / 2; ++j) {
+            y[b * QK + j]      = d * (float)kvalues_iq4nl[x[b].qs[j] & 0x0F];
+            y[b * QK + j + QK / 2] = d * (float)kvalues_iq4nl[x[b].qs[j] >> 4];
+        }
+    }
+}
+
 void dequantize_row(uint32_t ggml_type, const void * x, float * y, size_t n) {
     switch (ggml_type) {
         case 0:  std::memcpy(y, x, n * sizeof(float)); break;
@@ -544,9 +592,12 @@ void dequantize_row(uint32_t ggml_type, const void * x, float * y, size_t n) {
             for (size_t i = 0; i < n; ++i) y[i] = f16_to_f32(h[i]);
             break;
         }
+        case 8:  dequantize_row_q8_0(static_cast<const block_q8_0 *>(x), y, n); break;
         case 10: dequantize_row_q2_K(static_cast<const block_q2_K *>(x), y, n); break;
         case 12: dequantize_row_q4_K(static_cast<const block_q4_K *>(x), y, n); break;
+        case 13: dequantize_row_q5_K(static_cast<const block_q5_K *>(x), y, n); break;
         case 14: dequantize_row_q6_K(static_cast<const block_q6_K *>(x), y, n); break;
+        case 20: dequantize_row_iq4_nl(static_cast<const block_iq4_nl *>(x), y, n); break;
         case 16: dequantize_row_iq2_xxs(static_cast<const block_iq2_xxs *>(x), y, n); break;
         case 17: dequantize_row_iq2_xs(static_cast<const block_iq2_xs *>(x), y, n); break;
         case 18: dequantize_row_iq3_xxs(static_cast<const block_iq3_xxs *>(x), y, n); break;

@@ -43,6 +43,10 @@ Config resolve_config(const Config & explicit_cfg) {
             c.placement.experts_on_gpu = n_exp;
         }
     }
+    if (c.spec_topk == 0) {
+        const size_t k = env_size("KATA_SPEC_TOPK", 1);
+        c.spec_topk = k < 1 ? 1 : k;
+    }
     if (c.placement.router == Device::Cpu && std::getenv("KATA_GPU_ROUTER")) c.placement.router = Device::Gpu;
     return c;
 }
@@ -61,6 +65,7 @@ std::string describe(const Config & c) {
     if (c.placement.vram_budget_bytes) {
         s += " vram_mb=" + std::to_string(c.placement.vram_budget_bytes / (1024ULL * 1024ULL));
     }
+    if (c.spec_topk != 1) s += " spec_topk=" + std::to_string(c.spec_topk);
     if (!c.dump_dir.empty()) s += " dump=" + c.dump_dir + "@" + std::to_string(c.dump_pos);
     return s;
 }

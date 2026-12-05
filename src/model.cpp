@@ -2374,11 +2374,7 @@ struct Model::Impl {
         if (use_graph) {
             gpu_pos.upload(&pos, sizeof(size_t));
             DeviceGraph & g = draft_top1 ? gpu_graph_draft : gpu_graph;
-            static const size_t spec_topk = []() -> size_t {
-                if (const char * e = std::getenv("KATA_SPEC_TOPK")) return std::max<size_t>(1, std::strtoul(e, nullptr, 10));
-                return 1;
-            }();
-            const size_t nu_ov = draft_top1 ? spec_topk : 0;
+            const size_t nu_ov = draft_top1 ? cfg.spec_topk : 0;
             if (!g.valid()) {
                 g = gpu->capture_graph([&]() {
                     run_gpu_layers(pos, static_cast<const size_t *>(gpu_pos.data()), nu_ov);
@@ -2501,28 +2497,47 @@ void Model::load(const std::string & path, size_t n_ctx) {
     m.n_ctx = n_ctx;
     const GgufFile & f = m.file;
     const std::string arch = f.architecture();
-    if (arch == "qwen35") {
+    // qwen35-family aliases: qwen4/qwen4moe/qwen35moe are the same Gated
+    // DeltaNet architecture; the MoE variants add expert tensors per layer.
+    const bool is_qwen_family = (arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4" || arch == "qwen4moe");
+    if (is_qwen_family) {
         m.is_qwen35 = true;
-        m.n_embd = f.u32("qwen35.embedding_length");
-        const uint32_t total_blks = f.u32("qwen35.block_count");
-        const uint32_t mtp = f.has_key("qwen35.nextn_predict_layers") ? f.u32("qwen35.nextn_predict_layers") : 0;
+        // Metadata keys carry the file's own arch string; "qwen35." keeps
+        // working for existing dense models since arch == "qwen35" there.
+        const std::string k = arch + ".";
+        m.n_embd = f.u32(k + "embedding_length");
+        const uint32_t total_blks = f.u32(k + "block_count");
+        const uint32_t mtp = f.has_key(k + "nextn_predict_layers") ? f.u32(k + "nextn_predict_layers") : 0;
         m.n_layer = total_blks > mtp ? (total_blks - mtp) : total_blks;
-        m.n_head = f.u32("qwen35.attention.head_count");
-        m.n_head_kv = f.u32("qwen35.attention.head_count_kv");
-        m.n_ff = f.u32("qwen35.feed_forward_length");
-        m.head_dim = f.u32("qwen35.attention.key_length");
-        m.rotary_dim = f.has_key("qwen35.rope.dimension_count") ? f.u32("qwen35.rope.dimension_count") : 64;
-        m.eps = f.f32("qwen35.attention.layer_norm_rms_epsilon");
-        m.rope_base = f.f32("qwen35.rope.freq_base");
-        m.ssm_d_conv = f.u32("qwen35.ssm.conv_kernel");
-        m.ssm_d_state = f.u32("qwen35.ssm.state_size");
-        m.ssm_n_group = f.u32("qwen35.ssm.group_count");
-        m.ssm_dt_rank = f.u32("qwen35.ssm.time_step_rank");
-        m.ssm_d_inner = f.u32("qwen35.ssm.inner_size");
-        m.full_attn_interval = f.has_key("qwen35.full_attention_interval") ? f.u32("qwen35.full_attention_interval") : 4;
+        m.n_head = f.u32(k + "attention.head_count");
+        m.n_head_kv = f.u32(k + "attention.head_count_kv");
+        m.n_ff = f.has_key(k + "feed_forward_length") ? f.u32(k + "feed_forward_length") : 0;
+        m.head_dim = f.u32(k + "attention.key_length");
+        m.rotary_dim = f.has_key(k + "rope.dimension_count") ? f.u32(k + "rope.dimension_count") : 64;
+        m.eps = f.f32(k + "attention.layer_norm_rms_epsilon");
+        m.rope_base = f.f32(k + "rope.freq_base");
+        m.ssm_d_conv = f.u32(k + "ssm.conv_kernel");
+        m.ssm_d_state = f.u32(k + "ssm.state_size");
+        m.ssm_n_group = f.u32(k + "ssm.group_count");
+        m.ssm_dt_rank = f.u32(k + "ssm.time_step_rank");
+        m.ssm_d_inner = f.u32(k + "ssm.inner_size");
+        m.full_attn_interval = f.has_key(k + "full_attention_interval") ? f.u32(k + "full_attention_interval") : 4;
         m.l_cache = m.ssm_d_conv;
-        m.n_expert = 0; m.n_expert_used = 0; m.n_ff_exp = 0;
-        if (m.head_dim > 64 && (m.cfg.gpu_kv_dtype == KvDtype::Int4 || m.cfg.gpu_kv_dtype == KvDtype::Int8)) {
+        // MoE metadata: present in qwen4moe-style files, absent in dense
+        // qwen35 (stays n_expert=0, dense FFN, unchanged behaviour).
+        if (f.has_key(k + "expert_count")) {
+            m.n_expert = f.u32(k + "expert_count");
+            m.n_expert_used = f.has_key(k + "expert_used_count") ? f.u32(k + "expert_used_count") : 0;
+            m.n_ff_exp = f.has_key(k + "expert_feed_forward_length") ? f.u32(k + "expert_feed_forward_length") : 0;
+            if (f.has_key(k + "expert_gating_func")) m.sigmoid_gate = f.u32(k + "expert_gating_func") == 2;
+            if (m.n_expert_used == 0 || m.n_expert_used > m.n_expert)
+                throw std::runtime_error("kata: invalid n_expert_used: " + std::to_string(m.n_expert_used));
+        } else {
+            m.n_expert = 0; m.n_expert_used = 0; m.n_ff_exp = 0;
+        }
+        // Split-K decode now covers head_dim up to 256 for every KV dtype
+        // (T2.1), so Int8/Int4 stay enabled for qwen35 head_dim 128/256.
+        if (m.head_dim > 256 && (m.cfg.gpu_kv_dtype == KvDtype::Int4 || m.cfg.gpu_kv_dtype == KvDtype::Int8)) {
             m.cfg.gpu_kv_dtype = KvDtype::Fp16;
         }
     } else {
@@ -2541,8 +2556,6 @@ void Model::load(const std::string & path, size_t n_ctx) {
         if (m.l_cache == 0) throw std::runtime_error("kata: l_cache must be positive");
         if (m.n_expert_used == 0 || m.n_expert_used > m.n_expert)
             throw std::runtime_error("kata: invalid n_expert_used: " + std::to_string(m.n_expert_used));
-        if (m.n_expert_used > 16)
-            throw std::runtime_error("kata: n_expert_used exceeds supported maximum (16): " + std::to_string(m.n_expert_used));
         if (m.n_head == 0 || m.n_embd % m.n_head != 0)
             throw std::runtime_error("kata: n_embd must be divisible by n_head");
         m.head_dim = m.n_embd / m.n_head;
@@ -2576,7 +2589,9 @@ void Model::load(const std::string & path, size_t n_ctx) {
         L.ffn_norm = require(f, p + (m.is_qwen35 ? "post_attention_norm.weight" : "ffn_norm.weight"));
         L.attn = m.is_qwen35 ? (((il + 1) % m.full_attn_interval) == 0) : (f.find(p + "attn_q.weight") != nullptr);
         L.is_gdn = m.is_qwen35 && !L.attn;
-        L.moe = !m.is_qwen35 && (f.find(p + "ffn_gate_inp.weight") != nullptr);
+        // Tensor presence decides, not arch: qwen35-family layers can be MoE
+        // (GDN + MoE are orthogonal — a GDN layer still has an expert MLP).
+        L.moe = (f.find(p + "ffn_gate_inp.weight") != nullptr);
         if (L.attn) {
             L.wq = require(f, p + "attn_q.weight"); L.tq = type_of(f, p + "attn_q.weight");
             L.wk = require(f, p + "attn_k.weight"); L.tk = type_of(f, p + "attn_k.weight");

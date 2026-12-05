@@ -61,3 +61,35 @@ The **~11 ms gap** in the current `Model::forward_gpu()` comes from 4 concrete b
 | **EXP-0100** | **Self-Speculative MoE (`top-1` Draft -> `top-4` Batched Verify)** | Draft 4–6 tokens using only `top-1` expert per layer (**4x less MoE weight traffic** -> `~3–4 ms/tok`), then verify all 4–6 tokens in one `B=5` GPU batch (`EXP-0084`/`0085` sweet spot: `B=4..8` amortizes weight reads 2–2.5x!). |
 | **EXP-0101** | **Persistent Mega-Kernel / Device Work Queue** | Eliminate host launch loop completely: 1 persistent kernel loops over all 40 layers using LDS barriers / global atomics, targeting the `4.48 ms` physical floor even under Windows WDDM. |
 | **EXP-0102** | **ReBAR / Pinned Zero-Copy Cold Expert Streaming** | On consumer PCs with Resizable BAR, stream rare cold experts directly from pinned RAM via PCIe without interrupting GPU-resident layers. |
+
+---
+
+## Addendum (2026-12-05 — Status Sync against HEAD db9eb9f)
+
+Appended per the correction rule; the roadmap above is left unedited. Statuses
+below are from the code/commits, not from write-ups.
+
+**Implemented in HEAD** (no write-ups yet except where noted — SHIPPED-UNMEASURED unless stated):
+- EXP-0089 multi-CU MoE router — `src/hip/hip_kernels.hip:930`.
+- EXP-0090 GQA-grouped `attn_decode` — `src/hip/hip_kernels.hip:443`; measured in commit `8bc6a40` (contiguous Split-K=128).
+- EXP-0092 fused RMSNorm + q8_K quantise — `src/hip/hip_kernels.hip:274`.
+- EXP-0093 heatmap placement — commit `bfc50f9` (`src/placement.cpp`).
+- EXP-0094 GPU prefill (tiled GEMM/attention) — `src/hip/hip_kernels.hip:2320`; commits `f99bc46`, `8bc6a40` (16-tok/block Int4 prefill).
+- EXP-0100 self-speculative MoE — `include/kata/model.h:55`.
+- EXP-0103 GPU quality gate — `tools/pata_ppl.cpp:20`, `KATA_PPL_GPU=1` (commit `b9b2146`).
+- EXP-0104 TileMix FP16 LDS tiles — `src/hip/hip_kernels.hip:2907`.
+- EXP-0105 sparse prefill — commit `8835e79`.
+
+**Measured and REJECTED**:
+- EXP-0091 HIP graph replay: 2.83 µs/node vs 2.77 µs empty launch — graph replay bought nothing.
+- EXP-0101 persistent megakernel: 408.8 GB/s vs 571.8 GB/s for the graphed bucket stream (`experiments/016_gpu_persistent_and_waves/results.json`).
+
+**Numbering collisions.** `EXP-0095` and `EXP-0097` were reused in
+`src/hip/hip_kernels.hip` (line 56: q6_K sub-block dot product; line 1534:
+wave32 q6_K GEMV) for work unrelated to the roadmap rows above (0095 = GPU
+int4/fp8 KV, 0097 = two-stage `lm_head`). Cite the roadmap rows by title, not
+by number.
+
+**Corrected DRAM ceiling.** Section 0 above says ~78 GB/s; the real ceiling on
+this machine is **73.5 GB/s at 16 threads** (62.0 at 1) — the 78 figure came
+from an L3-resident working set. Use 73.5 as the denominator.

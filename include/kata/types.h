@@ -116,6 +116,27 @@ struct block_iq1_m {
 };
 static_assert(sizeof(block_iq1_m) == 56, "iq1_m block must stay 56 bytes");
 
+// q4_K plus one extra bit per value: the 32 high bits ride in qh, one bit per
+// sub-block position. ggml type 13.
+struct block_q5_K {
+    uint16_t d;                    // f16 super-block scale
+    uint16_t dmin;                 // f16 super-block min scale
+    uint8_t  scales[K_SCALE_SIZE]; // 8 x 6-bit scales and 8 x 6-bit mins
+    uint8_t  qh[QK_K / 8];         // bit `is` of qh[l] is the high bit of value l in sub-block is
+    uint8_t  qs[QK_K / 2];         // value j in the low nibble, value j+32 in the high nibble
+};
+static_assert(sizeof(block_q5_K) == 176, "q5_K block must stay 176 bytes");
+static_assert(offsetof(block_q5_K, qh) == 16 && offsetof(block_q5_K, qs) == 48, "q5_K field order");
+
+// IQ4_NL: 32 non-linear 4-bit values per block (ggml type 20), the low nibble
+// of byte j is value j and the high nibble is value j+16, codes index
+// kvalues_iq4nl.
+struct block_iq4_nl {
+    uint16_t d;            // f16 scale
+    uint8_t  qs[QK / 2];
+};
+static_assert(sizeof(block_iq4_nl) == 18, "iq4_nl block must stay 18 bytes");
+
 // GPU-native 16-byte aligned weight blocks (repacked once at alloc_gpu).
 struct GpuQ4KBlock {
     uint16_t fs[8];    // pre-multiplied d * scale[0..7] in f16

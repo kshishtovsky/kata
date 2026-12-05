@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "kata/quant.h"
+#include "kata/iq_tables.h"
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -162,4 +163,125 @@ TEST(Quant, Q4ScaleAnchorsExtremeWeight) {
     dequantize_row_q4_0(q.data(), dq, 64);
     EXPECT_NEAR(f16_to_f32(q[1].d), -0.75f / 8.0f, 1e-6f);  // d = maxv / -8, signed
     EXPECT_NEAR(dq[37], 0.75f, 2e-2f);                    // round trip within one step
+}
+
+// ---- q5_K / q8_0 / iq4_nl dequant (Qwen4 Q4_K_M formats) -------------------
+
+TEST(Quant, Q5_KDequantLayout) {
+    // Hand-built block: sub-block 0 has scale 1/min 0, sub-block 1 scale 2/min 0
+    // (scales[0]=1, scales[4]=0 gives sc=1,m=0 for is=0; scales[1]=2, scales[5]=0
+    // for is=1). The qh bit position, not a qh pointer advance, selects the
+    // high bit — this is the layout bit ggml got wrong in at least one port.
+    block_q5_K b;
+    std::memset(&b, 0, sizeof(b));
+    b.d = f32_to_f16(0.5f);
+    b.dmin = f32_to_f16(0.25f);
+    b.scales[0] = 1; b.scales[1] = 2; b.scales[4] = 0; b.scales[5] = 0;
+    b.qs[0] = 0x0F;   // value 0 = 15 (lo), value 32 = 0 (hi)
+    b.qs[1] = 0x21;   // value 1 = 1 (lo), value 33 = 2 (hi)
+    b.qh[0] = 0x01;   // bit is=0 set: value 0 gets +16; bit is=1 clear
+    b.qh[1] = 0x02;   // bit is=1 set: value 33 gets +16
+
+    float out[QK_K];
+    dequantize_row_q5_K(&b, out, QK_K);
+    EXPECT_FLOAT_EQ(out[0], 0.5f * 31.0f);        // (15 + 16) * d * sc0
+    EXPECT_FLOAT_EQ(out[1], 0.5f * 1.0f);
+    EXPECT_FLOAT_EQ(out[32], 0.0f);               // hi nibble 0, bit is=1 clear
+    EXPECT_FLOAT_EQ(out[33], 1.0f * 18.0f);       // (2 + 16) * d * sc1
+}
+
+TEST(Quant, Q5_KDequantMatchesGgmlReferenceOnRandomBlocks) {
+    // Random bytes must still dequant to a self-consistent set: spot-check a
+    // handful of values against an independent inline unpack of the format.
+    std::mt19937 rng(99);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::vector<block_q5_K> blocks(4);
+    for (auto & b : blocks) {
+        b.d = f32_to_f16(0.01f + (byte(rng) / 255.0f) * 0.01f);
+        b.dmin = f32_to_f16(0.001f + (byte(rng) / 255.0f) * 0.005f);
+        for (auto & v : b.scales) v = (uint8_t)byte(rng);
+        for (auto & v : b.qh) v = (uint8_t)byte(rng);
+        for (auto & v : b.qs) v = (uint8_t)byte(rng);
+    }
+    std::vector<float> out(QK_K * blocks.size());
+    dequantize_row_q5_K(blocks.data(), out.data(), out.size());
+
+    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+        const block_q5_K & b = blocks[bi];
+        const double d = f16_to_f32(b.d), dmin = f16_to_f32(b.dmin);
+        for (int is = 0; is < 8; ++is) {
+            uint8_t sc, m;
+            q4_K_scale_min(is, b.scales, &sc, &m);
+            for (int l = 0; l < 32; ++l) {
+                const int nib = (is % 2 == 0) ? (b.qs[(is / 2) * 32 + l] & 0x0F)
+                                              : (b.qs[(is / 2) * 32 + l] >> 4);
+                const int hi = (b.qh[l] >> is) & 1;
+                const double want = d * (double)sc * (double)(nib + hi * 16) - dmin * (double)m;
+                ASSERT_NEAR(out[bi * QK_K + is * 32 + l], (float)want, 1e-4)
+                    << "block " << bi << " sub " << is << " l " << l;
+            }
+        }
+    }
+}
+
+TEST(Quant, Q8_0DequantTrivial) {
+    block_q8_0 b;
+    b.d = f32_to_f16(0.25f);
+    for (int j = 0; j < QK; ++j) b.qs[j] = (int8_t)(j - 16);
+    float out[QK];
+    dequantize_row_q8_0(&b, out, QK);
+    for (int j = 0; j < QK; ++j) EXPECT_FLOAT_EQ(out[j], 0.25f * (float)(j - 16));
+}
+
+TEST(Quant, Iq4NlNibbleOrder) {
+    // Low nibble -> index j, high nibble -> index j+16. Getting this backwards
+    // silently halves-and-scrambles every iq4_nl dot product.
+    block_iq4_nl b;
+    b.d = f32_to_f16(1.0f);
+    std::memset(b.qs, 0, sizeof(b.qs));
+    b.qs[0] = 0x21;  // low = kvalues[1] -> out[0], high = kvalues[2] -> out[16]
+    b.qs[15] = 0x0F; // low = kvalues[15] -> out[15], high = kvalues[0] -> out[31]
+    float out[QK];
+    dequantize_row_iq4_nl(&b, out, QK);
+    EXPECT_FLOAT_EQ(out[0], (float)kvalues_iq4nl[1]);
+    EXPECT_FLOAT_EQ(out[16], (float)kvalues_iq4nl[2]);
+    EXPECT_FLOAT_EQ(out[15], (float)kvalues_iq4nl[15]);
+    EXPECT_FLOAT_EQ(out[31], (float)kvalues_iq4nl[0]);
+    EXPECT_FLOAT_EQ(out[1], (float)kvalues_iq4nl[0]);
+}
+
+TEST(Quant, DequantDispatchCoversNewTypes) {
+    std::mt19937 rng(41);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::vector<block_q5_K> q5k(2);
+    for (auto & b : q5k) {
+        b.d = f32_to_f16(0.02f); b.dmin = f32_to_f16(0.01f);
+        for (auto & v : b.scales) v = (uint8_t)byte(rng);
+        for (auto & v : b.qh) v = (uint8_t)byte(rng);
+        for (auto & v : b.qs) v = (uint8_t)byte(rng);
+    }
+    std::vector<float> a(QK_K * 2), b(QK_K * 2);
+    dequantize_row_q5_K(q5k.data(), a.data(), a.size());
+    dequantize_row(13, q5k.data(), b.data(), b.size());
+    ASSERT_EQ(a, b);
+
+    std::vector<block_iq4_nl> nl(3);
+    for (auto & blk : nl) {
+        blk.d = f32_to_f16(0.03f);
+        for (auto & v : blk.qs) v = (uint8_t)byte(rng);
+    }
+    a.assign(QK * 3, 0.0f); b.assign(QK * 3, 0.0f);
+    dequantize_row_iq4_nl(nl.data(), a.data(), a.size());
+    dequantize_row(20, nl.data(), b.data(), b.size());
+    ASSERT_EQ(a, b);
+
+    std::vector<block_q8_0> q8(3);
+    for (auto & blk : q8) {
+        blk.d = f32_to_f16(0.05f);
+        for (auto & v : blk.qs) v = (int8_t)(byte(rng) % 256 - 128);
+    }
+    a.assign(QK * 3, 0.0f); b.assign(QK * 3, 0.0f);
+    dequantize_row_q8_0(q8.data(), a.data(), a.size());
+    dequantize_row(8, q8.data(), b.data(), b.size());
+    ASSERT_EQ(a, b);
 }
