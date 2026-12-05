@@ -1,8 +1,0 @@
-[  4%] Built target gtest
-[  9%] Built target gtest_main
-[ 55%] Built target kata_core
-[ 58%] Building CXX object CMakeFiles/kata_tests.dir/tests/test_quant.cpp.obj
-[ 60%] Building CXX object CMakeFiles/kata_tests.dir/tests/test_gemv.cpp.obj
-[ 62%] Building CXX object CMakeFiles/kata_tests.dir/tests/test_gguf.cpp.obj
-[ 65%] Linking CXX executable kata_tests.exe
-[100%] Built target kata_tests

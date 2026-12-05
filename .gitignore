@@ -5,3 +5,11 @@ build-*/
 *.gcda
 *.gcno
 *.gcov
+
+# local build/test scratch
+build_log.txt
+t1.txt
+t_full.txt
+build_t12.log
+test_t12.log
+
