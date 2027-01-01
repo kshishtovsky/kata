@@ -3242,11 +3242,11 @@ TEST(HipKernels, MoeDecodeWarpRowsMatchesLegacy) {
     }
 }
 
-TEST(HipKernels, MoeGateUpIq2XxsPairDequantMatchesLegacy) {
+TEST(HipKernels, MoeGateUpIqPairDequantMatchesLegacy) {
     const kata::Backend * gpu = kata::gpu_backend();
     if (!gpu) GTEST_SKIP() << "no GPU backend available";
     const size_t n_exp = 2, m = 8, rows = 64, cols = 512;
-    const size_t nb = cols / 256, slab_bytes = rows * nb * sizeof(kata::block_iq2_xxs);
+    const size_t nb = cols / 256;
     std::vector<uint32_t> counts = {5, 11}, offsets = {0, 5};
     const size_t pairs = 16, max_cnt = 8;
     std::vector<uint32_t> tok(pairs);
@@ -3258,51 +3258,62 @@ TEST(HipKernels, MoeGateUpIq2XxsPairDequantMatchesLegacy) {
     d_cnts.upload(counts.data(), counts.size() * sizeof(uint32_t));
     d_tok.upload(tok.data(), tok.size() * sizeof(uint32_t));
     std::mt19937 rng(2718);
-    auto make_slab = [&]() {
-        std::vector<uint8_t> bytes(n_exp * slab_bytes);
-        for (size_t i = 0; i < n_exp * rows * nb; ++i) {
-            kata::block_iq2_xxs b;
-            b.d = 0x3c00;  // 1.0 in f16
-            for (uint16_t & q : b.qs) q = static_cast<uint16_t>(rng());
-            std::memcpy(bytes.data() + i * sizeof(b), &b, sizeof(b));
-        }
-        auto data = gpu->alloc_buffer(bytes.size());
-        data.upload(bytes.data(), bytes.size());
-        auto ptrs = gpu->alloc_buffer(n_exp * sizeof(void *));
-        uint8_t * base = static_cast<uint8_t *>(data.data());
-        std::vector<const void *> pv(n_exp);
-        for (size_t e = 0; e < n_exp; ++e) pv[e] = base + e * slab_bytes;
-        ptrs.upload(pv.data(), pv.size() * sizeof(void *));
-        struct Slab { kata::DeviceBuffer data, ptrs; };
-        return Slab{std::move(data), std::move(ptrs)};
-    };
-    auto g_slab = make_slab(), u_slab = make_slab();
     std::vector<float> x(m * cols);
     for (float & v : x) v = static_cast<float>((rng() % 2001) - 1000) / 1000.0f;
     auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
     dx.upload(x.data(), x.size() * sizeof(float));
     auto dout0 = gpu->alloc_buffer(pairs * rows * sizeof(float));
     auto dout1 = gpu->alloc_buffer(pairs * rows * sizeof(float));
-    for (int pair = 0; pair < 2; ++pair) {
-        gpu->moe_prefill_gate_up_silu(
-            {16, n_exp, max_cnt, rows, cols,
-             static_cast<void *>(pair ? dout1.data() : dout0.data()),
-             static_cast<const void * const *>(g_slab.ptrs.data()),
-             static_cast<const void * const *>(u_slab.ptrs.data()),
-             static_cast<const void *>(dx.data()),
-             static_cast<const uint32_t *>(d_tok.data()),
-             static_cast<const uint32_t *>(d_offs.data()),
-             static_cast<const uint32_t *>(d_cnts.data()),
-             false, false, true, pair != 0});
-        gpu->synchronize();
-    }
-    std::vector<float> o0(pairs * rows), o1(pairs * rows);
-    dout0.download(o0.data(), o0.size() * sizeof(float));
-    dout1.download(o1.data(), o1.size() * sizeof(float));
-    size_t diffs = 0;
-    for (size_t i = 0; i < o0.size(); ++i)
-        if (std::memcmp(&o0[i], &o1[i], sizeof(float)) != 0) ++diffs;
-    EXPECT_EQ(diffs, 0u);
+    auto check = [&](auto tag, uint32_t wtype) {
+        using Block = decltype(tag);
+        const size_t slab_bytes = rows * nb * sizeof(Block);
+        auto make_slab = [&]() {
+            std::vector<uint8_t> bytes(n_exp * slab_bytes);
+            for (size_t i = 0; i < n_exp * rows * nb; ++i) {
+                Block b;
+                b.d = 0x3c00;  // 1.0 in f16
+                uint8_t * raw = reinterpret_cast<uint8_t *>(&b) + 2;
+                for (size_t j = 0; j < sizeof(Block) - 2; ++j)
+                    raw[j] = static_cast<uint8_t>(rng());
+                std::memcpy(bytes.data() + i * sizeof(b), &b, sizeof(b));
+            }
+            auto data = gpu->alloc_buffer(bytes.size());
+            data.upload(bytes.data(), bytes.size());
+            auto ptrs = gpu->alloc_buffer(n_exp * sizeof(void *));
+            uint8_t * base = static_cast<uint8_t *>(data.data());
+            std::vector<const void *> pv(n_exp);
+            for (size_t e = 0; e < n_exp; ++e) pv[e] = base + e * slab_bytes;
+            ptrs.upload(pv.data(), pv.size() * sizeof(void *));
+            struct Slab { kata::DeviceBuffer data, ptrs; };
+            return Slab{std::move(data), std::move(ptrs)};
+        };
+        auto g_slab = make_slab(), u_slab = make_slab();
+        for (int pair = 0; pair < 2; ++pair) {
+            gpu->moe_prefill_gate_up_silu(
+                {wtype, n_exp, max_cnt, rows, cols,
+                 static_cast<void *>(pair ? dout1.data() : dout0.data()),
+                 static_cast<const void * const *>(g_slab.ptrs.data()),
+                 static_cast<const void * const *>(u_slab.ptrs.data()),
+                 static_cast<const void *>(dx.data()),
+                 static_cast<const uint32_t *>(d_tok.data()),
+                 static_cast<const uint32_t *>(d_offs.data()),
+                 static_cast<const uint32_t *>(d_cnts.data()),
+                 false, false, true, pair != 0});
+            gpu->synchronize();
+        }
+        std::vector<float> o0(pairs * rows), o1(pairs * rows);
+        dout0.download(o0.data(), o0.size() * sizeof(float));
+        dout1.download(o1.data(), o1.size() * sizeof(float));
+        size_t diffs = 0;
+        for (size_t i = 0; i < o0.size(); ++i)
+            if (std::memcmp(&o0[i], &o1[i], sizeof(float)) != 0) ++diffs;
+        return diffs;
+    };
+    EXPECT_EQ(check(kata::block_iq2_xxs{}, 16), 0u);
+    EXPECT_EQ(check(kata::block_iq2_xs{}, 17), 0u);
+    EXPECT_EQ(check(kata::block_iq3_xxs{}, 18), 0u);
+    EXPECT_EQ(check(kata::block_iq3_s{}, 21), 0u);
+    EXPECT_EQ(check(kata::block_iq2_s{}, 22), 0u);
 }
 
 } // namespace

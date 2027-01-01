@@ -7580,6 +7580,19 @@ void gemv_gpu_q6_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t co
 // ---------------------------------------------------------------------------
 namespace {
 
+__device__ __forceinline__ uint64_t iq_sign_mask64(uint32_t s) {
+    uint64_t x = s & 0xFFu;
+    x = (x | (x << 28)) & 0x0000000F0000000FULL;
+    x = (x | (x << 14)) & 0x0003000300030003ULL;
+    x = (x | (x << 7)) & 0x0101010101010101ULL;
+    return x * 0xFFULL;
+}
+
+__device__ __forceinline__ uint64_t iq_signed_grid(uint64_t grid, uint32_t signs) {
+    const uint64_t mask = iq_sign_mask64(signs);
+    return (grid ^ mask) + (mask & 0x0101010101010101ULL);
+}
+
 template <int Type>
 __device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group32, float out[8]) {
     const int ib32 = group32 >> 2;
@@ -7682,10 +7695,10 @@ __device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group3
         const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
         const uint64_t grid = kata::iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
         const uint8_t signs = kata::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+        const uint64_t sg = iq_signed_grid(grid, signs);
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const float gv = static_cast<float>((grid >> (8 * k)) & 0xFFu);
-            out[k] = db * gv * ((signs & kata::kmask_iq2xs[k]) ? -1.0f : 1.0f);
+            out[k] = db * static_cast<float>(static_cast<int8_t>((sg >> (8 * k)) & 0xFFu));
         }
     } else if constexpr (Type == 17) { // IQ2_XS
         const auto & blk = *static_cast<const kata::block_iq2_xs *>(blk_ptr);
@@ -7695,10 +7708,10 @@ __device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group3
         const uint16_t q = blk.qs[4 * ib32 + l];
         const uint64_t grid = kata::iq2xs_grid[q & 511u];
         const uint8_t signs = kata::ksigns_iq2xs[q >> 9];
+        const uint64_t sg = iq_signed_grid(grid, signs);
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const float gv = static_cast<float>((grid >> (8 * k)) & 0xFFu);
-            out[k] = db * gv * ((signs & kata::kmask_iq2xs[k]) ? -1.0f : 1.0f);
+            out[k] = db * static_cast<float>(static_cast<int8_t>((sg >> (8 * k)) & 0xFFu));
         }
     } else if constexpr (Type == 22) { // IQ2_S
         const auto & blk = *static_cast<const kata::block_iq2_s *>(blk_ptr);
@@ -7709,10 +7722,10 @@ __device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group3
                               ((static_cast<uint32_t>(blk.qh[ib32]) << (8 - 2 * l)) & 0x300u);
         const uint64_t grid = kata::iq2s_grid[gidx];
         const uint8_t signs = blk.qs[32 + 4 * ib32 + l];
+        const uint64_t sg = iq_signed_grid(grid, signs);
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const float gv = static_cast<float>((grid >> (8 * k)) & 0xFFu);
-            out[k] = db * gv * ((signs & kata::kmask_iq2xs[k]) ? -1.0f : 1.0f);
+            out[k] = db * static_cast<float>(static_cast<int8_t>((sg >> (8 * k)) & 0xFFu));
         }
     } else if constexpr (Type == 18) { // IQ3_XXS
         const auto & blk = *static_cast<const kata::block_iq3_xxs *>(blk_ptr);
@@ -7724,10 +7737,10 @@ __device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group3
         const uint8_t signs = kata::ksigns_iq2xs[(aux >> (7 * l)) & 127u];
         const uint32_t g1 = kata::iq3xxs_grid[blk.qs[8 * ib32 + 2 * l + 0]];
         const uint32_t g2 = kata::iq3xxs_grid[blk.qs[8 * ib32 + 2 * l + 1]];
+        const uint64_t sg = iq_signed_grid(static_cast<uint64_t>(g1) | (static_cast<uint64_t>(g2) << 32), signs);
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            out[k + 0] = db * static_cast<float>((g1 >> (8 * k)) & 0xFFu) * ((signs & kata::kmask_iq2xs[k + 0]) ? -1.0f : 1.0f);
-            out[k + 4] = db * static_cast<float>((g2 >> (8 * k)) & 0xFFu) * ((signs & kata::kmask_iq2xs[k + 4]) ? -1.0f : 1.0f);
+        for (int k = 0; k < 8; ++k) {
+            out[k] = db * static_cast<float>(static_cast<int8_t>((sg >> (8 * k)) & 0xFFu));
         }
     } else if constexpr (Type == 21) { // IQ3_S
         const auto & blk = *static_cast<const kata::block_iq3_s *>(blk_ptr);
@@ -7740,10 +7753,10 @@ __device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group3
         const uint8_t * qp = blk.qs + 8 * ib32;
         const uint32_t g1 = kata::iq3s_grid[qp[2 * l + 0] | ((static_cast<uint32_t>(qhb) << (8 - 2 * l)) & 256u)];
         const uint32_t g2 = kata::iq3s_grid[qp[2 * l + 1] | ((static_cast<uint32_t>(qhb) << (7 - 2 * l)) & 256u)];
+        const uint64_t sg = iq_signed_grid(static_cast<uint64_t>(g1) | (static_cast<uint64_t>(g2) << 32), signs);
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            out[k + 0] = db * static_cast<float>((g1 >> (8 * k)) & 0xFFu) * ((signs & kata::kmask_iq2xs[k + 0]) ? -1.0f : 1.0f);
-            out[k + 4] = db * static_cast<float>((g2 >> (8 * k)) & 0xFFu) * ((signs & kata::kmask_iq2xs[k + 4]) ? -1.0f : 1.0f);
+        for (int k = 0; k < 8; ++k) {
+            out[k] = db * static_cast<float>(static_cast<int8_t>((sg >> (8 * k)) & 0xFFu));
         }
     } else if constexpr (Type == 23) { // IQ4_XS
         const auto & blk = *static_cast<const kata::block_iq4_xs *>(blk_ptr);
@@ -7785,11 +7798,11 @@ __device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group3
 
 template <int Type>
 __device__ __forceinline__ void dequant_16_elems(const void * blk_ptr, int group32, float out[16]) {
+    const int ib32 = group32 >> 2;
+    const int l0 = group32 & 3;
     if constexpr (Type == 16) {
         const auto & blk = *static_cast<const kata::block_iq2_xxs *>(blk_ptr);
         const float d = f16_dev(blk.d);
-        const int ib32 = group32 >> 2;
-        const int l0 = group32 & 3;
         const uint16_t * qp = blk.qs + 4 * ib32;
         const uint32_t aux0 = static_cast<uint32_t>(qp[0]) | (static_cast<uint32_t>(qp[1]) << 16);
         const uint32_t aux1 = static_cast<uint32_t>(qp[2]) | (static_cast<uint32_t>(qp[3]) << 16);
@@ -7799,24 +7812,90 @@ __device__ __forceinline__ void dequant_16_elems(const void * blk_ptr, int group
             const int l = l0 + j;
             const uint64_t grid = kata::iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
             const uint8_t signs = kata::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+            const uint64_t sg = iq_signed_grid(grid, signs);
             #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const float gv = static_cast<float>((grid >> (8 * k)) & 0xFFu);
-                out[j * 8 + k] = db * gv * ((signs & kata::kmask_iq2xs[k]) ? -1.0f : 1.0f);
-            }
+            for (int k = 0; k < 8; ++k)
+                out[j * 8 + k] =
+                    db * static_cast<float>(static_cast<int8_t>((sg >> (8 * k)) & 0xFFu));
+        }
+    } else if constexpr (Type == 17) { // IQ2_XS
+        const auto & blk = *static_cast<const kata::block_iq2_xs *>(blk_ptr);
+        const uint8_t sc = blk.scales[ib32];
+        const float db = f16_dev(blk.d) *
+                         (0.5f + static_cast<float>((l0 < 2) ? (sc & 0x0F) : (sc >> 4))) * 0.25f;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int l = l0 + j;
+            const uint16_t q = blk.qs[4 * ib32 + l];
+            const uint64_t grid = kata::iq2xs_grid[q & 511u];
+            const uint64_t sg = iq_signed_grid(grid, kata::ksigns_iq2xs[q >> 9]);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+                out[j * 8 + k] =
+                    db * static_cast<float>(static_cast<int8_t>((sg >> (8 * k)) & 0xFFu));
+        }
+    } else if constexpr (Type == 22) { // IQ2_S
+        const auto & blk = *static_cast<const kata::block_iq2_s *>(blk_ptr);
+        const uint8_t sc = blk.scales[ib32];
+        const float db = f16_dev(blk.d) *
+                         (0.5f + static_cast<float>((l0 < 2) ? (sc & 0x0F) : (sc >> 4))) * 0.25f;
+        const uint32_t qh = blk.qh[ib32];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int l = l0 + j;
+            const uint32_t gidx = static_cast<uint32_t>(blk.qs[4 * ib32 + l]) |
+                                  ((qh << (8 - 2 * l)) & 0x300u);
+            const uint64_t grid = kata::iq2s_grid[gidx];
+            const uint64_t sg = iq_signed_grid(grid, blk.qs[32 + 4 * ib32 + l]);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+                out[j * 8 + k] =
+                    db * static_cast<float>(static_cast<int8_t>((sg >> (8 * k)) & 0xFFu));
+        }
+    } else if constexpr (Type == 18) { // IQ3_XXS
+        const auto & blk = *static_cast<const kata::block_iq3_xxs *>(blk_ptr);
+        const uint8_t * sp = blk.qs + 64 + 4 * ib32;
+        const uint32_t aux = static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8) |
+                             (static_cast<uint32_t>(sp[2]) << 16) |
+                             (static_cast<uint32_t>(sp[3]) << 24);
+        const float db = f16_dev(blk.d) * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int l = l0 + j;
+            const uint32_t g1 = kata::iq3xxs_grid[blk.qs[8 * ib32 + 2 * l + 0]];
+            const uint32_t g2 = kata::iq3xxs_grid[blk.qs[8 * ib32 + 2 * l + 1]];
+            const uint64_t sg = iq_signed_grid(
+                static_cast<uint64_t>(g1) | (static_cast<uint64_t>(g2) << 32),
+                kata::ksigns_iq2xs[(aux >> (7 * l)) & 127u]);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+                out[j * 8 + k] =
+                    db * static_cast<float>(static_cast<int8_t>((sg >> (8 * k)) & 0xFFu));
+        }
+    } else if constexpr (Type == 21) { // IQ3_S
+        const auto & blk = *static_cast<const kata::block_iq3_s *>(blk_ptr);
+        const uint8_t sc_b = blk.scales[ib32 >> 1];
+        const int sc_v = (ib32 & 1) ? (sc_b >> 4) : (sc_b & 0x0F);
+        const float db = f16_dev(blk.d) * static_cast<float>(1 + 2 * sc_v);
+        const uint32_t qhb = blk.qh[ib32];
+        const uint8_t * qp = blk.qs + 8 * ib32;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int l = l0 + j;
+            const uint32_t g1 = kata::iq3s_grid[qp[2 * l + 0] | ((qhb << (8 - 2 * l)) & 256u)];
+            const uint32_t g2 = kata::iq3s_grid[qp[2 * l + 1] | ((qhb << (7 - 2 * l)) & 256u)];
+            const uint64_t sg = iq_signed_grid(
+                static_cast<uint64_t>(g1) | (static_cast<uint64_t>(g2) << 32),
+                blk.signs[4 * ib32 + l]);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+                out[j * 8 + k] =
+                    db * static_cast<float>(static_cast<int8_t>((sg >> (8 * k)) & 0xFFu));
         }
     } else {
         dequant_8_elems<Type>(blk_ptr, group32, out);
         dequant_8_elems<Type>(blk_ptr, group32 + 1, out + 8);
     }
-}
-
-__device__ __forceinline__ uint64_t iq_sign_mask64(uint32_t s) {
-    uint64_t x = s & 0xFFu;
-    x = (x | (x << 28)) & 0x0000000F0000000FULL;
-    x = (x | (x << 14)) & 0x0003000300030003ULL;
-    x = (x | (x << 7)) & 0x0101010101010101ULL;
-    return x * 0xFFULL;
 }
 
 template <int Type>
