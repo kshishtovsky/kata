@@ -159,8 +159,10 @@ void shexp_down_add_moe_q8_0(hipStream_t stream, size_t rows, size_t cols, float
                              const void * moe_scratch, size_t count);
 void hc_gate_mix_batch(hipStream_t stream, const float * xn, const float * gate,
                        float * out, size_t m, size_t n_embd, size_t n_streams, float scale);
-void hc_combine_batch(hipStream_t stream, const float * block_out, const float * inject,
-                      float * hc_x_inout, size_t m, size_t n_embd, size_t n_streams, float scale);
+void hc_combine_rms_norm_batch(hipStream_t stream, const float * block_out, const float * inject,
+                               float * hc_x_inout, const float * w, float * out, size_t rows,
+                               size_t cols, size_t n_streams, float scale, float eps);
+void hc_combine_batch(hipStream_t stream, const float * block_out, const float * inject, float * hc_x_inout, size_t m, size_t n_embd, size_t n_streams, float scale);
 void hc_down_silu_q8_0_batch(hipStream_t stream, const void * w_q8_0, const float * x,
                              float * out, size_t m, size_t n_down, size_t n_silu,
                              size_t cols, float scale);

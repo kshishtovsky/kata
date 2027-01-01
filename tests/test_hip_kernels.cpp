@@ -2491,6 +2491,58 @@ TEST(HipKernels, HcCombineBatchTailWidthMatchesCpu) {
     }
 }
 
+TEST(HipKernels, HcFusedCombineRmsMatchesSeparateBitwise) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const size_t n_streams = 4;
+    const float scale = 0.25f, eps = 1e-5f;
+    struct Case { size_t m, n_embd; };
+    for (const Case & cs : {Case{5, 300}, Case{3, 2048}}) {
+        const size_t m = cs.m, n_embd = cs.n_embd;
+        std::vector<float> block(m * n_embd), inject(m * n_streams);
+        std::vector<float> x0(m * n_streams * n_embd), gamma(n_streams * n_embd);
+        for (size_t i = 0; i < block.size(); ++i) block[i] = 0.1f * static_cast<float>((i * 7) % 11) - 0.5f;
+        for (size_t i = 0; i < inject.size(); ++i) inject[i] = 0.2f * static_cast<float>((i * 5) % 9) - 0.8f;
+        for (size_t i = 0; i < x0.size(); ++i) x0[i] = 0.05f * static_cast<float>((i * 3) % 13) - 0.3f;
+        for (size_t i = 0; i < gamma.size(); ++i) gamma[i] = 0.5f + 0.01f * static_cast<float>(i % 17);
+        auto db = gpu->alloc_buffer(block.size() * sizeof(float));
+        auto di = gpu->alloc_buffer(inject.size() * sizeof(float));
+        auto dw = gpu->alloc_buffer(gamma.size() * sizeof(float));
+        auto dx1 = gpu->alloc_buffer(x0.size() * sizeof(float));
+        auto dx2 = gpu->alloc_buffer(x0.size() * sizeof(float));
+        auto dn1 = gpu->alloc_buffer(x0.size() * sizeof(float));
+        auto dn2 = gpu->alloc_buffer(x0.size() * sizeof(float));
+        db.upload(block.data(), db.bytes());
+        di.upload(inject.data(), di.bytes());
+        dw.upload(gamma.data(), dw.bytes());
+        dx1.upload(x0.data(), dx1.bytes());
+        dx2.upload(x0.data(), dx2.bytes());
+        const size_t rows = m * n_streams;
+        gpu->hc_combine_batch(static_cast<const float *>(db.data()),
+                              static_cast<const float *>(di.data()),
+                              static_cast<float *>(dx1.data()), m, n_embd, n_streams, scale);
+        gpu->hc_rms_norm_batch(static_cast<const float *>(dx1.data()),
+                               static_cast<const float *>(dw.data()),
+                               static_cast<float *>(dn1.data()), rows, n_embd, n_streams, eps);
+        gpu->hc_combine_rms_norm_batch(static_cast<const float *>(db.data()),
+                                       static_cast<const float *>(di.data()),
+                                       static_cast<float *>(dx2.data()),
+                                       static_cast<const float *>(dw.data()),
+                                       static_cast<float *>(dn2.data()), rows, n_embd,
+                                       n_streams, scale, eps);
+        gpu->synchronize();
+        std::vector<float> x1(x0.size()), x2(x0.size()), n1(x0.size()), n2(x0.size());
+        dx1.download(x1.data(), x1.size() * sizeof(float));
+        dx2.download(x2.data(), x2.size() * sizeof(float));
+        dn1.download(n1.data(), n1.size() * sizeof(float));
+        dn2.download(n2.data(), n2.size() * sizeof(float));
+        EXPECT_EQ(std::memcmp(x1.data(), x2.data(), x1.size() * sizeof(float)), 0)
+            << "x n_embd=" << n_embd;
+        EXPECT_EQ(std::memcmp(n1.data(), n2.data(), n1.size() * sizeof(float)), 0)
+            << "xn n_embd=" << n_embd;
+    }
+}
+
 // MoE prefill WMMA gate/up and down kernels: counts <= 16, 17..32 and > 32
 // (multi-tile tok loop), a zero-count expert, partial row tiles, and routed-pair
 // token mapping. Operands are exact f16/bf16 values, so the f32 accumulator

@@ -3099,6 +3099,8 @@ struct Model::Impl {
                 dump("q4hcx0", phc_x.data() + drow * hc_dim, hc_dim);
             }
 
+            const float * hc_pending_block = nullptr;
+            const float * hc_pending_inject = nullptr;
             // Hyper-connection mix for the whole chunk: one grouped per-stream
             // RMSNorm, one fused down+silu, one fused up+gate. The inject rows of
             // the down projection land packed after the block, HC_STREAMS per
@@ -3108,9 +3110,18 @@ struct Model::Impl {
                                     const DeviceBuffer & w_up, const DeviceBuffer & w_up_f16,
                                     uint32_t t_up, float * d_out, bool want_inject) {
                 const auto thh = ptick();
-                gpu->hc_rms_norm_batch(d_hc_x, static_cast<const float *>(w_norm.data()),
-                                       d_hc_xn, m * (size_t)kata::HC_STREAMS, n_embd,
-                                       kata::HC_STREAMS, eps);
+                const float * wnorm_ptr = static_cast<const float *>(w_norm.data());
+                if (hc_pending_block) {
+                    gpu->hc_combine_rms_norm_batch(
+                        hc_pending_block, hc_pending_inject, d_hc_x, wnorm_ptr, d_hc_xn,
+                        m * (size_t)kata::HC_STREAMS, n_embd, kata::HC_STREAMS, hc_scale, eps);
+                    hc_pending_block = nullptr;
+                    hc_pending_inject = nullptr;
+                } else {
+                    gpu->hc_rms_norm_batch(d_hc_x, wnorm_ptr, d_hc_xn,
+                                           m * (size_t)kata::HC_STREAMS, n_embd,
+                                           kata::HC_STREAMS, eps);
+                }
                 const size_t n_down = want_inject ? (hc_rank + kata::HC_STREAMS) : hc_rank;
                 // Tiled f32 GEMMs: weight read once per chunk instead of once per
                 // token (the per-token batch kernels made HC 58 ms of a 81-token
@@ -3160,6 +3171,12 @@ struct Model::Impl {
                 // GPU GEMM per chunk, then the elementwise tail runs per token.
                 for (size_t pl = 0; pl < n_ple_layers; ++pl) {
                     if ((size_t)ple_layers[pl] != il) continue;
+                    if (hc_pending_block) {
+                        gpu->hc_combine_batch(hc_pending_block, hc_pending_inject, d_hc_x,
+                                              m, n_embd, kata::HC_STREAMS, hc_scale);
+                        hc_pending_block = nullptr;
+                        hc_pending_inject = nullptr;
+                    }
                     const auto tpp = ptick();
                     const size_t embw = ple_head_dim * ple_n_heads;
                     if (cfg.ple_seq) {
@@ -3325,8 +3342,13 @@ struct Model::Impl {
                     padd(pt_attn, tmm);
                 }
                 pdump("q4blka" + std::to_string(il), gpu_pspr, n_embd);
-                gpu->hc_combine_batch(d_spr, hc_inject(true), d_hc_x, m, n_embd,
-                                      kata::HC_STREAMS, hc_scale);
+                if (q4dbg) {
+                    gpu->hc_combine_batch(d_spr, hc_inject(true), d_hc_x, m, n_embd,
+                                          kata::HC_STREAMS, hc_scale);
+                } else {
+                    hc_pending_block = d_spr;
+                    hc_pending_inject = hc_inject(true);
+                }
                 pdump("q4hca" + std::to_string(il), gpu_phc_x, hc_dim);
                 hc_mix_batch(gl.hc_ffn_norm, gl.hc_ffn_down, gl.hc_ffn_down_f16,
                              gl.t_hc_ffn_down, gl.hc_ffn_up, gl.hc_ffn_up_f16,
@@ -3412,8 +3434,13 @@ struct Model::Impl {
                 padd(pt_shexp, tsh);
 
                 pdump("q4blkf" + std::to_string(il), gpu_pspr, n_embd);
-                gpu->hc_combine_batch(d_spr, hc_inject(true), d_hc_x, m, n_embd,
-                                      kata::HC_STREAMS, hc_scale);
+                if (q4dbg) {
+                    gpu->hc_combine_batch(d_spr, hc_inject(true), d_hc_x, m, n_embd,
+                                          kata::HC_STREAMS, hc_scale);
+                } else {
+                    hc_pending_block = d_spr;
+                    hc_pending_inject = hc_inject(true);
+                }
                 pdump("q4hcf" + std::to_string(il), gpu_phc_x, hc_dim);
             }
 

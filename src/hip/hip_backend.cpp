@@ -490,6 +490,14 @@ public:
         hip_kernels::gather_conv_rows(stream_, src, dst, m, cols, src_stride);
     }
 
+    void hc_combine_rms_norm_batch(const float * block_out, const float * inject,
+                                   float * hc_x_inout, const float * w, float * out,
+                                   size_t rows, size_t cols, size_t n_streams, float scale,
+                                   float eps) const override {
+        hip_kernels::hc_combine_rms_norm_batch(stream_, block_out, inject, hc_x_inout, w,
+                                               out, rows, cols, n_streams, scale, eps);
+    }
+
     void hc_rms_norm_batch(const float * x, const float * w, float * out, size_t rows,
                            size_t cols, size_t n_streams, float eps) const override {
         hip_kernels::hc_rms_norm_batch(stream_, x, w, out, rows, cols, n_streams, eps);

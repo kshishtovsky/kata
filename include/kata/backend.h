@@ -465,6 +465,10 @@ public:
                                 size_t n_vecs, size_t head_dim, float eps) const {}
     // Grouped per-stream RMSNorm over `rows = m * n_streams` rows: gamma row is
     // row % n_streams, which rms_norm(w_stride) cannot express for m > 1.
+    virtual void hc_combine_rms_norm_batch(const float * block_out, const float * inject,
+                                           float * hc_x_inout, const float * w, float * out,
+                                           size_t rows, size_t cols, size_t n_streams,
+                                           float scale, float eps) const {}
     virtual void hc_rms_norm_batch(const float * x, const float * w, float * out, size_t rows,
                                    size_t cols, size_t n_streams, float eps) const {}
     // Copy [m][cols] out of rows wider than cols (src stride in floats). The Qwen4

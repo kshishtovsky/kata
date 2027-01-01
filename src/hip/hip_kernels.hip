@@ -11725,6 +11725,69 @@ __global__ void hc_rms_norm_batch_kernel(const float * __restrict__ x,
     }
 }
 
+__global__ void hc_combine_rms_norm_batch_kernel(const float * __restrict__ block_out,
+                                                 const float * __restrict__ inject,
+                                                 float * __restrict__ x,
+                                                 const float * __restrict__ w,
+                                                 float * __restrict__ out, size_t rows,
+                                                 size_t cols, size_t n_streams, float scale,
+                                                 float eps) {
+    const size_t row = blockIdx.x;
+    if (row >= rows) return;
+    const size_t tok = row / n_streams;
+    const size_t h = row - tok * n_streams;
+    float * xr = x + row * cols;
+    const float * br = block_out + tok * cols;
+    const float * wr = w + h * cols;
+    float * orow = out + row * cols;
+    const float wgt = 2.0f / (1.0f + expf(-inject[row] * scale));
+    const size_t tid = threadIdx.x;
+    const bool vec = (cols & 3u) == 0u;
+    const size_t n4 = cols >> 2;
+    float4 * x4 = reinterpret_cast<float4 *>(xr);
+    const float4 * b4 = reinterpret_cast<const float4 *>(br);
+    float sum_sq = 0.0f;
+    if (vec) {
+        for (size_t c = tid; c < n4; c += blockDim.x) {
+            float4 v = x4[c];
+            const float4 b = b4[c];
+            v.x += wgt * b.x;
+            v.y += wgt * b.y;
+            v.z += wgt * b.z;
+            v.w += wgt * b.w;
+            x4[c] = v;
+            sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (size_t c = tid; c < cols; c += blockDim.x) {
+            const float v = xr[c] + wgt * br[c];
+            xr[c] = v;
+            sum_sq += v * v;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) sum_sq += __shfl_xor_sync(0xffffffffull, sum_sq, off, 32);
+    __shared__ float sdata[8];
+    const size_t wave = tid >> 5;
+    if ((tid & 31) == 0) sdata[wave] = sum_sq;
+    __syncthreads();
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) total += sdata[i];
+    const float inv = rsqrtf(total / static_cast<float>(cols) + eps);
+    if (vec) {
+        float4 * o4 = reinterpret_cast<float4 *>(orow);
+        const float4 * w4 = reinterpret_cast<const float4 *>(wr);
+        for (size_t c = tid; c < n4; c += blockDim.x) {
+            const float4 xv = x4[c];
+            const float4 wv = w4[c];
+            o4[c] = make_float4(xv.x * inv * wv.x, xv.y * inv * wv.y,
+                                xv.z * inv * wv.z, xv.w * inv * wv.w);
+        }
+    } else {
+        for (size_t c = tid; c < cols; c += blockDim.x) orow[c] = xr[c] * inv * wr[c];
+    }
+}
+
 __global__ void hc_pack_silu_inject_kernel(const float * __restrict__ src,
                                            float * __restrict__ dst, size_t m,
                                            size_t n_down, size_t n_silu, float scale) {
@@ -12346,6 +12409,16 @@ void hc_rms_norm_batch(hipStream_t stream, const float * x, const float * w, flo
     if (rows == 0 || cols == 0 || n_streams == 0) return;
     hipLaunchKernelGGL(hc_rms_norm_batch_kernel, dim3(static_cast<unsigned int>(rows)), dim3(256),
                        0, stream, x, w, out, rows, cols, n_streams, eps);
+}
+
+void hc_combine_rms_norm_batch(hipStream_t stream, const float * block_out,
+                               const float * inject, float * hc_x_inout, const float * w,
+                               float * out, size_t rows, size_t cols, size_t n_streams,
+                               float scale, float eps) {
+    if (rows == 0 || cols == 0 || n_streams == 0) return;
+    hipLaunchKernelGGL(hc_combine_rms_norm_batch_kernel,
+                       dim3(static_cast<unsigned int>(rows)), dim3(256), 0, stream,
+                       block_out, inject, hc_x_inout, w, out, rows, cols, n_streams, scale, eps);
 }
 
 void hc_pack_silu_inject(hipStream_t stream, const float * src, float * dst, size_t m,
