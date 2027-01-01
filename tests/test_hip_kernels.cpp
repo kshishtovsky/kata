@@ -848,7 +848,7 @@ TEST(HipKernels, ChunkedGdnPrefillMatchesSerialRef) {
     dz.upload(z.data(), z.size() * sizeof(float));
     dnorm.upload(ssm_norm.data(), ssm_norm.size() * sizeof(float));
     std::vector<float> zeros(ref_state.size(), 0.0f);
-    for (const size_t tile : {8u, 32u}) {
+    for (const size_t tile : {8u, 16u, 32u}) {
         dstate.upload(zeros.data(), zeros.size() * sizeof(float));
         gpu->gdn_delta(static_cast<const float *>(dqkv.data()),
                        static_cast<const float *>(dalpha.data()),

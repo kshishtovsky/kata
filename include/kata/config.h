@@ -50,10 +50,10 @@ struct Config {
     // (environment may supply it); 0 is an explicit off that beats the env.
     std::optional<float> moe_min_weight;
     float moe_min_weight_value() const { return moe_min_weight.value_or(0.0f); }
-    // GDN chunked recurrence value rows per block: 32 (default, same-binary
-    // A/B confirmed) or 8 for the baseline arm via KATA_GDN_TILE=8.
+    // GDN chunked recurrence value rows per block: 16 (default; 16K pinned
+    // A/B beat 32 by ~7.5% on the delta stage), 8 baseline, or 32.
     std::optional<size_t> gdn_row_tile;
-    size_t gdn_row_tile_value() const { return gdn_row_tile.value_or(32); }
+    size_t gdn_row_tile_value() const { return gdn_row_tile.value_or(16); }
     // Force qwen4exp prefill back onto the one-token-at-a-time path
     // (KATA_PREFILL_Q4_SEQ). This is the A arm of the batched-graph A/B: the
     // repo rule is one binary, both arms, alternating, median-of-N (EXP-0106),

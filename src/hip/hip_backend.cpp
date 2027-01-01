@@ -892,7 +892,7 @@ private:
     void init_hipblaslt() {
 #ifdef _WIN32
         if (!std::getenv("KATA_USE_HIPBLASLT")) return;
-        HMODULE mod = static_cast<HMODULE>(load_rocm_dll(std::getenv("KATA_HIPBLASLT_PATH"), "libhipblaslt.dll"));
+        HMODULE mod = static_cast<HMODULE>(load_rocm_dll(std::getenv("KATA_HIPBLASLT_PATH"), "hipblaslt.dll"));
         if (!mod) return;
         auto create_fn = reinterpret_cast<lt_create_fn>(GetProcAddress(mod, "hipblasLtCreate"));
         auto destroy_fn = reinterpret_cast<lt_destroy_fn>(GetProcAddress(mod, "hipblasLtDestroy"));

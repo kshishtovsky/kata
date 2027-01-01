@@ -9761,6 +9761,61 @@ __global__ void gdn_chunk_coeffs_kernel(const float * __restrict__ qkv_conv,
     }
 }
 
+// Intra-chunk causal matrix M[t,c] = exp(G_t-G_c)*(q_t . k_c)*q_scale,
+// precomputed once per (v_head, chunk) instead of once per 32-row tile.
+__global__ void gdn_chunk_qkt_kernel(const float * __restrict__ qkv_conv,
+                                     const float * __restrict__ g_cum,
+                                     float * __restrict__ qkt,
+                                     size_t m, size_t n_k_heads, size_t n_v_heads,
+                                     size_t head_dim, size_t chunk, size_t n_chunks,
+                                     float q_scale) {
+    const size_t vh = blockIdx.x;
+    const size_t ci = blockIdx.y;
+    if (vh >= n_v_heads || ci >= n_chunks) return;
+    const size_t tok0 = ci * chunk;
+    const size_t cl = (tok0 + chunk <= m) ? chunk : (m - tok0);
+    const size_t tid = threadIdx.x;
+    const size_t key_dim = n_k_heads * head_dim;
+    const size_t conv_dim = 2 * key_dim + n_v_heads * head_dim;
+    const size_t kh = vh % n_k_heads;
+    __shared__ __align__(16) float sQ[16][132];
+    __shared__ __align__(16) float sK[16][132];
+    __shared__ float s_g[16];
+    if (tid < 16)
+        s_g[tid] = (tid < cl) ? g_cum[(vh * n_chunks + ci) * chunk + tid] : 0.0f;
+    for (size_t idx = tid; idx < 16 * head_dim; idx += 128) {
+        const size_t t = idx / head_dim;
+        const size_t k = idx - t * head_dim;
+        if (t < cl) {
+            sQ[t][k] = qkv_conv[(tok0 + t) * conv_dim + kh * head_dim + k] * q_scale;
+            sK[t][k] = qkv_conv[(tok0 + t) * conv_dim + key_dim + kh * head_dim + k];
+        } else {
+            sQ[t][k] = 0.0f;
+            sK[t][k] = 0.0f;
+        }
+    }
+    __syncthreads();
+    float * row = qkt + (vh * n_chunks + ci) * chunk * chunk;
+    for (size_t idx = tid; idx < chunk * chunk; idx += 128) {
+        const size_t t = idx / chunk;
+        const size_t c = idx - t * chunk;
+        float val = 0.0f;
+        if (t < cl && c <= t) {
+            const float4 * qp = reinterpret_cast<const float4 *>(&sQ[t][0]);
+            const float4 * kp = reinterpret_cast<const float4 *>(&sK[c][0]);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 32; ++k) {
+                const float4 qv = qp[k];
+                const float4 kv = kp[k];
+                dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, fmaf(qv.w, kv.w, dot))));
+            }
+            val = expf(s_g[t] - s_g[c]) * dot;
+        }
+        row[idx] = val;
+    }
+}
+
 // Inter-chunk recurrence + output per (v_head, 32-row value tile).
 // Holds 32 rows of state S[j0..j0+31, 0..127] in registers across chunks; the
 // shared intra-chunk M[t,c] and W/Q/K staging are recomputed per tile, so 32
@@ -9770,6 +9825,7 @@ __global__ void gdn_chunk_recurrence_out32_kernel(const float * __restrict__ qkv
                                                 const float * __restrict__ u_mat,
                                                 const float * __restrict__ w_mat,
                                                 const float * __restrict__ g_cum,
+                                                const float * __restrict__ qkt,
                                                 float * __restrict__ state,
                                                 float * __restrict__ out,
                                                 size_t m, size_t n_k_heads, size_t n_v_heads,
@@ -9825,6 +9881,11 @@ __global__ void gdn_chunk_recurrence_out32_kernel(const float * __restrict__ qkv
             #pragma unroll
             for (int r = 0; r < RT; ++r) s_S[r][tid] = s[r];
         }
+        {
+            const float * qrow = qkt + (vh * n_chunks + ci) * chunk * chunk;
+            for (size_t idx = tid; idx < chunk * chunk; idx += blockDim.x)
+                s_qkt[idx / chunk][idx % chunk] = qrow[idx];
+        }
         __syncthreads();
 
         // 1. u_new[t][r] = U[t][j0+r] - S_in[j0+r,:] . W[t,:]
@@ -9857,27 +9918,6 @@ __global__ void gdn_chunk_recurrence_out32_kernel(const float * __restrict__ qkv
             const float u = u_mat[((vh * n_chunks + ci) * chunk + tt) * head_dim + j0 + rr];
             s_unew[tt][rr] = u - dw;
             s_sq[tt][rr] = s_eg[tt] * dq * q_scale;
-        }
-        // 2. Intra-chunk causal matrix M[t,c] = exp(G_t-G_c) * (q_t . k_c) * q_scale.
-        for (size_t idx = tid; idx < cl * cl; idx += blockDim.x) {
-            const size_t t = idx / cl;
-            const size_t c = idx % cl;
-            float val = 0.0f;
-            if (c <= t) {
-                const float4 * qp = reinterpret_cast<const float4 *>(
-                    &qkv_conv[(tok0 + t) * conv_dim + kh * head_dim]);
-                const float4 * kp = reinterpret_cast<const float4 *>(
-                    &qkv_conv[(tok0 + c) * conv_dim + key_dim + kh * head_dim]);
-                float dot = 0.0f;
-                #pragma unroll
-                for (int k = 0; k < 32; ++k) {
-                    const float4 qv = qp[k];
-                    const float4 kv = kp[k];
-                    dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, fmaf(qv.w, kv.w, dot))));
-                }
-                val = expf(s_g[t] - s_g[c]) * dot * q_scale;
-            }
-            s_qkt[t][c] = val;
         }
         __syncthreads();
 
@@ -10117,7 +10157,8 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
         const size_t n_chunks = (m + CHUNK - 1) / CHUNK;
         const size_t uw_bytes = n_v_heads * n_chunks * CHUNK * head_dim * sizeof(float);
         const size_t g_bytes = n_v_heads * n_chunks * CHUNK * sizeof(float);
-        const size_t total = 2 * uw_bytes + g_bytes;
+        const size_t qkt_bytes = n_v_heads * n_chunks * CHUNK * CHUNK * sizeof(float);
+        const size_t total = 2 * uw_bytes + g_bytes + qkt_bytes;
         // Persistent scratch: hipMalloc+hipStreamSynchronize+hipFree per layer
         // serialised every GDN layer on WDDM (measured 3.2 ms/layer at ubatch 64).
         // shortcut: process-global slab assumes one Backend stream; move to
@@ -10140,6 +10181,7 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
             float * u_mat = scratch;
             float * w_mat = u_mat + uw_bytes / sizeof(float);
             float * g_cum = w_mat + uw_bytes / sizeof(float);
+            float * qkt = g_cum + g_bytes / sizeof(float);
 
             if (reuse_eg) {
                 hipLaunchKernelGGL((gdn_chunk_coeffs_kernel<true>),
@@ -10158,12 +10200,29 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
                                    m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
                                    u_mat, w_mat, g_cum);
             }
-            if (tile_rows == 32) {
-                hipLaunchKernelGGL((gdn_chunk_recurrence_out32_kernel<32>),
-                                   grid_chunk, dim3(128), 0, stream,
-                                   qkv_conv, u_mat, w_mat, g_cum, state, out,
+            if (tile_rows == 32 || tile_rows == 16) {
+                hipLaunchKernelGGL(gdn_chunk_qkt_kernel,
+                                   dim3(static_cast<unsigned int>(n_v_heads),
+                                        static_cast<unsigned int>(n_chunks)),
+                                   dim3(128), 0, stream,
+                                   qkv_conv, g_cum, qkt,
                                    m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
                                    q_scale);
+                if (tile_rows == 32) {
+                    hipLaunchKernelGGL((gdn_chunk_recurrence_out32_kernel<32>),
+                                       grid_chunk, dim3(128), 0, stream,
+                                       qkv_conv, u_mat, w_mat, g_cum, qkt, state, out,
+                                       m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
+                                       q_scale);
+                } else {
+                    hipLaunchKernelGGL((gdn_chunk_recurrence_out32_kernel<16>),
+                                       dim3(static_cast<unsigned int>(n_v_heads),
+                                            static_cast<unsigned int>((head_dim + 15) / 16)),
+                                       dim3(128), 0, stream,
+                                       qkv_conv, u_mat, w_mat, g_cum, qkt, state, out,
+                                       m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
+                                       q_scale);
+                }
             } else {
                 hipLaunchKernelGGL(gdn_chunk_recurrence_out_kernel,
                                    grid, dim3(128), 0, stream,

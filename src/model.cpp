@@ -4540,8 +4540,24 @@ struct Model::Impl {
         {
             const auto tl = gtick();
             gpu_mm(*gpu, gpu_t_tok_embd, n_vocab, n_embd, dlogits, gpu_tok_embd.data(), dnorm, daq);
-            gpu_logits.download(logits.data(), n_vocab * sizeof(float));
-            gpu->synchronize();
+#if defined(KATA_HAS_HIP)
+            if (cfg.gpu_argmax) {
+                auto * hs = static_cast<hipStream_t>(gpu->native_stream());
+                kata::hip_kernels::argmax_stage1(hs, static_cast<const float *>(gpu_logits.data()), n_vocab,
+                                                 static_cast<float *>(gpu_argmax_bv.data()),
+                                                 static_cast<uint32_t *>(gpu_argmax_bi.data()));
+                kata::hip_kernels::argmax_stage2(hs,
+                                                 static_cast<const float *>(gpu_argmax_bv.data()),
+                                                 static_cast<const uint32_t *>(gpu_argmax_bi.data()),
+                                                 128, static_cast<uint32_t *>(gpu_argmax_tok.data()));
+                gpu_argmax_tok.download(&st.gpu_argmax_token, sizeof(uint32_t));
+                gpu->synchronize();
+            } else
+#endif
+            {
+                gpu_logits.download(logits.data(), n_vocab * sizeof(float));
+                gpu->synchronize();
+            }
             gqdump("q4logits", gpu_logits, n_vocab);
             gadd(t_lm, tl);
         }

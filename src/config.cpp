@@ -50,10 +50,10 @@ Config resolve_config(const Config & explicit_cfg) {
     if (!c.gdn_row_tile.has_value()) {
         if (const char * e = std::getenv("KATA_GDN_TILE")) {
             const unsigned long v = std::strtoul(e, nullptr, 10);
-            if (v == 8 || v == 32) c.gdn_row_tile = static_cast<size_t>(v);
+            if (v == 8 || v == 16 || v == 32) c.gdn_row_tile = static_cast<size_t>(v);
         }
-    } else if (*c.gdn_row_tile != 8 && *c.gdn_row_tile != 32) {
-        c.gdn_row_tile = 32;
+    } else if (*c.gdn_row_tile != 8 && *c.gdn_row_tile != 16 && *c.gdn_row_tile != 32) {
+        c.gdn_row_tile = 16;
     }
     if (!c.moe_min_weight.has_value()) {
         if (const char * e = std::getenv("KATA_MOE_MIN_W")) {
@@ -136,7 +136,7 @@ std::string describe(const Config & c) {
     if (c.qsa_sparse_legacy_value()) s += " qsa_sparse=legacy";
     if (c.qsa_sparse_fp16_value()) s += " qsa_sparse=fp16";
     if (!c.moe_pair_dequant_value()) s += " moe_pair_dequant=off";
-    if (c.gdn_row_tile_value() != 32) {
+    if (c.gdn_row_tile_value() != 16) {
         s += " gdn_tile=" + std::to_string(c.gdn_row_tile_value());
     }
     if (c.moe_min_weight_value() > 0.0f) {

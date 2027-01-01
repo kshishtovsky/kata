@@ -123,11 +123,11 @@ TEST(Config, MoeMinWeightDefaultsOffAndHonoursEnvironment) {
     EXPECT_EQ(kata::resolve_config(kata::Config()).moe_min_weight_value(), 0.0f);
 }
 
-// GDN 8-row/32-row tiles are a same-binary A/B (EXP-0109 addendum):
-// KATA_GDN_TILE=8 is the baseline arm, 32 is the confirmed default.
-TEST(Config, GdnRowTileDefaultsTo32AndExplicitBeatsEnv) {
+// GDN 8/16/32-row tiles are a same-binary A/B; 16 is the confirmed default
+// with the qkt precompute, 8 keeps the baseline arm reachable.
+TEST(Config, GdnRowTileDefaultsTo16AndExplicitBeatsEnv) {
     const kata::Config none = kata::resolve_config(kata::Config());
-    EXPECT_EQ(none.gdn_row_tile_value(), 32u);
+    EXPECT_EQ(none.gdn_row_tile_value(), 16u);
     EXPECT_EQ(kata::describe(none).find("gdn_tile"), std::string::npos);
     EnvGuard g("KATA_GDN_TILE", "8");
     const kata::Config env = kata::resolve_config(kata::Config());
@@ -136,9 +136,12 @@ TEST(Config, GdnRowTileDefaultsTo32AndExplicitBeatsEnv) {
     kata::Config explicit_c;
     explicit_c.gdn_row_tile = 32;
     EXPECT_EQ(kata::resolve_config(explicit_c).gdn_row_tile_value(), 32u);
+    kata::Config mid;
+    mid.gdn_row_tile = 16;
+    EXPECT_EQ(kata::resolve_config(mid).gdn_row_tile_value(), 16u);
     kata::Config bad;
-    bad.gdn_row_tile = 16;
-    EXPECT_EQ(kata::resolve_config(bad).gdn_row_tile_value(), 32u);
+    bad.gdn_row_tile = 64;
+    EXPECT_EQ(kata::resolve_config(bad).gdn_row_tile_value(), 16u);
 }
 
 

@@ -166,6 +166,13 @@ int main(int argc, char ** argv) try {
         }
     }
 
+    // GPU argmax skips the 1 MB logits D2H, valid only for pure greedy
+    // sampling (no repeat penalty, no logits dump).
+    const bool use_gpu_argmax = xcfg.gpu_argmax && cfg.temp <= 0.0f && cfg.repeat_penalty == 1.0f && !dump;
+    if (xcfg.gpu_argmax && !use_gpu_argmax) {
+        std::fprintf(stderr, "note: --gpu-argmax ignored (requires temp<=0, repeat_penalty=1)\n");
+        xcfg.gpu_argmax = false;
+    }
     kata::Model m(xcfg);
     m.load(model, n_ctx, ple_path);
     std::fprintf(stderr, "config: %s\n", kata::describe(kata::resolve_config(xcfg)).c_str());
@@ -275,7 +282,8 @@ int main(int argc, char ** argv) try {
             std::fflush(stdout);
         } else {
             for (size_t i = 0; i < gen; ++i) {
-                const uint32_t t = smp.sample(logits, m.n_vocab(), history);
+                const uint32_t t = (use_gpu_argmax && i > 0)
+                    ? st.gpu_argmax_token : smp.sample(logits, m.n_vocab(), history);
                 if (t == eos || t == 124895) { std::printf("<eog:%u> ", t); std::fflush(stdout); break; }
                 std::printf("%u ", t);
                 std::fflush(stdout);
@@ -289,12 +297,19 @@ int main(int argc, char ** argv) try {
     }
     if (greedy) {
         const auto g0 = std::chrono::steady_clock::now();
+        size_t next_best = 0;
+        for (size_t v = 1; v < m.n_vocab(); ++v) if (logits[v] > logits[next_best]) next_best = v;
         for (size_t i = 0; i < greedy; ++i) {
-            size_t best = 0;
-            for (size_t v = 1; v < m.n_vocab(); ++v) if (logits[v] > logits[best]) best = v;
+            const size_t best = next_best;
             std::printf("%zu ", best);
             std::fflush(stdout);
             logits = m.forward(static_cast<uint32_t>(best), st);
+            if (use_gpu_argmax) {
+                next_best = st.gpu_argmax_token;
+            } else {
+                next_best = 0;
+                for (size_t v = 1; v < m.n_vocab(); ++v) if (logits[v] > logits[next_best]) next_best = v;
+            }
         }
         gen_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g0).count();
         std::printf("\n");
@@ -317,8 +332,13 @@ int main(int argc, char ** argv) try {
         std::fprintf(stderr, "saved heatmap (%zu entries) to %s\n", hm.size(), save_heatmap);
     }
     size_t best = 0;
-    for (size_t i = 1; i < m.n_vocab(); ++i) if (logits[i] > logits[best]) best = i;
-    std::printf("argmax=%zu logit=%.5f  prefilled %zu tokens\n", best, logits[best], toks.size());
+    if (use_gpu_argmax && (gen || greedy)) {
+        best = st.gpu_argmax_token;
+        std::printf("argmax=%zu  prefilled %zu tokens\n", best, toks.size());
+    } else {
+        for (size_t i = 1; i < m.n_vocab(); ++i) if (logits[i] > logits[best]) best = i;
+        std::printf("argmax=%zu logit=%.5f  prefilled %zu tokens\n", best, logits[best], toks.size());
+    }
     if (gen || greedy) {
         const size_t n_tok_gen = gen ? actual_gen : greedy;
         std::printf("generated %zu tokens in %.2f ms = %.2f ms/token, %.2f tok/s\n",
