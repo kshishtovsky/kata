@@ -923,6 +923,119 @@ TEST(HipKernels, ChunkedGdnPrefillMatchesSerialRef) {
     EXPECT_EQ(eg_diffs, 0u);
 }
 
+TEST(HipKernels, ChunkedGdnPackedStridesMatchDenseInputs) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    constexpr size_t m = 257, n_k_heads = 4, n_v_heads = 8, head_dim = 128;
+    constexpr float eps = 1e-6f;
+    const size_t conv_dim = 2 * n_k_heads * head_dim + n_v_heads * head_dim;
+    const size_t inner = n_v_heads * head_dim;
+    const size_t packed = conv_dim + inner;
+    std::mt19937 rng(27182);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> qkv_packed(m * packed), ba_packed(m * 2 * n_v_heads);
+    for (float & v : qkv_packed) v = dist(rng);
+    for (float & v : ba_packed) v = dist(rng);
+    std::vector<float> qkv_dense(m * conv_dim), alpha(m * n_v_heads), beta(m * n_v_heads);
+    for (size_t t = 0; t < m; ++t) {
+        std::memcpy(qkv_dense.data() + t * conv_dim, qkv_packed.data() + t * packed,
+                    conv_dim * sizeof(float));
+        std::memcpy(beta.data() + t * n_v_heads, ba_packed.data() + t * 2 * n_v_heads,
+                    n_v_heads * sizeof(float));
+        std::memcpy(alpha.data() + t * n_v_heads,
+                    ba_packed.data() + t * 2 * n_v_heads + n_v_heads,
+                    n_v_heads * sizeof(float));
+    }
+    std::vector<float> conv_w(conv_dim * 4), dt_bias(n_v_heads), ssm_a(n_v_heads),
+        ssm_norm(head_dim), state0(n_v_heads * head_dim * head_dim);
+    for (float & v : conv_w) v = dist(rng);
+    for (float & v : dt_bias) v = dist(rng);
+    for (float & v : ssm_a) v = -std::fabs(dist(rng)) - 0.01f;
+    for (float & v : ssm_norm) v = std::fabs(dist(rng)) + 0.1f;
+    for (float & v : state0) v = dist(rng);
+    auto dqkv_dense = gpu->alloc_buffer(qkv_dense.size() * sizeof(float));
+    auto dqkv_packed = gpu->alloc_buffer(qkv_packed.size() * sizeof(float));
+    auto dalpha = gpu->alloc_buffer(alpha.size() * sizeof(float));
+    auto dbeta = gpu->alloc_buffer(beta.size() * sizeof(float));
+    auto dba_packed = gpu->alloc_buffer(ba_packed.size() * sizeof(float));
+    auto dcw = gpu->alloc_buffer(conv_w.size() * sizeof(float));
+    auto ddt = gpu->alloc_buffer(dt_bias.size() * sizeof(float));
+    auto dssa = gpu->alloc_buffer(ssm_a.size() * sizeof(float));
+    auto dnorm = gpu->alloc_buffer(ssm_norm.size() * sizeof(float));
+    auto dstate0 = gpu->alloc_buffer(state0.size() * sizeof(float));
+    auto dstate1 = gpu->alloc_buffer(state0.size() * sizeof(float));
+    auto dout0 = gpu->alloc_buffer(m * inner * sizeof(float));
+    auto dout1 = gpu->alloc_buffer(m * inner * sizeof(float));
+    auto dconv0 = gpu->alloc_buffer(m * conv_dim * sizeof(float));
+    auto dconv1 = gpu->alloc_buffer(m * conv_dim * sizeof(float));
+    auto dhist0 = gpu->alloc_buffer(3 * conv_dim * sizeof(float));
+    auto dhist1 = gpu->alloc_buffer(3 * conv_dim * sizeof(float));
+    dqkv_dense.upload(qkv_dense.data(), dqkv_dense.bytes());
+    dqkv_packed.upload(qkv_packed.data(), dqkv_packed.bytes());
+    dalpha.upload(alpha.data(), dalpha.bytes());
+    dbeta.upload(beta.data(), dbeta.bytes());
+    dba_packed.upload(ba_packed.data(), dba_packed.bytes());
+    dcw.upload(conv_w.data(), dcw.bytes());
+    ddt.upload(dt_bias.data(), ddt.bytes());
+    dssa.upload(ssm_a.data(), dssa.bytes());
+    dnorm.upload(ssm_norm.data(), dnorm.bytes());
+    dstate0.upload(state0.data(), dstate0.bytes());
+    dstate1.upload(state0.data(), dstate1.bytes());
+    std::vector<float> zeros(3 * conv_dim, 0.0f);
+    dhist0.upload(zeros.data(), dhist0.bytes());
+    dhist1.upload(zeros.data(), dhist1.bytes());
+    auto run_packed = [&]() {
+        gpu->gdn_conv_silu(static_cast<const float *>(dqkv_packed.data()),
+                           static_cast<float *>(dhist1.data()),
+                           static_cast<const float *>(dcw.data()),
+                           static_cast<float *>(dconv1.data()), m, conv_dim, 3, packed);
+        gpu->gdn_delta(static_cast<const float *>(dconv1.data()),
+                       static_cast<const float *>(dba_packed.data()) + n_v_heads,
+                       static_cast<const float *>(dba_packed.data()),
+                       static_cast<const float *>(ddt.data()),
+                       static_cast<const float *>(dssa.data()),
+                       static_cast<const float *>(dqkv_packed.data()) + conv_dim,
+                       static_cast<const float *>(dnorm.data()),
+                       static_cast<float *>(dstate1.data()),
+                       static_cast<float *>(dout1.data()),
+                       m, n_k_heads, n_v_heads, head_dim, eps, true, 16, true,
+                       packed, 2 * n_v_heads);
+    };
+    run_packed();
+    gpu->synchronize();
+    // Dense arm needs z as its own contiguous [m][inner] buffer.
+    std::vector<float> z(m * inner);
+    for (size_t t = 0; t < m; ++t)
+        std::memcpy(z.data() + t * inner, qkv_packed.data() + t * packed + conv_dim,
+                    inner * sizeof(float));
+    auto dz_dense = gpu->alloc_buffer(z.size() * sizeof(float));
+    dz_dense.upload(z.data(), dz_dense.bytes());
+    gpu->gdn_conv_silu(static_cast<const float *>(dqkv_dense.data()),
+                       static_cast<float *>(dhist0.data()),
+                       static_cast<const float *>(dcw.data()),
+                       static_cast<float *>(dconv0.data()), m, conv_dim, 3);
+    gpu->gdn_delta(static_cast<const float *>(dconv0.data()),
+                   static_cast<const float *>(dalpha.data()),
+                   static_cast<const float *>(dbeta.data()),
+                   static_cast<const float *>(ddt.data()),
+                   static_cast<const float *>(dssa.data()),
+                   static_cast<const float *>(dz_dense.data()),
+                   static_cast<const float *>(dnorm.data()),
+                   static_cast<float *>(dstate0.data()),
+                   static_cast<float *>(dout0.data()),
+                   m, n_k_heads, n_v_heads, head_dim, eps, true, 16, true, 0, 0);
+    gpu->synchronize();
+    std::vector<float> out0(m * inner), out1(m * inner), st0(state0.size()), st1(state0.size());
+    dout0.download(out0.data(), out0.size() * sizeof(float));
+    dout1.download(out1.data(), out1.size() * sizeof(float));
+    dstate0.download(st0.data(), st0.size() * sizeof(float));
+    dstate1.download(st1.data(), st1.size() * sizeof(float));
+    for (size_t i = 0; i < out0.size(); ++i)
+        EXPECT_NEAR(out0[i], out1[i], 1e-6f * std::max(1.0f, std::fabs(out0[i]))) << "out " << i;
+    for (size_t i = 0; i < st0.size(); ++i)
+        EXPECT_NEAR(st0[i], st1[i], 1e-6f * std::max(1.0f, std::fabs(st0[i]))) << "state " << i;
+}
+
 TEST(HipKernels, GdnConvTiledMatchesSequentialReference) {
     const kata::Backend * gpu = kata::gpu_backend();
     if (!gpu) GTEST_SKIP() << "no GPU backend available";

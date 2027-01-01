@@ -9844,7 +9844,8 @@ __global__ void gdn_conv_silu_kernel(const float * __restrict__ qkv,
                                      float * __restrict__ conv_hist,
                                      const float * __restrict__ conv_w,
                                      float * __restrict__ qkv_out,
-                                     size_t m, size_t conv_dim, size_t d_conv) {
+                                     size_t m, size_t conv_dim, size_t d_conv,
+                                     size_t qkv_stride) {
     const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= conv_dim) return;
     const size_t kw = d_conv + 1;
@@ -9853,7 +9854,7 @@ __global__ void gdn_conv_silu_kernel(const float * __restrict__ qkv,
     float h1 = (d_conv > 1) ? conv_hist[1 * conv_dim + c] : 0.0f;
     float h2 = (d_conv > 2) ? conv_hist[2 * conv_dim + c] : 0.0f;
     for (size_t tok = 0; tok < m; ++tok) {
-        const float x = qkv[tok * conv_dim + c];
+        const float x = qkv[tok * qkv_stride + c];
         float sum = w[d_conv] * x;
         if (d_conv == 3) {
             sum += w[0] * h0 + w[1] * h1 + w[2] * h2;
@@ -9874,7 +9875,8 @@ __global__ void gdn_conv_silu_tiled_kernel(const float * __restrict__ qkv,
                                            float * __restrict__ conv_hist,
                                            const float * __restrict__ conv_w,
                                            float * __restrict__ qkv_out,
-                                           size_t m, size_t conv_dim, size_t d_conv) {
+                                           size_t m, size_t conv_dim, size_t d_conv,
+                                           size_t qkv_stride) {
     const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= conv_dim) return;
     const size_t start = static_cast<size_t>(blockIdx.y) * TILE_M;
@@ -9888,16 +9890,16 @@ __global__ void gdn_conv_silu_tiled_kernel(const float * __restrict__ qkv,
         h1 = (d_conv > 1) ? conv_hist[conv_dim + c] : 0.0f;
         h2 = (d_conv > 2) ? conv_hist[2 * conv_dim + c] : 0.0f;
     } else if (d_conv == 3) {
-        h0 = qkv[(start - 3) * conv_dim + c];
-        h1 = qkv[(start - 2) * conv_dim + c];
-        h2 = qkv[(start - 1) * conv_dim + c];
+        h0 = qkv[(start - 3) * qkv_stride + c];
+        h1 = qkv[(start - 2) * qkv_stride + c];
+        h2 = qkv[(start - 1) * qkv_stride + c];
     } else {
-        h0 = qkv[(start - 2) * conv_dim + c];
-        h1 = qkv[(start - 1) * conv_dim + c];
+        h0 = qkv[(start - 2) * qkv_stride + c];
+        h1 = qkv[(start - 1) * qkv_stride + c];
         h2 = 0.0f;
     }
     for (size_t tok = start; tok < end; ++tok) {
-        const float x = qkv[tok * conv_dim + c];
+        const float x = qkv[tok * qkv_stride + c];
         float sum = w[d_conv] * x;
         if (d_conv == 3) {
             sum += w[0] * h0 + w[1] * h1 + w[2] * h2;
@@ -9912,19 +9914,20 @@ __global__ void gdn_conv_silu_tiled_kernel(const float * __restrict__ qkv,
 
 __global__ void gdn_conv_hist_update_kernel(const float * __restrict__ qkv,
                                             float * __restrict__ conv_hist,
-                                            size_t m, size_t conv_dim, size_t d_conv) {
+                                            size_t m, size_t conv_dim, size_t d_conv,
+                                            size_t qkv_stride) {
     const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= conv_dim) return;
     if (d_conv == 3) {
         if (m >= 3) {
-            conv_hist[c] = qkv[(m - 3) * conv_dim + c];
-            conv_hist[conv_dim + c] = qkv[(m - 2) * conv_dim + c];
-            conv_hist[2 * conv_dim + c] = qkv[(m - 1) * conv_dim + c];
+            conv_hist[c] = qkv[(m - 3) * qkv_stride + c];
+            conv_hist[conv_dim + c] = qkv[(m - 2) * qkv_stride + c];
+            conv_hist[2 * conv_dim + c] = qkv[(m - 1) * qkv_stride + c];
         } else if (m == 2) {
             const float o2 = conv_hist[2 * conv_dim + c];
             conv_hist[c] = o2;
             conv_hist[conv_dim + c] = qkv[c];
-            conv_hist[2 * conv_dim + c] = qkv[conv_dim + c];
+            conv_hist[2 * conv_dim + c] = qkv[qkv_stride + c];
         } else if (m == 1) {
             const float o1 = conv_hist[conv_dim + c];
             const float o2 = conv_hist[2 * conv_dim + c];
@@ -9934,8 +9937,8 @@ __global__ void gdn_conv_hist_update_kernel(const float * __restrict__ qkv,
         }
     } else {
         if (m >= 2) {
-            conv_hist[c] = qkv[(m - 2) * conv_dim + c];
-            conv_hist[conv_dim + c] = qkv[(m - 1) * conv_dim + c];
+            conv_hist[c] = qkv[(m - 2) * qkv_stride + c];
+            conv_hist[conv_dim + c] = qkv[(m - 1) * qkv_stride + c];
         } else if (m == 1) {
             const float o1 = conv_hist[conv_dim + c];
             conv_hist[c] = o1;
@@ -9980,7 +9983,7 @@ __global__ void gdn_delta_kernel(const float * __restrict__ qkv_conv,
                                  float * __restrict__ state,
                                  float * __restrict__ out,
                                  size_t m, size_t n_k_heads, size_t n_v_heads,
-                                 size_t head_dim, float q_scale) {
+                                 size_t head_dim, float q_scale, size_t ab_stride) {
     const size_t vh = blockIdx.x;
     const size_t j0 = static_cast<size_t>(blockIdx.y) * 8;
     if (vh >= n_v_heads || j0 >= head_dim) return;
@@ -9991,6 +9994,7 @@ __global__ void gdn_delta_kernel(const float * __restrict__ qkv_conv,
     const size_t key_dim = n_k_heads * head_dim;
     const size_t conv_dim = 2 * key_dim + n_v_heads * head_dim;
     const size_t kh = vh % n_k_heads;
+    const size_t ab = ab_stride ? ab_stride : n_v_heads;
 
     float * s_head = state + vh * head_dim * head_dim;
     float s[8];
@@ -10014,10 +10018,10 @@ __global__ void gdn_delta_kernel(const float * __restrict__ qkv_conv,
         const float k_i = (tid < head_dim) ? row[key_dim + kh * head_dim + tid] : 0.0f;
         const float * v_row = row + 2 * key_dim + vh * head_dim;
 
-        const float al = alpha[tok * n_v_heads + vh] + dt_b;
+        const float al = alpha[tok * ab + vh] + dt_b;
         const float sp = (al > 20.0f) ? al : log1pf(expf(al));
         const float g = expf(a_val * sp);
-        const float b = 1.0f / (1.0f + expf(-beta[tok * n_v_heads + vh]));
+        const float b = 1.0f / (1.0f + expf(-beta[tok * ab + vh]));
 
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
@@ -10057,12 +10061,17 @@ __global__ void gdn_norm_gated_kernel(float * __restrict__ out,
                                       const float * __restrict__ z,
                                       const float * __restrict__ w,
                                       size_t n_vecs, size_t head_dim, float eps,
-                                      bool sigmoid_z) {
+                                      bool sigmoid_z, size_t n_v_heads, size_t z_stride) {
     const size_t v = blockIdx.x;
     if (v >= n_vecs) return;
     const size_t tid = threadIdx.x;
     float * ov = out + v * head_dim;
     const float * zv = z + v * head_dim;
+    if (z_stride) {
+        const size_t tok = v / n_v_heads;
+        const size_t vh = v - tok * n_v_heads;
+        zv = z + tok * z_stride + vh * head_dim;
+    }
     float ss = 0.0f;
     for (size_t i = tid; i < head_dim; i += blockDim.x) {
         const float val = ov[i];
@@ -10164,6 +10173,7 @@ __global__ void gdn_chunk_coeffs_kernel(const float * __restrict__ qkv_conv,
                                         const float * __restrict__ ssm_a,
                                         size_t m, size_t n_k_heads, size_t n_v_heads,
                                         size_t head_dim, size_t chunk, size_t n_chunks,
+                                        size_t ab_stride,
                                         float * __restrict__ u_mat,
                                         float * __restrict__ w_mat,
                                         float * __restrict__ g_cum) {
@@ -10179,6 +10189,7 @@ __global__ void gdn_chunk_coeffs_kernel(const float * __restrict__ qkv_conv,
 
     const float dt_b = dt_bias[vh];
     const float a_val = ssm_a[vh];
+    const size_t ab = ab_stride ? ab_stride : n_v_heads;
 
     __shared__ float s_g[16];
     __shared__ float s_b[16];
@@ -10188,10 +10199,10 @@ __global__ void gdn_chunk_coeffs_kernel(const float * __restrict__ qkv_conv,
 
     if (tid < cl) {
         const size_t tok = tok0 + tid;
-        const float al = alpha[tok * n_v_heads + vh] + dt_b;
+        const float al = alpha[tok * ab + vh] + dt_b;
         const float sp = (al > 20.0f) ? al : log1pf(expf(al));
         s_g[tid] = a_val * sp;
-        s_b[tid] = 1.0f / (1.0f + expf(-beta[tok * n_v_heads + vh]));
+        s_b[tid] = 1.0f / (1.0f + expf(-beta[tok * ab + vh]));
     }
     __syncthreads();
 
@@ -10636,29 +10647,35 @@ void sigmoid_mul(hipStream_t stream, float * out, const float * gate, size_t n) 
 }
 
 void gdn_conv_silu(hipStream_t stream, const float * qkv, float * conv_hist, const float * conv_w,
-                   float * qkv_out, size_t m, size_t conv_dim, size_t d_conv) {
+                   float * qkv_out, size_t m, size_t conv_dim, size_t d_conv,
+                   size_t qkv_stride) {
     if (m == 0 || conv_dim == 0) return;
+    const size_t stride = qkv_stride ? qkv_stride : conv_dim;
     const unsigned int threads = 256;
     const unsigned int blocks = static_cast<unsigned int>((conv_dim + threads - 1) / threads);
     if (qkv != qkv_out && m > 1 && (d_conv == 2 || d_conv == 3)) {
         constexpr size_t TILE_M = 128;
         const unsigned int tiles = static_cast<unsigned int>((m + TILE_M - 1) / TILE_M);
         hipLaunchKernelGGL((gdn_conv_silu_tiled_kernel<TILE_M>), dim3(blocks, tiles), dim3(threads),
-                           0, stream, qkv, conv_hist, conv_w, qkv_out, m, conv_dim, d_conv);
+                           0, stream, qkv, conv_hist, conv_w, qkv_out, m, conv_dim, d_conv,
+                           stride);
         hipLaunchKernelGGL(gdn_conv_hist_update_kernel, dim3(blocks), dim3(threads), 0, stream,
-                           qkv, conv_hist, m, conv_dim, d_conv);
+                           qkv, conv_hist, m, conv_dim, d_conv, stride);
         return;
     }
     hipLaunchKernelGGL(gdn_conv_silu_kernel, dim3(blocks), dim3(threads), 0, stream,
-                       qkv, conv_hist, conv_w, qkv_out, m, conv_dim, d_conv);
+                       qkv, conv_hist, conv_w, qkv_out, m, conv_dim, d_conv, stride);
 }
 
 void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, const float * beta,
                const float * dt_bias, const float * ssm_a, const float * z,
                const float * ssm_norm, float * state, float * out,
                size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps,
-               bool sigmoid_z, size_t tile_rows, bool reuse_eg) {
+               bool sigmoid_z, size_t tile_rows, bool reuse_eg, size_t z_stride,
+               size_t ab_stride) {
     if (m == 0 || n_v_heads == 0 || head_dim == 0) return;
+    const size_t ab = ab_stride ? ab_stride : n_v_heads;
+    const size_t zs = z_stride ? z_stride : n_v_heads * head_dim;
     const size_t conv_dim = 2 * n_k_heads * head_dim + n_v_heads * head_dim;
     hipLaunchKernelGGL(gdn_l2_norm_qk_kernel,
                        dim3(static_cast<unsigned int>(m * 2 * n_k_heads)),
@@ -10713,7 +10730,7 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
                                    dim3(128), 0, stream,
                                    qkv_conv, alpha, beta, dt_bias, ssm_a,
                                    m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
-                                   u_mat, w_mat, g_cum);
+                                   ab, u_mat, w_mat, g_cum);
             } else {
                 hipLaunchKernelGGL((gdn_chunk_coeffs_kernel<false>),
                                    dim3(static_cast<unsigned int>(n_v_heads),
@@ -10721,7 +10738,7 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
                                    dim3(128), 0, stream,
                                    qkv_conv, alpha, beta, dt_bias, ssm_a,
                                    m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
-                                   u_mat, w_mat, g_cum);
+                                   ab, u_mat, w_mat, g_cum);
             }
             if (tile_rows == 32 || tile_rows == 16) {
                 hipLaunchKernelGGL(gdn_chunk_qkt_kernel,
@@ -10756,17 +10773,18 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
         } else {
             hipLaunchKernelGGL(gdn_delta_kernel, grid, dim3(128), 0, stream,
                                qkv_conv, alpha, beta, dt_bias, ssm_a, state, out,
-                               m, n_k_heads, n_v_heads, head_dim, q_scale);
+                               m, n_k_heads, n_v_heads, head_dim, q_scale, ab);
         }
     } else {
         hipLaunchKernelGGL(gdn_delta_kernel, grid, dim3(128), 0, stream,
                            qkv_conv, alpha, beta, dt_bias, ssm_a, state, out,
-                           m, n_k_heads, n_v_heads, head_dim, q_scale);
+                           m, n_k_heads, n_v_heads, head_dim, q_scale, ab);
     }
     hipLaunchKernelGGL(gdn_norm_gated_kernel,
                        dim3(static_cast<unsigned int>(m * n_v_heads)),
                        dim3(128), 0, stream,
-                       out, z, ssm_norm, m * n_v_heads, head_dim, eps, sigmoid_z);
+                       out, z, ssm_norm, m * n_v_heads, head_dim, eps, sigmoid_z,
+                       n_v_heads, zs);
 }
 
 void hc_silu_scale(hipStream_t stream, float * lo, size_t n_lo, float scale) {
@@ -11619,10 +11637,11 @@ void gdn_decode_step(hipStream_t stream, const float * qkv, float * conv_hist,
                     static_cast<unsigned int>((head_dim + 7) / 8));
     hipLaunchKernelGGL(gdn_delta_kernel, grid, dim3(128), 0, stream,
                        qkv_conv, alpha, beta, dt_bias, ssm_a, state, out,
-                       1, n_k_heads, n_v_heads, head_dim, q_scale);
+                       1, n_k_heads, n_v_heads, head_dim, q_scale, 0);
     hipLaunchKernelGGL(gdn_norm_gated_kernel, dim3(static_cast<unsigned int>(n_v_heads)),
                        dim3(128), 0, stream,
-                       out, z, ssm_norm, n_v_heads, head_dim, eps, sigmoid_z);
+                       out, z, ssm_norm, n_v_heads, head_dim, eps, sigmoid_z,
+                       n_v_heads, 0);
 }
 
 void shexp_down_add_q8_0(hipStream_t stream, size_t rows, size_t cols, float * dst,

@@ -472,13 +472,15 @@ public:
                                    const size_t * d_pos = nullptr) const {}
     virtual void sigmoid_mul(float * out, const float * gate, size_t n) const {}
     virtual void gdn_conv_silu(const float * qkv, float * conv_hist, const float * conv_w,
-                               float * qkv_out, size_t m, size_t conv_dim, size_t d_conv) const {}
+                               float * qkv_out, size_t m, size_t conv_dim, size_t d_conv,
+                               size_t qkv_stride = 0) const {}
     virtual void gdn_delta(const float * qkv_conv, const float * alpha, const float * beta,
                            const float * dt_bias, const float * ssm_a, const float * z,
                            const float * ssm_norm, float * state, float * out,
                            size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim,
                            float eps, bool sigmoid_z = false, size_t tile_rows = 8,
-                           bool reuse_eg = true) const {}
+                           bool reuse_eg = true, size_t z_stride = 0,
+                           size_t ab_stride = 0) const {}
     virtual void hc_silu_scale(float * lo, size_t n_lo, float scale) const {}
     // Prefill HC down epilogue: silu(src*scale) for the first n_silu columns of
     // each [m][n_down] row into packed [m][n_silu], inject columns packed after.

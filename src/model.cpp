@@ -3160,37 +3160,30 @@ struct Model::Impl {
                 // (attn block follows)
                 const auto tmm = ptick();
                 if (gl.gdn_qkv.valid()) {
-                    // Merged [qkv(conv_dim) | z(ssm_d_inner)] and [beta | alpha]. The
-                    // conv and delta kernels walk dense [m][conv_dim] rows and read
-                    // alpha/beta at [t][dt_rank], so the packed outputs are gathered
-                    // into dense buffers first: handing them the packed rows is how
-                    // this branch produced NaNs on its first run.
+                    // Merged [qkv(conv_dim) | z(ssm_d_inner)] and [beta | alpha].
+                    // Conv and delta walk the packed rows directly via strides,
+                    // avoiding four full-row gathers per GDN layer.
+                    const size_t gdn_packed = conv_dim + ssm_d_inner;
                     float * d_ba = d_gate;
                     gpu_gemm_f32(*gpu, gl.t_gdn_qkv, m, conv_dim + ssm_d_inner, n_embd, d_bcx,
                                  gl.gdn_qkv.data(), d_norm, dw_f16);
                     gpu_gemm_f32(*gpu, gl.t_ssm_beta, m, 2 * ssm_dt_rank, n_embd, d_ba,
                                  gl.ssm_beta.data(), d_norm, dw_f16);
-                    gpu->gather_rows(d_bcx, d_conv, m, conv_dim, conv_dim + ssm_d_inner);
-                    gpu->gather_rows(d_bcx + conv_dim, d_gdn_z, m, ssm_d_inner,
-                                     conv_dim + ssm_d_inner);
-                    gpu->gather_rows(d_ba + ssm_dt_rank, d_alpha, m, ssm_dt_rank,
-                                     2 * ssm_dt_rank);
-                    gpu->gather_rows(d_ba, d_beta, m, ssm_dt_rank, 2 * ssm_dt_rank);
                     float * d_hist = static_cast<float *>(gpu_gdn_conv_hist.data())
                         + gdn_idx * (ssm_d_conv - 1) * conv_dim;
                     float * d_state = static_cast<float *>(gpu_gdn_state.data())
                         + gdn_idx * ssm_dt_rank * ssm_d_state * ssm_d_state;
-                    float * d_gconv = d_bcx;
-                    gpu->gdn_conv_silu(d_conv, d_hist,
+                    gpu->gdn_conv_silu(d_bcx, d_hist,
                                        static_cast<const float *>(gl.ssm_conv1d.data()),
-                                       d_gconv, m, conv_dim, ssm_d_conv - 1);
-                    gpu->gdn_delta(d_gconv, d_alpha, d_beta,
+                                       d_conv, m, conv_dim, ssm_d_conv - 1, gdn_packed);
+                    gpu->gdn_delta(d_conv, d_ba + ssm_dt_rank, d_ba,
                                    static_cast<const float *>(gl.ssm_dt_bias.data()),
                                    static_cast<const float *>(gl.ssm_a.data()),
-                                   d_gdn_z,
+                                   d_bcx + conv_dim,
                                    static_cast<const float *>(gl.ssm_norm.data()),
                                    d_state, d_attn, m, ssm_n_group, ssm_dt_rank, ssm_d_state,
-                                   eps, true, cfg.gdn_row_tile_value(), cfg.gdn_eg_value());
+                                   eps, true, cfg.gdn_row_tile_value(), cfg.gdn_eg_value(),
+                                   gdn_packed, 2 * ssm_dt_rank);
                     gpu_gemm_f32(*gpu, gl.t_ssm_out, m, n_embd, ssm_d_inner, d_spr,
                                  gl.ssm_out.data(), d_attn, dw_f16);
                     ++gdn_idx;

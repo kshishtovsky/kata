@@ -121,12 +121,14 @@ void rope_partial_neox(hipStream_t stream, float * x, size_t m, size_t n_heads, 
                        size_t rotary_dim, size_t pos0, float theta_base, const size_t * d_pos);
 void sigmoid_mul(hipStream_t stream, float * out, const float * gate, size_t n);
 void gdn_conv_silu(hipStream_t stream, const float * qkv, float * conv_hist, const float * conv_w,
-                   float * qkv_out, size_t m, size_t conv_dim, size_t d_conv);
+                   float * qkv_out, size_t m, size_t conv_dim, size_t d_conv,
+                   size_t qkv_stride = 0);
 void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, const float * beta,
                const float * dt_bias, const float * ssm_a, const float * z,
                const float * ssm_norm, float * state, float * out,
                size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps,
-               bool sigmoid_z = false, size_t tile_rows = 8, bool reuse_eg = true);
+               bool sigmoid_z = false, size_t tile_rows = 8, bool reuse_eg = true,
+               size_t z_stride = 0, size_t ab_stride = 0);
 void hc_silu_scale(hipStream_t stream, float * lo, size_t n_lo, float scale);
 void hc_gate_mix(hipStream_t stream, const float * xn, const float * gate,
                  float * out, size_t n_embd, size_t n_streams, float scale);

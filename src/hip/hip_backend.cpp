@@ -500,19 +500,22 @@ public:
     }
 
     void gdn_conv_silu(const float * qkv, float * conv_hist, const float * conv_w,
-                       float * qkv_out, size_t m, size_t conv_dim, size_t d_conv) const override {
-        hip_kernels::gdn_conv_silu(stream_, qkv, conv_hist, conv_w, qkv_out, m, conv_dim, d_conv);
+                       float * qkv_out, size_t m, size_t conv_dim, size_t d_conv,
+                       size_t qkv_stride = 0) const override {
+        hip_kernels::gdn_conv_silu(stream_, qkv, conv_hist, conv_w, qkv_out, m, conv_dim, d_conv,
+                                   qkv_stride);
     }
 
     void gdn_delta(const float * qkv_conv, const float * alpha, const float * beta,
                    const float * dt_bias, const float * ssm_a, const float * z,
                    const float * ssm_norm, float * state, float * out,
-                   size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim,
-                   float eps, bool sigmoid_z = false, size_t tile_rows = 8,
-                   bool reuse_eg = true) const override {
+                   size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps,
+                   bool sigmoid_z = false, size_t tile_rows = 8,
+                   bool reuse_eg = true, size_t z_stride = 0,
+                   size_t ab_stride = 0) const override {
         hip_kernels::gdn_delta(stream_, qkv_conv, alpha, beta, dt_bias, ssm_a, z, ssm_norm,
                                state, out, m, n_k_heads, n_v_heads, head_dim, eps, sigmoid_z,
-                               tile_rows, reuse_eg);
+                               tile_rows, reuse_eg, z_stride, ab_stride);
     }
 
     void hc_silu_scale(float * lo, size_t n_lo, float scale) const override {
