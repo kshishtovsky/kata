@@ -3027,7 +3027,7 @@ struct Model::Impl {
         const size_t conv_dim = 2 * ssm_n_group * ssm_d_state + ssm_d_inner;
         const float hc_scale = 1.0f / static_cast<float>(kata::HC_STREAMS);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-        const size_t max_chunk = std::min<size_t>(std::max<size_t>(ubatch, 1), 16384);
+        const size_t max_chunk = std::min<size_t>(std::max<size_t>(ubatch, 1), 4096);
         ensure_gpu_prefill_buffers(max_chunk);
         if (cfg.moe_min_weight_value() > 0.0f && gpu_pmoe_active.valid()) gpu_pmoe_active.zero();
 
