@@ -3264,6 +3264,31 @@ __global__ void moe_scatter_add_kernel(const float * __restrict__ src_down,
     dst[tok * cols + c] = acc;
 }
 
+__global__ void moe_scatter_add_vec4_kernel(const float * __restrict__ src_down,
+                                            float * __restrict__ dst,
+                                            const uint32_t * __restrict__ tok_pair_idx,
+                                            const float * __restrict__ tok_pair_w,
+                                            size_t m, size_t nu, size_t cols4) {
+    const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tok = blockIdx.y;
+    if (tok >= m || c >= cols4) return;
+    const size_t cols = cols4 * 4;
+    float4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (size_t k = 0; k < nu; ++k) {
+        const uint32_t p = tok_pair_idx[tok * nu + k];
+        if (p != 0xffffffffu) {
+            const float w = tok_pair_w[tok * nu + k];
+            const float4 v = reinterpret_cast<const float4 *>(
+                src_down + static_cast<size_t>(p) * cols)[c];
+            acc.x += w * v.x;
+            acc.y += w * v.y;
+            acc.z += w * v.z;
+            acc.w += w * v.w;
+        }
+    }
+    reinterpret_cast<float4 *>(dst + tok * cols)[c] = acc;
+}
+
 __global__ void rope_batch_kernel(float * __restrict__ x, size_t n_heads, size_t head_dim,
                                   size_t pos0, float theta_base, bool interleaved,
                                   const float * __restrict__ cos_t,
@@ -6220,6 +6245,15 @@ void moe_scatter_add(hipStream_t stream, const float * src_down, float * dst,
                      size_t m, size_t nu, size_t cols) {
     if (m == 0 || cols == 0) return;
     const unsigned int threads = 256;
+    if ((cols & 3u) == 0u) {
+        const size_t cols4 = cols >> 2;
+        const unsigned int blocks = static_cast<unsigned int>((cols4 + threads - 1) / threads);
+        hipLaunchKernelGGL(moe_scatter_add_vec4_kernel,
+                           dim3(blocks, static_cast<unsigned int>(m)),
+                           dim3(threads), 0, stream,
+                           src_down, dst, d_tok_pair_idx, d_tok_pair_w, m, nu, cols4);
+        return;
+    }
     const unsigned int blocks = static_cast<unsigned int>((cols + threads - 1) / threads);
     hipLaunchKernelGGL(moe_scatter_add_kernel,
                        dim3(blocks, static_cast<unsigned int>(m)),
@@ -10644,6 +10678,7 @@ __global__ void gdn_chunk_coeffs_kernel(const float * __restrict__ qkv_conv,
 
 // Intra-chunk causal matrix M[t,c] = exp(G_t-G_c)*(q_t . k_c)*q_scale,
 // precomputed once per (v_head, chunk) instead of once per 32-row tile.
+template <int QCH>
 __global__ void gdn_chunk_qkt_kernel(const float * __restrict__ qkv_conv,
                                      const float * __restrict__ g_cum,
                                      float * __restrict__ qkt,
@@ -10659,12 +10694,12 @@ __global__ void gdn_chunk_qkt_kernel(const float * __restrict__ qkv_conv,
     const size_t key_dim = n_k_heads * head_dim;
     const size_t conv_dim = 2 * key_dim + n_v_heads * head_dim;
     const size_t kh = vh % n_k_heads;
-    __shared__ __align__(16) float sQ[16][132];
-    __shared__ __align__(16) float sK[16][132];
-    __shared__ float s_g[16];
-    if (tid < 16)
+    __shared__ __align__(16) float sQ[QCH][132];
+    __shared__ __align__(16) float sK[QCH][132];
+    __shared__ float s_g[QCH];
+    if (tid < QCH)
         s_g[tid] = (tid < cl) ? g_cum[(vh * n_chunks + ci) * chunk + tid] : 0.0f;
-    for (size_t idx = tid; idx < 16 * head_dim; idx += 128) {
+    for (size_t idx = tid; idx < QCH * head_dim; idx += 128) {
         const size_t t = idx / head_dim;
         const size_t k = idx - t * head_dim;
         if (t < cl) {
@@ -11104,7 +11139,7 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
                                    ab, u_mat, w_mat, g_cum);
             }
             if (tile_rows == 32 || tile_rows == 16) {
-                hipLaunchKernelGGL(gdn_chunk_qkt_kernel,
+                hipLaunchKernelGGL((gdn_chunk_qkt_kernel<static_cast<int>(CHUNK)>),
                                    dim3(static_cast<unsigned int>(n_v_heads),
                                         static_cast<unsigned int>(n_chunks)),
                                    dim3(128), 0, stream,
