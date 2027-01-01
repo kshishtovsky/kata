@@ -11156,6 +11156,7 @@ __global__ void gdn_chunk_recurrence_out_kernel(const float * __restrict__ qkv_c
         for (int r = 0; r < 8; ++r) s_head[(j0 + r) * head_dim + tid] = s[r];
     }
 }
+#include "gdn_wmma_g11.inc"
 } // namespace
 
 void split_q_gate_rows(hipStream_t stream, const float * qg, float * q, float * gate,
@@ -11248,6 +11249,44 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
     // call count ever shows allocator overhead.
     constexpr size_t CHUNK = 8;
     const bool use_chunked = (m >= 64 && head_dim == 128);
+    if (use_chunked && n_k_heads == GW_HK && n_v_heads == GW_HV && ssm_norm && sigmoid_z) {
+        const size_t nch = (m + GW_CK - 1) / GW_CK;
+        const size_t ab_floats = m * n_v_heads;
+        const size_t tp_bytes = nch * GW_HV * 4 * GW_CK * GW_CK * sizeof(_Float16);
+        const size_t need = ab_floats * 2 * sizeof(float) + tp_bytes;
+        // shortcut: process-global slab assumes one Backend stream.
+        static unsigned char * gw_buf = nullptr;
+        static size_t gw_cap = 0;
+        if (need > gw_cap) {
+            if (gw_buf) {
+                (void)hipStreamSynchronize(stream);
+                (void)hipFree(gw_buf);
+            }
+            gw_buf = nullptr;
+            gw_cap = 0;
+            if (hipMalloc(&gw_buf, need) == hipSuccess) gw_cap = need;
+        }
+        if (gw_buf) {
+            float * gate = reinterpret_cast<float *>(gw_buf);
+            float * betao = gate + ab_floats;
+            _Float16 * tp = reinterpret_cast<_Float16 *>(betao + ab_floats);
+            hipLaunchKernelGGL(gdn_gw_ab_kernel,
+                               dim3(static_cast<unsigned int>((ab_floats + 255) / 256)),
+                               dim3(256), 0, stream, alpha, beta, dt_bias, ssm_a, gate,
+                               betao, m, n_v_heads, ab);
+            hipLaunchKernelGGL(gdn_wmma_prep_kernel,
+                               dim3(static_cast<unsigned int>(n_k_heads),
+                                    static_cast<unsigned int>(nch)),
+                               dim3(32 * GW_VPK), 0, stream, qkv_conv, gate, betao, tp,
+                               static_cast<int64_t>(m));
+            hipLaunchKernelGGL(gdn_wmma_scan_kernel,
+                               dim3(static_cast<unsigned int>(n_v_heads)),
+                               dim3(GW_NW * 32), 0, stream, state, qkv_conv, gate, betao,
+                               z, ssm_norm, reinterpret_cast<const unsigned *>(tp), eps, out,
+                               static_cast<int64_t>(m), static_cast<int64_t>(zs));
+            return;
+        }
+    }
     if (use_chunked) {
         const size_t n_chunks = (m + CHUNK - 1) / CHUNK;
         const size_t uw_bytes = n_v_heads * n_chunks * CHUNK * head_dim * sizeof(float);
