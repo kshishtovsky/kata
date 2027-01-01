@@ -9459,31 +9459,29 @@ __global__ void moe_prefill_down_typed_kernel(
         const float * __restrict__ x_all, float * __restrict__ out_all,
         const uint32_t * __restrict__ d_offsets,
         const uint32_t * __restrict__ d_counts, int skip_empty_tokens) {
-    // 32-row x 32-token tile, one 16x16 WMMA per warp (2x2 warp grid): halves
-    // the per-thread accumulator/fragment footprint so more blocks stay resident.
+    // 64-row x 64-token tile sharing wmma_step_32x64x32 with gate/up: halves
+    // the block count and reuses A across twice as many output rows.
     __shared__ __align__(16) _Float16 sa[64][40];
-    __shared__ __align__(16) _Float16 sb[32][40];
+    __shared__ __align__(16) _Float16 sb[64][40];
     const int tid = threadIdx.x;   // 0..127
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const uint32_t e = blockIdx.z;
     const int cnt = static_cast<int>(d_counts[e]);
     if (cnt <= 0) return;
-    const int row0 = static_cast<int>(blockIdx.x) * 32;
+    const int row0 = static_cast<int>(blockIdx.x) * 64;
     if (row0 >= rows) return;
-    const int r = tid >> 2;
-    const int g4 = tid & 3;
+    const int r = tid >> 1;
+    const int half = tid & 1;
     const bool valid_r = (row0 + r < rows);
     const size_t roff = static_cast<size_t>(row0 + (valid_r ? r : 0));
     const uint8_t * wbase = static_cast<const uint8_t *>(w_ptrs[e]) + roff * nb * mb_bytes;
     const size_t off = d_offsets[e];
     const float * xe = x_all + off * cols;
-    const int a_row = (wave >> 1) * 16 + (lane & 15);
-    const int b_row = (wave & 1) * 16 + (lane & 15);
     for (int tok0 = static_cast<int>(blockIdx.y) * 64; tok0 < cnt;
          tok0 += static_cast<int>(gridDim.y) * 64) {
-        wmma_fp32x8 c = {0, 0, 0, 0, 0, 0, 0, 0};
-        wmma_fp32x8 cb = {0, 0, 0, 0, 0, 0, 0, 0};
+        wmma_fp32x8 c0 = {0, 0, 0, 0, 0, 0, 0, 0}, c1 = c0;
+        wmma_fp32x8 c0b = c0, c1b = c0;
         for (int bb = 0; bb < nb; ++bb) {
             for (int s = 0; s < 8; ++s) {
                 wmma_load_a_f32(sa, xe, nullptr, 0, tok0, cnt, cols,
@@ -9492,53 +9490,45 @@ __global__ void moe_prefill_down_typed_kernel(
                     wmma_load_a_f32(sa + 32, xe, nullptr, 0, tok0 + 32, cnt, cols,
                                     bb * 256 + s * 32, tid);
                 if (valid_r) {
-                    float w0[8];
-                    dequant_8_elems<Type>(wbase + static_cast<size_t>(bb) * mb_bytes,
-                                          s * 4 + g4, w0);
-                    _Float16 * d = &sb[r][g4 * 8];
+                    float w0[16];
+                    dequant_16_elems<Type>(wbase + static_cast<size_t>(bb) * mb_bytes,
+                                           s * 4 + half * 2, w0);
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) d[i] = static_cast<_Float16>(w0[i]);
+                    for (int i = 0; i < 8; ++i) {
+                        sb[r][half * 16 + i] = static_cast<_Float16>(w0[i]);
+                        sb[r][half * 16 + 8 + i] = static_cast<_Float16>(w0[8 + i]);
+                    }
                 }
                 __syncthreads();
-                // Wave 2/3 cover token rows 16..31; skip their WMMA when the
-                // routed count ends in the low half (c stays zero and the
-                // epilogue never stores those rows).
                 if (!skip_empty_tokens || wave < 2 || tok0 + 16 < cnt) {
-                    #pragma unroll
-                    for (int kk = 0; kk < 32; kk += 16) {
-                        wmma_fp16x16 af, bf;
-                        #pragma unroll
-                        for (int i = 0; i < 16; ++i) {
-                            af[i] = sa[a_row][kk + i];
-                            bf[i] = sb[b_row][kk + i];
-                        }
-                        c = wmma_f16_16x16x16(af, bf, c);
-                    }
+                    wmma_step_32x64x32(sa, sb, c0, c1, wave, lane);
                 }
                 if (tok0 + 32 < cnt && (!skip_empty_tokens || wave < 2 || tok0 + 48 < cnt)) {
-                    #pragma unroll
-                    for (int kk = 0; kk < 32; kk += 16) {
-                        wmma_fp16x16 af, bf;
-                        #pragma unroll
-                        for (int i = 0; i < 16; ++i) {
-                            af[i] = sa[a_row + 32][kk + i];
-                            bf[i] = sb[b_row][kk + i];
-                        }
-                        cb = wmma_f16_16x16x16(af, bf, cb);
-                    }
+                    wmma_step_32x64x32(sa + 32, sb, c0b, c1b, wave, lane);
                 }
                 __syncthreads();
             }
         }
-        const int col = row0 + (wave & 1) * 16 + (lane & 15);
+        const int m_tile = (wave >> 1) * 16;
+        const int n_tile = (wave & 1) * 32;
+        const int n_out0 = row0 + n_tile + (lane & 15);
+        const int n_out1 = n_out0 + 16;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int m_out = tok0 + (wave >> 1) * 16 + 2 * i + (lane >> 4);
-            if (m_out < cnt && col < rows)
-                out_all[(off + m_out) * rows + col] = c[i];
-            const int m_outb = tok0 + 32 + (wave >> 1) * 16 + 2 * i + (lane >> 4);
-            if (m_outb < cnt && col < rows)
-                out_all[(off + m_outb) * rows + col] = cb[i];
+            const int m_out = tok0 + m_tile + 2 * i + (lane >> 4);
+            if (m_out < cnt) {
+                if (n_out0 < rows)
+                    out_all[(off + m_out) * rows + n_out0] = c0[i];
+                if (n_out1 < rows)
+                    out_all[(off + m_out) * rows + n_out1] = c1[i];
+            }
+            const int m_outb = tok0 + 32 + m_tile + 2 * i + (lane >> 4);
+            if (m_outb < cnt) {
+                if (n_out0 < rows)
+                    out_all[(off + m_outb) * rows + n_out0] = c0b[i];
+                if (n_out1 < rows)
+                    out_all[(off + m_outb) * rows + n_out1] = c1b[i];
+            }
         }
         __syncthreads();
     }
@@ -9666,7 +9656,7 @@ static void launch_moe_down_tiled(hipStream_t stream, const kata::MoePrefillGemm
     const unsigned int gy = static_cast<unsigned int>(
         std::min<size_t>(4, std::max<size_t>(1, (a.max_cnt + 63) / 64)));
     hipLaunchKernelGGL((moe_prefill_down_typed_kernel<Type>),
-                       dim3(static_cast<unsigned int>((a.rows + 31) / 32), gy,
+                       dim3(static_cast<unsigned int>((a.rows + 63) / 64), gy,
                             static_cast<unsigned int>(a.n_expert)),
                        dim3(128), 0, stream,
                        static_cast<int>(a.rows), nb, static_cast<int>(a.cols), mb,
