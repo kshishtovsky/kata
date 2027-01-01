@@ -643,44 +643,64 @@ __global__ void attn_decode_splitk_kernel(const float * __restrict__ q,
     for (size_t t = t_start + wave; t < t_end; t += 4) {
         float k_reg[MAX_D_PER_LANE] = {};
         float v_reg[MAX_D_PER_LANE] = {};
-        for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
-            const size_t d = d_base + j;
-            const bool has = (j < d_per_lane && d < head_dim);
-            if (!has) continue;
-            if constexpr (DType == kata::KvDtype::Fp32) {
-                const float * kh = static_cast<const float *>(k_cache) + head_off;
-                const float * vh = static_cast<const float *>(v_cache) + head_off;
-                k_reg[j] = kh[t * head_dim + d];
-                v_reg[j] = vh[t * head_dim + d];
-            } else if constexpr (DType == kata::KvDtype::Fp16) {
-                const _Float16 * kh = static_cast<const _Float16 *>(k_cache) + head_off;
-                const _Float16 * vh = static_cast<const _Float16 *>(v_cache) + head_off;
-                k_reg[j] = static_cast<float>(kh[t * head_dim + d]);
-                v_reg[j] = static_cast<float>(vh[t * head_dim + d]);
-            } else if constexpr (DType == kata::KvDtype::Int8) {
-                const int8_t * kh = static_cast<const int8_t *>(k_cache) + head_off;
-                const int8_t * vh = static_cast<const int8_t *>(v_cache) + head_off;
-                const _Float16 * ksh = static_cast<const _Float16 *>(k_scales) + s_head_off;
-                const _Float16 * vsh = static_cast<const _Float16 *>(v_scales) + s_head_off;
-                const float ks = static_cast<float>(ksh[t * n_blk + (d >> 5)]);
-                const float vs = static_cast<float>(vsh[t * n_blk + (d >> 5)]);
-                k_reg[j] = static_cast<float>(kh[t * head_dim + d]) * ks;
-                v_reg[j] = static_cast<float>(vh[t * head_dim + d]) * vs;
-            } else if constexpr (DType == kata::KvDtype::Int4) {
-                const size_t byte_stride = head_dim >> 1;
-                const size_t b_head_off = kvh * n_ctx * byte_stride;
-                const uint8_t * kh = static_cast<const uint8_t *>(k_cache) + b_head_off;
-                const uint8_t * vh = static_cast<const uint8_t *>(v_cache) + b_head_off;
-                const _Float16 * ksh = static_cast<const _Float16 *>(k_scales) + s_head_off;
-                const _Float16 * vsh = static_cast<const _Float16 *>(v_scales) + s_head_off;
-                const float ks = static_cast<float>(ksh[t * n_blk + (d >> 5)]);
-                const float vs = static_cast<float>(vsh[t * n_blk + (d >> 5)]);
-                const uint8_t kb = kh[t * byte_stride + (d >> 1)];
-                const uint8_t vb = vh[t * byte_stride + (d >> 1)];
-                const int kq = static_cast<int>((d & 1) ? (kb >> 4) : (kb & 0x0F)) - 8;
-                const int vq = static_cast<int>((d & 1) ? (vb >> 4) : (vb & 0x0F)) - 8;
-                k_reg[j] = static_cast<float>(kq) * ks;
-                v_reg[j] = static_cast<float>(vq) * vs;
+        if constexpr (DType == kata::KvDtype::Int4) {
+            const size_t byte_stride = head_dim >> 1;
+            const size_t b_head_off = kvh * n_ctx * byte_stride;
+            const _Float16 * ksh = static_cast<const _Float16 *>(k_scales) + s_head_off;
+            const _Float16 * vsh = static_cast<const _Float16 *>(v_scales) + s_head_off;
+            if (head_dim == 256) {
+                const uint32_t kb = *reinterpret_cast<const uint32_t *>(
+                    static_cast<const uint8_t *>(k_cache) + b_head_off + t * byte_stride + lane * 4);
+                const uint32_t vb = *reinterpret_cast<const uint32_t *>(
+                    static_cast<const uint8_t *>(v_cache) + b_head_off + t * byte_stride + lane * 4);
+                const size_t sb = t * n_blk + static_cast<size_t>(d_base >> 5);
+                const float ks = static_cast<float>(ksh[sb]);
+                const float vs = static_cast<float>(vsh[sb]);
+                #pragma unroll
+                for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+                    const int kq = static_cast<int>((kb >> (4 * j)) & 0x0Fu) - 8;
+                    const int vq = static_cast<int>((vb >> (4 * j)) & 0x0Fu) - 8;
+                    k_reg[j] = static_cast<float>(kq) * ks;
+                    v_reg[j] = static_cast<float>(vq) * vs;
+                }
+            } else {
+                for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+                    const size_t d = d_base + j;
+                    if (!(j < d_per_lane && d < head_dim)) continue;
+                    const uint8_t kb = static_cast<const uint8_t *>(k_cache)[b_head_off + t * byte_stride + (d >> 1)];
+                    const uint8_t vb = static_cast<const uint8_t *>(v_cache)[b_head_off + t * byte_stride + (d >> 1)];
+                    const float ks = static_cast<float>(ksh[t * n_blk + (d >> 5)]);
+                    const float vs = static_cast<float>(vsh[t * n_blk + (d >> 5)]);
+                    const int kq = static_cast<int>((d & 1) ? (kb >> 4) : (kb & 0x0F)) - 8;
+                    const int vq = static_cast<int>((d & 1) ? (vb >> 4) : (vb & 0x0F)) - 8;
+                    k_reg[j] = static_cast<float>(kq) * ks;
+                    v_reg[j] = static_cast<float>(vq) * vs;
+                }
+            }
+        } else {
+            for (size_t j = 0; j < MAX_D_PER_LANE; ++j) {
+                const size_t d = d_base + j;
+                if (!(j < d_per_lane && d < head_dim)) continue;
+                if constexpr (DType == kata::KvDtype::Fp32) {
+                    const float * kh = static_cast<const float *>(k_cache) + head_off;
+                    const float * vh = static_cast<const float *>(v_cache) + head_off;
+                    k_reg[j] = kh[t * head_dim + d];
+                    v_reg[j] = vh[t * head_dim + d];
+                } else if constexpr (DType == kata::KvDtype::Fp16) {
+                    const _Float16 * kh = static_cast<const _Float16 *>(k_cache) + head_off;
+                    const _Float16 * vh = static_cast<const _Float16 *>(v_cache) + head_off;
+                    k_reg[j] = static_cast<float>(kh[t * head_dim + d]);
+                    v_reg[j] = static_cast<float>(vh[t * head_dim + d]);
+                } else if constexpr (DType == kata::KvDtype::Int8) {
+                    const int8_t * kh = static_cast<const int8_t *>(k_cache) + head_off;
+                    const int8_t * vh = static_cast<const int8_t *>(v_cache) + head_off;
+                    const _Float16 * ksh = static_cast<const _Float16 *>(k_scales) + s_head_off;
+                    const _Float16 * vsh = static_cast<const _Float16 *>(v_scales) + s_head_off;
+                    const float ks = static_cast<float>(ksh[t * n_blk + (d >> 5)]);
+                    const float vs = static_cast<float>(vsh[t * n_blk + (d >> 5)]);
+                    k_reg[j] = static_cast<float>(kh[t * head_dim + d]) * ks;
+                    v_reg[j] = static_cast<float>(vh[t * head_dim + d]) * vs;
+                }
             }
         }
         float dot = 0.0f;
