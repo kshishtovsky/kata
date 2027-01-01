@@ -55,6 +55,10 @@ Config resolve_config(const Config & explicit_cfg) {
     } else if (*c.gdn_row_tile != 8 && *c.gdn_row_tile != 16 && *c.gdn_row_tile != 32) {
         c.gdn_row_tile = 16;
     }
+    if (!c.gdn_wmma.has_value()) {
+        if (const char * e = std::getenv("KATA_GDN_WMMA"))
+            c.gdn_wmma = std::string(e) != "0";
+    }
     if (!c.moe_min_weight.has_value()) {
         if (const char * e = std::getenv("KATA_MOE_MIN_W")) {
             const float w = std::strtof(e, nullptr);
@@ -151,6 +155,7 @@ std::string describe(const Config & c) {
     if (c.gdn_row_tile_value() != 16) {
         s += " gdn_tile=" + std::to_string(c.gdn_row_tile_value());
     }
+    if (!c.gdn_wmma_value()) s += " gdn_wmma=off";
     if (c.moe_min_weight_value() > 0.0f) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%.6g", c.moe_min_weight_value());

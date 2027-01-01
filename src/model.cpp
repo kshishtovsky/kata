@@ -2794,7 +2794,8 @@ struct Model::Impl {
                                    static_cast<const float *>(gpu_pgdn_z.data()),
                                    static_cast<const float *>(gl.ssm_norm.data()),
                                    dstate, d_pattn, m, ssm_n_group, ssm_dt_rank, ssm_d_state, eps,
-                                   false, cfg.gdn_row_tile_value(), cfg.gdn_eg_value());
+                                   false, cfg.gdn_row_tile_value(), cfg.gdn_eg_value(),
+                                   0, 0, cfg.gdn_wmma_value());
                     gemm_auto(gl.t_ssm_out, n_embd, ssm_d_inner, d_pout, gl.ssm_out.data(), d_pattn);
                     ++gdn_idx;
                     pmark(pt_conv, t0);
@@ -3254,7 +3255,7 @@ struct Model::Impl {
                                    static_cast<const float *>(gl.ssm_norm.data()),
                                    d_state, d_attn, m, ssm_n_group, ssm_dt_rank, ssm_d_state,
                                    eps, true, cfg.gdn_row_tile_value(), cfg.gdn_eg_value(),
-                                   gdn_packed, 2 * ssm_dt_rank);
+                                   gdn_packed, 2 * ssm_dt_rank, cfg.gdn_wmma_value());
                     gpu_gemm_f32(*gpu, gl.t_ssm_out, m, n_embd, ssm_d_inner, d_spr,
                                  gl.ssm_out.data(), d_attn, dw_f16);
                     ++gdn_idx;
@@ -3810,7 +3811,8 @@ struct Model::Impl {
                                static_cast<const float *>(gpu_gdn_z.data()),
                                static_cast<const float *>(gl.ssm_norm.data()),
                                dstate, dattn, 1, ssm_n_group, ssm_dt_rank, ssm_d_state, eps,
-                               false, cfg.gdn_row_tile_value(), cfg.gdn_eg_value());
+                               false, cfg.gdn_row_tile_value(), cfg.gdn_eg_value(),
+                               0, 0, cfg.gdn_wmma_value());
                 gpu_mm(*gpu, gl.t_ssm_out, n_embd, ssm_d_inner, ddown, gl.ssm_out.data(), dattn, daq);
                 ++gdn_idx;
                 mark(gt_conv, t0);

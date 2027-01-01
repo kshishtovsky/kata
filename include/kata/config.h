@@ -54,6 +54,9 @@ struct Config {
     // A/B beat 32 by ~7.5% on the delta stage), 8 baseline, or 32.
     std::optional<size_t> gdn_row_tile;
     size_t gdn_row_tile_value() const { return gdn_row_tile.value_or(16); }
+    // Qwen4 GDN prefill WMMA scan (KATA_GDN_WMMA=0 falls back to scalar).
+    std::optional<bool> gdn_wmma;
+    bool gdn_wmma_value() const { return gdn_wmma.value_or(true); }
     // Force qwen4exp prefill back onto the one-token-at-a-time path
     // (KATA_PREFILL_Q4_SEQ). This is the A arm of the batched-graph A/B: the
     // repo rule is one binary, both arms, alternating, median-of-N (EXP-0106),

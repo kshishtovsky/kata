@@ -1,6 +1,28 @@
-// Adapted from Strata q4lite q4_gdn_wmma_g11.inc (gfx11 chunked GDN WMMA):
-// 16-token chunks, FP16 WMMA Q/K/T/P operands, FP32 state, z-gate+norm fused.
-// Geometry is Qwen4 GDN; pairing and state layout match kata's existing GDN.
+// Derived from Strata/Carnelian engine/src/q4lite/q4_gdn_wmma_g11.inc
+// (gfx11 chunked GDN WMMA) with kata adaptations: pairing, state layout,
+// z stride, direct FP32 output and double-FP16 split/scale.
+//
+// MIT License
+// Copyright (c) 2026 Imdad Ismail and the Carnelian contributors
+// Copyright (c) 2026 Niko1221 and the Strata contributors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 constexpr int GW_S = 128;
 constexpr int GW_HK = 16;
 constexpr int GW_HV = 32;

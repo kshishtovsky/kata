@@ -130,7 +130,7 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
                const float * ssm_norm, float * state, float * out,
                size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps,
                bool sigmoid_z = false, size_t tile_rows = 8, bool reuse_eg = true,
-               size_t z_stride = 0, size_t ab_stride = 0);
+               size_t z_stride = 0, size_t ab_stride = 0, bool use_wmma = true);
 void hc_silu_scale(hipStream_t stream, float * lo, size_t n_lo, float scale);
 void hc_gate_mix(hipStream_t stream, const float * xn, const float * gate,
                  float * out, size_t n_embd, size_t n_streams, float scale);

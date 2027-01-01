@@ -11228,7 +11228,7 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
                const float * ssm_norm, float * state, float * out,
                size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps,
                bool sigmoid_z, size_t tile_rows, bool reuse_eg, size_t z_stride,
-               size_t ab_stride) {
+               size_t ab_stride, bool use_gdn_wmma) {
     if (m == 0 || n_v_heads == 0 || head_dim == 0) return;
     const size_t ab = ab_stride ? ab_stride : n_v_heads;
     const size_t zs = z_stride ? z_stride : n_v_heads * head_dim;
@@ -11249,7 +11249,8 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
     // call count ever shows allocator overhead.
     constexpr size_t CHUNK = 8;
     const bool use_chunked = (m >= 64 && head_dim == 128);
-    if (use_chunked && n_k_heads == GW_HK && n_v_heads == GW_HV && ssm_norm && sigmoid_z) {
+    if (use_gdn_wmma && use_chunked && n_k_heads == GW_HK && n_v_heads == GW_HV &&
+        ssm_norm && sigmoid_z) {
         const size_t nch = (m + GW_CK - 1) / GW_CK;
         const size_t ab_floats = m * n_v_heads;
         const size_t tp_bytes = nch * GW_HV * 4 * GW_CK * GW_CK * sizeof(_Float16);
@@ -11300,7 +11301,10 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
         static float * gdn_scratch = nullptr;
         static size_t gdn_scratch_cap = 0;
         if (total > gdn_scratch_cap) {
-            if (gdn_scratch) (void)hipFree(gdn_scratch);
+            if (gdn_scratch) {
+                (void)hipStreamSynchronize(stream);
+                (void)hipFree(gdn_scratch);
+            }
             gdn_scratch = nullptr;
             gdn_scratch_cap = 0;
             if (hipMalloc(&gdn_scratch, total) != hipSuccess) {

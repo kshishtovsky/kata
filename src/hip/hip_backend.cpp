@@ -531,10 +531,10 @@ public:
                    size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps,
                    bool sigmoid_z = false, size_t tile_rows = 8,
                    bool reuse_eg = true, size_t z_stride = 0,
-                   size_t ab_stride = 0) const override {
+                   size_t ab_stride = 0, bool use_wmma = true) const override {
         hip_kernels::gdn_delta(stream_, qkv_conv, alpha, beta, dt_bias, ssm_a, z, ssm_norm,
                                state, out, m, n_k_heads, n_v_heads, head_dim, eps, sigmoid_z,
-                               tile_rows, reuse_eg, z_stride, ab_stride);
+                               tile_rows, reuse_eg, z_stride, ab_stride, use_wmma);
     }
 
     void hc_silu_scale(float * lo, size_t n_lo, float scale) const override {

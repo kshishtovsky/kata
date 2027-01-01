@@ -4304,3 +4304,85 @@ TEST(HipKernels, MoeRouterQuantFuseMatchesSeparate) {
     }
 }
 
+
+TEST(HipKernels, GdnWmmaTailAndStateContinuationMatchesScalar) {
+    // Qwen4 geometry: WMMA prep/scan runs for m>=64 (tail 97 = 6*16+1), then
+    // a short continuation (37) falls back to the scalar path on the carried
+    // state, checking tail handling and the value-major state boundary.
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    constexpr size_t HK = 16, HV = 32, HD = 128;
+    constexpr size_t m1 = 97, m2 = 37, T = m1 + m2;
+    constexpr size_t conv_dim = 2 * HK * HD + HV * HD;
+    constexpr size_t zs = HV * HD + 32;
+    constexpr float eps = 1e-6f;
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
+    std::vector<float> qkv(T * conv_dim), alpha(T * HV), beta(T * HV);
+    for (float & v : qkv) v = nd(rng);
+    for (float & v : alpha) v = uf(rng);
+    for (float & v : beta) v = uf(rng);
+    std::vector<float> dt_bias(HV), ssm_a(HV), norm(HD), z(T * zs, 0.0f);
+    for (float & v : dt_bias) v = uf(rng);
+    for (float & v : ssm_a) v = -std::fabs(uf(rng)) - 0.01f;
+    for (float & v : norm) v = std::fabs(nd(rng)) + 0.1f;
+    for (size_t t = 0; t < T; ++t)
+        for (size_t i = 0; i < HV * HD; ++i) z[t * zs + i] = nd(rng);
+    const size_t state_n = HV * HD * HD;
+    auto dqkv = gpu->alloc_buffer(m1 * conv_dim * sizeof(float));
+    auto dalpha = gpu->alloc_buffer(alpha.size() * sizeof(float));
+    auto dbeta = gpu->alloc_buffer(beta.size() * sizeof(float));
+    auto ddt = gpu->alloc_buffer(dt_bias.size() * sizeof(float));
+    auto dssa = gpu->alloc_buffer(ssm_a.size() * sizeof(float));
+    auto dz = gpu->alloc_buffer(z.size() * sizeof(float));
+    auto dnorm = gpu->alloc_buffer(norm.size() * sizeof(float));
+    auto dstate = gpu->alloc_buffer(state_n * sizeof(float));
+    auto dout = gpu->alloc_buffer(m1 * HV * HD * sizeof(float));
+    dalpha.upload(alpha.data(), alpha.size() * sizeof(float));
+    dbeta.upload(beta.data(), beta.size() * sizeof(float));
+    ddt.upload(dt_bias.data(), dt_bias.size() * sizeof(float));
+    dssa.upload(ssm_a.data(), ssm_a.size() * sizeof(float));
+    dz.upload(z.data(), z.size() * sizeof(float));
+    dnorm.upload(norm.data(), norm.size() * sizeof(float));
+    std::vector<float> zeros(state_n, 0.0f);
+    auto run = [&](bool use_wmma, std::vector<float> & out_all,
+                   std::vector<float> & state_final) {
+        dstate.upload(zeros.data(), zeros.size() * sizeof(float));
+        dqkv.upload(qkv.data(), m1 * conv_dim * sizeof(float));
+        gpu->gdn_delta(static_cast<const float *>(dqkv.data()),
+                       static_cast<const float *>(dalpha.data()),
+                       static_cast<const float *>(dbeta.data()),
+                       static_cast<const float *>(ddt.data()), static_cast<const float *>(dssa.data()),
+                       static_cast<const float *>(dz.data()), static_cast<const float *>(dnorm.data()),
+                       static_cast<float *>(dstate.data()), static_cast<float *>(dout.data()),
+                       m1, HK, HV, HD, eps, true, 16, true, zs, 0, use_wmma);
+        gpu->synchronize();
+        out_all.resize(T * HV * HD);
+        dout.download(out_all.data(), m1 * HV * HD * sizeof(float));
+        dqkv.upload(qkv.data() + m1 * conv_dim, m2 * conv_dim * sizeof(float));
+        gpu->gdn_delta(static_cast<const float *>(dqkv.data()),
+                       static_cast<const float *>(dalpha.data()) + m1 * HV,
+                       static_cast<const float *>(dbeta.data()) + m1 * HV,
+                       static_cast<const float *>(ddt.data()),
+                       static_cast<const float *>(dssa.data()), static_cast<const float *>(dz.data()) + m1 * zs,
+                       static_cast<const float *>(dnorm.data()), static_cast<float *>(dstate.data()),
+                       static_cast<float *>(dout.data()), m2, HK, HV, HD, eps, true, 16, true, zs, 0,
+                       use_wmma);
+        gpu->synchronize();
+        dout.download(out_all.data() + m1 * HV * HD, m2 * HV * HD * sizeof(float));
+        state_final.resize(state_n);
+        dstate.download(state_final.data(), state_n * sizeof(float));
+    };
+    std::vector<float> out_ref, state_ref, out_wmma, state_wmma;
+    run(false, out_ref, state_ref);
+    run(true, out_wmma, state_wmma);
+    for (size_t i = 0; i < out_ref.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(out_wmma[i]));
+        EXPECT_NEAR(out_wmma[i], out_ref[i], 5e-3f * std::max(1.0f, std::fabs(out_ref[i]))) << "out i=" << i;
+    }
+    for (size_t i = 0; i < state_ref.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(state_wmma[i]));
+        EXPECT_NEAR(state_wmma[i], state_ref[i], 5e-3f * std::max(1.0f, std::fabs(state_ref[i]))) << "state i=" << i;
+    }
+}

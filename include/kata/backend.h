@@ -491,7 +491,7 @@ public:
                            size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim,
                            float eps, bool sigmoid_z = false, size_t tile_rows = 8,
                            bool reuse_eg = true, size_t z_stride = 0,
-                           size_t ab_stride = 0) const {}
+                           size_t ab_stride = 0, bool use_wmma = true) const {}
     virtual void hc_silu_scale(float * lo, size_t n_lo, float scale) const {}
     // Prefill HC down epilogue: silu(src*scale) for the first n_silu columns of
     // each [m][n_down] row into packed [m][n_silu], inject columns packed after.
