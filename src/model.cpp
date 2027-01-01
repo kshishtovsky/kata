@@ -357,6 +357,7 @@ struct Model::Impl {
         DeviceBuffer hc_attn_down_f16, hc_ffn_down_f16;
         DeviceBuffer hc_attn_up_f16, hc_ffn_up_f16;
         DeviceBuffer shexp_gate_inp, shexp_gate, shexp_up, shexp_gu, shexp_down;
+        DeviceBuffer shexp_gu_f16, shexp_down_f16;
         DeviceBuffer gate, up, w_gu, down;
         DeviceBuffer gate_inp, exp_probs_b;
         DeviceBuffer exp_gate_ptrs, exp_up_ptrs, exp_down_ptrs;
@@ -641,16 +642,22 @@ struct Model::Impl {
     // Pre-dequantize Q8_0 HC-down rows once at load to FP16 so the dense
     // GEMM reuses them (hipBLASLt path or WMMA fallback) without per-tile unpack.
     // Use the GPU dequant kernel so fp16 rounding matches the generic path bitwise.
-    static DeviceBuffer upload_q8_0_as_f16(const Backend & gpu, const GgufFile & f,
-                                            const std::string & name, const DeviceBuffer & src) {
-        const GgufTensor * t = f.find(name);
-        if (!t || t->type != 8 || !src.valid()) return DeviceBuffer{};
-        const size_t n = (t->n_bytes / sizeof(kata::block_q8_0)) * 32;
+    static DeviceBuffer dequant_q8_device_f16(const Backend & gpu, const DeviceBuffer & src,
+                                              size_t q8_bytes) {
+        if (!src.valid() || q8_bytes < sizeof(kata::block_q8_0)) return DeviceBuffer{};
+        const size_t n = (q8_bytes / sizeof(kata::block_q8_0)) * 32;
         DeviceBuffer dst = gpu.alloc_buffer(n * sizeof(uint16_t));
         if (!dst.valid()) return dst;
         gpu.dequant_to_f16(8, src.data(), dst.data(), n);
         gpu.synchronize();
         return dst;
+    }
+
+    static DeviceBuffer upload_q8_0_as_f16(const Backend & gpu, const GgufFile & f,
+                                            const std::string & name, const DeviceBuffer & src) {
+        const GgufTensor * t = f.find(name);
+        if (!t || t->type != 8) return DeviceBuffer{};
+        return dequant_q8_device_f16(gpu, src, t->n_bytes);
     }
 
     static DeviceBuffer upload_tensor_repack(const Backend & gpu, const GgufFile & f,
@@ -897,11 +904,17 @@ struct Model::Impl {
                         gl.shexp_gu = gpu->alloc_buffer(tg->n_bytes + tu->n_bytes);
                         gl.shexp_gu.upload(file.data(*tg), tg->n_bytes, 0);
                         gl.shexp_gu.upload(file.data(*tu), tu->n_bytes, tg->n_bytes);
+                        if (L.t_shexp_g == 8 && L.t_shexp_u == 8)
+                            gl.shexp_gu_f16 = dequant_q8_device_f16(
+                                *gpu, gl.shexp_gu, tg->n_bytes + tu->n_bytes);
                     } else {
                         gl.shexp_gate = upload_tensor(*gpu, file, p + "ffn_gate_shexp.weight");
                         gl.shexp_up = upload_tensor(*gpu, file, p + "ffn_up_shexp.weight");
                     }
                     gl.shexp_down = upload_tensor(*gpu, file, p + "ffn_down_shexp.weight"); gl.t_shexp_d = L.t_shexp_d;
+                    if (L.t_shexp_d == 8)
+                        gl.shexp_down_f16 = upload_q8_0_as_f16(
+                            *gpu, file, p + "ffn_down_shexp.weight", gl.shexp_down);
                 }
                 if (!L.moe) {
                     gl.gate = upload_tensor_repack(*gpu, file, p + "ffn_gate.weight", gl.tg);
@@ -3380,12 +3393,20 @@ struct Model::Impl {
                 if (gl.shexp_gu.valid()) {
                     gpu->gemm_f32({m, 1, n_embd, d_shexp_logit,
                                    static_cast<const float *>(gl.shexp_gate_inp.data()), d_norm});
-                    gpu_gemm_f32(*gpu, gl.t_shexp_g, m, 2 * n_ff_exp, n_embd, d_ffn_g,
-                                 gl.shexp_gu.data(), d_norm, dw_f16);
+                    if (m >= 64 && gl.shexp_gu_f16.valid())
+                        gpu_gemm_f32(*gpu, GGML_TYPE_GPU_F16_DENSE, m, 2 * n_ff_exp, n_embd,
+                                     d_ffn_g, gl.shexp_gu_f16.data(), d_norm, dw_f16);
+                    else
+                        gpu_gemm_f32(*gpu, gl.t_shexp_g, m, 2 * n_ff_exp, n_embd, d_ffn_g,
+                                     gl.shexp_gu.data(), d_norm, dw_f16);
                     gpu->silu_mul_strided(d_ffn_g, d_ffn_u, m, n_ff_exp);
                     auto * d_pnout = static_cast<float *>(gpu_pffn_out.data());
-                    gpu_gemm_f32(*gpu, gl.t_shexp_d, m, n_embd, n_ff_exp, d_pnout,
-                                 gl.shexp_down.data(), d_ffn_u, dw_f16);
+                    if (m >= 64 && gl.shexp_down_f16.valid())
+                        gpu_gemm_f32(*gpu, GGML_TYPE_GPU_F16_DENSE, m, n_embd, n_ff_exp,
+                                     d_pnout, gl.shexp_down_f16.data(), d_ffn_u, dw_f16);
+                    else
+                        gpu_gemm_f32(*gpu, gl.t_shexp_d, m, n_embd, n_ff_exp, d_pnout,
+                                     gl.shexp_down.data(), d_ffn_u, dw_f16);
                     gpu->shexp_add_sigmoid_rows(d_spr, d_pnout, d_shexp_logit, m, n_embd);
                 }
                 padd(pt_shexp, tsh);
