@@ -1648,6 +1648,42 @@ TEST(HipKernels, Qwen4BatchKernelsMatchPerTokenDecode) {
                 for (size_t d = 0; d < n_embd; ++d) cwant[t * hc_dim + h * n_embd + d] += w * blk[t * n_embd + d];
             }
         expect_near(cgot, cwant, 1e-5f, "hc_combine_batch");
+
+        // Fused decode HC combine + RMSNorm must match combine followed by rms_norm.
+        std::vector<float> normw(hc_dim);
+        randv(normw);
+        auto dnormw = buf_of(normw.size());
+        dnormw.upload(normw.data(), dnormw.bytes());
+        auto dhcx_old = buf_of(hc_dim), dhcx_new = buf_of(hc_dim);
+        auto dxn_old = buf_of(hc_dim), dxn_new = buf_of(hc_dim);
+        const std::vector<float> hc0(hcx.begin(), hcx.begin() + hc_dim);
+        const std::vector<float> blk1(blk.begin(), blk.begin() + n_embd);
+        const std::vector<float> inj1(inject.begin(), inject.begin() + n_streams);
+        auto dblk1 = buf_of(n_embd), dinj1 = buf_of(n_streams);
+        dhcx_old.upload(hc0.data(), hc0.size() * sizeof(float));
+        dhcx_new.upload(hc0.data(), hc0.size() * sizeof(float));
+        dblk1.upload(blk1.data(), blk1.size() * sizeof(float));
+        dinj1.upload(inj1.data(), inj1.size() * sizeof(float));
+        const float eps = 1e-5f;
+        gpu->hc_combine(static_cast<float *>(dhcx_old.data()),
+                        static_cast<const float *>(dblk1.data()),
+                        static_cast<const float *>(dinj1.data()), n_embd, n_streams, scale);
+        gpu->rms_norm({static_cast<const float *>(dhcx_old.data()),
+                       static_cast<const float *>(dnormw.data()),
+                       static_cast<float *>(dxn_old.data()), n_streams, n_embd, eps, n_embd});
+        gpu->hc_combine_rms(static_cast<float *>(dhcx_new.data()),
+                            static_cast<const float *>(dblk1.data()),
+                            static_cast<const float *>(dinj1.data()),
+                            static_cast<const float *>(dnormw.data()),
+                            static_cast<float *>(dxn_new.data()), n_embd, n_streams, scale, eps);
+        gpu->synchronize();
+        std::vector<float> h_got(hc_dim), h_want(hc_dim), n_got(hc_dim), n_want(hc_dim);
+        dhcx_old.download(h_want.data(), h_want.size() * sizeof(float));
+        dhcx_new.download(h_got.data(), h_got.size() * sizeof(float));
+        dxn_old.download(n_want.data(), n_want.size() * sizeof(float));
+        dxn_new.download(n_got.data(), n_got.size() * sizeof(float));
+        expect_near(h_got, h_want, 1e-5f, "hc_combine_rms hc_x");
+        expect_near(n_got, n_want, 1e-5f, "hc_combine_rms xn");
     }
 
     // Q8_0 arms: batch vs the decode call repeated per token, same weights.
@@ -1760,6 +1796,30 @@ TEST(HipKernels, Qwen4BatchKernelsMatchPerTokenDecode) {
         dfus.download(got.data(), got.size() * sizeof(float));
         dref.download(want.data(), want.size() * sizeof(float));
         expect_near(got, want, 2e-3f, "hc_up_gate_mix_tiled");
+    }
+
+    // shexp_gate_up_silu_q8_0: paired gate/up GEMV + SiLU epilogue must match
+    // the generic Q8_0 GEMV over both row halves followed by silu_mul.
+    {
+        const size_t n_ff = 512, cols = 2048;
+        auto dw = q8_weights(2 * n_ff, cols);
+        std::vector<float> x(cols);
+        randv(x);
+        auto dx = buf_of(x.size()), dfus = buf_of(n_ff), dgu = buf_of(2 * n_ff);
+        auto dref = buf_of(n_ff);
+        dx.upload(x.data(), x.size() * sizeof(float));
+        gpu->shexp_gate_up_silu_q8_0(n_ff, cols, static_cast<float *>(dfus.data()),
+                                     dw.data(), static_cast<const float *>(dx.data()));
+        gpu->gemv_typed(8, {2 * n_ff, cols, static_cast<float *>(dgu.data()), dw.data(),
+                            static_cast<const float *>(dx.data())});
+        gpu->silu_mul({static_cast<const float *>(dgu.data()),
+                       static_cast<const float *>(dgu.data()) + n_ff,
+                       static_cast<float *>(dref.data()), n_ff});
+        gpu->synchronize();
+        std::vector<float> got(n_ff), want(n_ff);
+        dfus.download(got.data(), got.size() * sizeof(float));
+        dref.download(want.data(), want.size() * sizeof(float));
+        expect_near(got, want, 1e-5f, "shexp_gate_up_silu_q8_0");
     }
 
     // shexp_down_add_q8_0_batch: dst must gain sigmoid(d_logit[t]) * W x_t.
@@ -3517,6 +3577,60 @@ TEST(HipKernels, MoeDecodeWarpRowsMatchesLegacy) {
         ASSERT_TRUE(std::isfinite(o0[i]));
         ASSERT_TRUE(std::isfinite(o1[i]));
         EXPECT_NEAR(o1[i], o0[i], 5e-4f * std::max(1.0f, std::fabs(o0[i]))) << "i=" << i;
+    }
+
+    // Fused shexp down + routed weighted sum must match the two-pass sequence.
+    {
+        const size_t shexp_rows = n_embd, shexp_cols = n_ff, snb = shexp_cols / 32;
+        const size_t srows = shexp_rows * snb;
+        std::vector<kata::block_q8_0> sw(srows);
+        for (size_t r = 0; r < shexp_rows; ++r) {
+            std::vector<float> row(shexp_cols);
+            for (float & v : row) v = static_cast<float>((rng() % 2001) - 1000) / 1000.0f;
+            kata::quantize_row_q8_0(row.data(), sw.data() + r * snb, shexp_cols);
+        }
+        const size_t dsw_bytes = sw.size() * sizeof(kata::block_q8_0);
+        auto dsw = gpu->alloc_buffer(dsw_bytes);
+        dsw.upload(sw.data(), dsw_bytes);
+        std::vector<float> sx(shexp_cols), sdlog(1);
+        for (float & v : sx) v = static_cast<float>((rng() % 2001) - 1000) / 1000.0f;
+        sdlog[0] = 0.37f;
+        auto dsx = gpu->alloc_buffer(sx.size() * sizeof(float));
+        auto ddl = gpu->alloc_buffer(sizeof(float));
+        dsx.upload(sx.data(), sx.size() * sizeof(float));
+        ddl.upload(sdlog.data(), sizeof(float));
+        auto d_old = gpu->alloc_buffer(n_embd * sizeof(float));
+        auto d_fused = gpu->alloc_buffer(n_embd * sizeof(float));
+        d_old.upload(o0.data(), o0.size() * sizeof(float));
+        gpu->shexp_down_add_q8_0(n_embd, n_ff, static_cast<float *>(d_old.data()),
+                                 dsw.data(), static_cast<const float *>(dsx.data()),
+                                 static_cast<const float *>(ddl.data()));
+        auto d_skip_out = gpu->alloc_buffer(n_embd * sizeof(float));
+        auto d_scratch2 = gpu->alloc_buffer(4096);
+        gpu->moe_gpu_layer({
+            n_exp, 1, n_embd, n_ff, 16, 16, 21, false, true,
+            static_cast<const float *>(d_gate.data()), nullptr,
+            static_cast<const void * const *>(g_slab.ptrs.data()),
+            static_cast<const void * const *>(u_slab.ptrs.data()),
+            static_cast<const void * const *>(d_slab.ptrs.data()),
+            static_cast<const float *>(d_in.data()),
+            static_cast<float *>(d_skip_out.data()),
+            d_aq.data(), static_cast<float *>(d_gu.data()),
+            static_cast<float *>(d_down.data()), d_aq_down.data(),
+            d_scratch2.data(), 0.0f, false, true
+        });
+        gpu->shexp_down_add_moe_q8_0(n_embd, n_ff, static_cast<float *>(d_fused.data()),
+                                     dsw.data(), static_cast<const float *>(dsx.data()),
+                                     static_cast<const float *>(ddl.data()),
+                                     d_scratch2.data(), 1);
+        gpu->synchronize();
+        std::vector<float> oldv(n_embd), newv(n_embd);
+        d_old.download(oldv.data(), oldv.size() * sizeof(float));
+        d_fused.download(newv.data(), newv.size() * sizeof(float));
+        for (size_t i = 0; i < newv.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(newv[i]));
+            EXPECT_NEAR(newv[i], oldv[i], 5e-4f * std::max(1.0f, std::fabs(oldv[i]))) << "i=" << i;
+        }
     }
 }
 

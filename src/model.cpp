@@ -4046,10 +4046,13 @@ struct Model::Impl {
         };
         const auto t_tok0 = gtick();
         auto gpu_hc_mix = [&](const DeviceBuffer & w_norm, const DeviceBuffer & w_down, uint32_t t_down,
-                              const DeviceBuffer & w_up, uint32_t t_up, float * d_out, bool want_inject) {
-            // Grouped per-stream RMSNorm in one launch via w_stride = n_embd.
-            const auto * gw = static_cast<const float *>(w_norm.data());
-            gpu->rms_norm({dhc_x, gw, dhc_xn, static_cast<size_t>(kata::HC_STREAMS), n_embd, eps, n_embd});
+                              const DeviceBuffer & w_up, uint32_t t_up, float * d_out, bool want_inject,
+                              bool pre_normed) {
+            if (!pre_normed) {
+                // Grouped per-stream RMSNorm in one launch via w_stride = n_embd.
+                const auto * gw = static_cast<const float *>(w_norm.data());
+                gpu->rms_norm({dhc_x, gw, dhc_xn, static_cast<size_t>(kata::HC_STREAMS), n_embd, eps, n_embd});
+            }
             const size_t n_down = want_inject ? (hc_rank + kata::HC_STREAMS) : hc_rank;
             if (t_down == 8) {
                 gpu->hc_down_silu_q8_0(n_down, hc_rank, hc_dim, dhc_lo, w_down.data(), dhc_xn, hc_scale);
@@ -4081,6 +4084,7 @@ struct Model::Impl {
 
         size_t attn_idx = 0;
         size_t gdn_idx = 0;
+        bool hc_norm_ready = false;
         for (size_t il = 0; il < n_layer; ++il) {
             const Layer & L = layers[il];
             const GpuLayer & gl = gpu_layers[il];
@@ -4090,6 +4094,7 @@ struct Model::Impl {
             // only 32 KB (hc_x) once per token.
             for (size_t li = 0; li < n_ple_layers; ++li) {
                 if ((size_t)ple_layers[li] == il) {
+                    hc_norm_ready = false;
                     const auto tp = gtick();
                     if (ple_tail_ready(li)) {
                         const size_t embw = ple_head_dim * ple_n_heads;
@@ -4120,7 +4125,8 @@ struct Model::Impl {
             {
                 const auto th = gtick();
                 gpu_hc_mix(gl.hc_attn_norm, gl.hc_attn_down, gl.t_hc_attn_down,
-                           gl.hc_attn_up, gl.t_hc_attn_up, dnorm, true);
+                           gl.hc_attn_up, gl.t_hc_attn_up, dnorm, true, hc_norm_ready);
+                hc_norm_ready = false;
                 gadd(t_hc, th);
             }
             gqdump("q4mixa" + std::to_string(il), gpu_norm_out, n_embd);
@@ -4226,7 +4232,10 @@ struct Model::Impl {
                 gpu->sigmoid_mul(dattn, dgate, qw);
                 gpu_mm(*gpu, gl.to, n_embd, qw, dspr, gl.wo.data(), dattn, daq);
                 gqdump("q4blka" + std::to_string(il), gpu_spr_out, n_embd);
-                gpu->hc_combine(dhc_x, dspr, dhc_lo + hc_rank, n_embd, kata::HC_STREAMS, hc_scale);
+                gpu->hc_combine_rms(dhc_x, dspr, dhc_lo + hc_rank,
+                                    static_cast<const float *>(gl.hc_ffn_norm.data()),
+                                    dhc_xn, n_embd, kata::HC_STREAMS, hc_scale, eps);
+                hc_norm_ready = true;
                 gqdump("q4hca" + std::to_string(il), gpu_hc_x, hc_dim);
                 ++attn_idx;
                 gadd(t_attn, tm);
@@ -4248,7 +4257,10 @@ struct Model::Impl {
                                      ssm_n_group, ssm_dt_rank, ssm_d_state, ssm_d_conv - 1, eps, true);
                 gpu_mm(*gpu, gl.t_ssm_out, n_embd, ssm_d_inner, dspr, gl.ssm_out.data(), dattn, daq);
                 gqdump("q4blka" + std::to_string(il), gpu_spr_out, n_embd);
-                gpu->hc_combine(dhc_x, dspr, dhc_lo + hc_rank, n_embd, kata::HC_STREAMS, hc_scale);
+                gpu->hc_combine_rms(dhc_x, dspr, dhc_lo + hc_rank,
+                                    static_cast<const float *>(gl.hc_ffn_norm.data()),
+                                    dhc_xn, n_embd, kata::HC_STREAMS, hc_scale, eps);
+                hc_norm_ready = true;
                 gqdump("q4hca" + std::to_string(il), gpu_hc_x, hc_dim);
                 ++gdn_idx;
                 gadd(t_gdn, tm);
@@ -4257,7 +4269,8 @@ struct Model::Impl {
             {
                 const auto th = gtick();
                 gpu_hc_mix(gl.hc_ffn_norm, gl.hc_ffn_down, gl.t_hc_ffn_down,
-                           gl.hc_ffn_up, gl.t_hc_ffn_up, dnorm, true);
+                           gl.hc_ffn_up, gl.t_hc_ffn_up, dnorm, true, hc_norm_ready);
+                hc_norm_ready = false;
                 gadd(t_hc, th);
             }
             gqdump("q4mixf" + std::to_string(il), gpu_norm_out, n_embd);
@@ -4312,7 +4325,7 @@ struct Model::Impl {
             // Shared expert computes into gpu_shexp_out/gpu_shexp_logit using dnorm + dgate/dup
             // (disjoint from ddown and gpu_moe_gu), so on CPU/hybrid MoE layers we queue it
             // BEFORE run_cpu_experts() to overlap GPU shared-expert work with CPU MoE GEMVs.
-            auto launch_shexp_compute = [&](bool fused_down = false) {
+            auto launch_shexp_compute = [&](bool fused_down = false, bool skip_sum = false) {
                 if (!gl.shexp_gu.valid() && !gl.shexp_gate.valid()) return;
                 gpu->gemv_f32({1, n_embd, static_cast<float *>(gpu_shexp_logit.data()),
                                static_cast<const float *>(gl.shexp_gate_inp.data()), dnorm});
@@ -4320,27 +4333,42 @@ struct Model::Impl {
                     // Use dgate/dup as staging only when gpu_moe_gu is busy; gpu_ffn_gate has
                     // size >= max(n_ff_exp, n_head*head_dim) = 4096 >= 2*n_ff_exp = 1024.
                     auto * dgu_s = dgate;
-                    gpu_mm(*gpu, gl.t_shexp_g, 2 * n_ff_exp, n_embd, dgu_s, gl.shexp_gu.data(), dnorm, daq);
-                    gpu->silu_mul({dgu_s, dgu_s + n_ff_exp, dgu_s, n_ff_exp});
+                    if (gl.t_shexp_g == 8) {
+                        gpu->shexp_gate_up_silu_q8_0(n_ff_exp, n_embd, dgu_s,
+                                                     gl.shexp_gu.data(), dnorm);
+                    } else {
+                        gpu_mm(*gpu, gl.t_shexp_g, 2 * n_ff_exp, n_embd, dgu_s, gl.shexp_gu.data(), dnorm, daq);
+                        gpu->silu_mul({dgu_s, dgu_s + n_ff_exp, dgu_s, n_ff_exp});
+                    }
                 } else {
                     gpu_mm(*gpu, gl.t_shexp_g, n_ff_exp, n_embd, dgate, gl.shexp_gate.data(), dnorm, daq);
                     gpu_mm(*gpu, gl.t_shexp_u, n_ff_exp, n_embd, dup, gl.shexp_up.data(), dnorm, daq);
                     gpu->silu_mul({dgate, dup, dgate, n_ff_exp});
                 }
                 if (fused_down && gl.t_shexp_d == 8) {
-                    // ddown already contains the full routed sum on this path.
-                    gpu->shexp_down_add_q8_0(n_embd, n_ff_exp, ddown, gl.shexp_down.data(), dgate,
-                                             static_cast<const float *>(gpu_shexp_logit.data()));
+                    if (skip_sum) {
+                        gpu->shexp_down_add_moe_q8_0(n_embd, n_ff_exp, ddown,
+                                                     gl.shexp_down.data(), dgate,
+                                                     static_cast<const float *>(gpu_shexp_logit.data()),
+                                                     gpu_moe_scratch.data(), n_expert_used);
+                    } else {
+                        // ddown already contains the full routed sum on this path.
+                        gpu->shexp_down_add_q8_0(n_embd, n_ff_exp, ddown, gl.shexp_down.data(), dgate,
+                                                 static_cast<const float *>(gpu_shexp_logit.data()));
+                    }
                 } else {
                     gpu_mm(*gpu, gl.t_shexp_d, n_embd, n_ff_exp,
                            static_cast<float *>(gpu_shexp_out.data()), gl.shexp_down.data(), dgate, daq);
                 }
             };
             bool shexp_launched = false;
+            bool moe_skipped_weighted_sum = false;
 
             const auto te = gtick();
             if (gl.all_exp_on_gpu && placement.resolved.router == Device::Gpu &&
                 gpu->supports_device_moe()) {
+                const bool fuse_shexp_down =
+                    (gl.shexp_gu.valid() || gl.shexp_gate.valid()) && gl.t_shexp_d == 8;
                 gpu->moe_gpu_layer({
                     n_expert, n_expert_used, n_embd, n_ff_exp,
                     gl.t_ge, gl.t_ue, gl.t_de, sigmoid_gate, true,
@@ -4355,8 +4383,10 @@ struct Model::Impl {
                     gpu_moe_aq_down.data(),
                     gpu_moe_scratch.data(),
                     cfg.moe_min_weight_value(),
-                    cfg.moe_warp_rows_value()
+                    cfg.moe_warp_rows_value(),
+                    fuse_shexp_down
                 });
+                moe_skipped_weighted_sum = fuse_shexp_down;
                 gadd(t_moe_gpu, te);
             } else if (placement.resolved.experts != Device::Gpu) {
                 gpu_norm_out.download(norm_out.data(), n_embd * sizeof(float));
@@ -4515,7 +4545,7 @@ struct Model::Impl {
                 const auto ts = gtick();
                 if (gl.shexp_gu.valid() || gl.shexp_gate.valid()) {
                     if (!shexp_launched) {
-                        launch_shexp_compute(true);
+                        launch_shexp_compute(true, moe_skipped_weighted_sum);
                     } else {
                         // The deferred hybrid/CPU path must consume gpu_shexp_out;
                         // reusing dgate here races the queued gate GEMV with CPU work.
@@ -4524,7 +4554,12 @@ struct Model::Impl {
                     }
                 }
                 gqdump("q4blkf" + std::to_string(il), gpu_ffn_down, n_embd);
-                gpu->hc_combine(dhc_x, ddown, dhc_lo + hc_rank, n_embd, kata::HC_STREAMS, hc_scale);
+                const float * next_hc_norm = (il + 1 < n_layer)
+                    ? static_cast<const float *>(gpu_layers[il + 1].hc_attn_norm.data())
+                    : static_cast<const float *>(gpu_hc_out_norm.data());
+                gpu->hc_combine_rms(dhc_x, ddown, dhc_lo + hc_rank, next_hc_norm,
+                                    dhc_xn, n_embd, kata::HC_STREAMS, hc_scale, eps);
+                hc_norm_ready = true;
                 gqdump("q4hcf" + std::to_string(il), gpu_hc_x, hc_dim);
                 gadd(t_shexp, ts);
             }
@@ -4533,7 +4568,7 @@ struct Model::Impl {
         {
             const auto th = gtick();
             gpu_hc_mix(gpu_hc_out_norm, gpu_hc_out_down, gpu_t_hc_out_down,
-                       gpu_hc_out_up, gpu_t_hc_out_up, dnorm, false);
+                       gpu_hc_out_up, gpu_t_hc_out_up, dnorm, false, hc_norm_ready);
             gadd(t_hc, th);
             gqdump("q4final", gpu_norm_out, n_embd);
         }

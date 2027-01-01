@@ -546,6 +546,13 @@ public:
         hip_kernels::hc_combine(stream_, hc_x, block_out, inject, n_embd, n_streams, scale);
     }
 
+    void hc_combine_rms(float * hc_x, const float * block_out, const float * inject,
+                        const float * norm_w, float * xn, size_t n_embd,
+                        size_t n_streams, float scale, float eps) const override {
+        hip_kernels::hc_combine_rms(stream_, hc_x, block_out, inject, norm_w, xn,
+                                    n_embd, n_streams, scale, eps);
+    }
+
     void add_sigmoid_scaled(float * dst, const float * src,
                             const float * d_logit, size_t n) const override {
         hip_kernels::add_sigmoid_scaled(stream_, dst, src, d_logit, n);
@@ -578,6 +585,19 @@ public:
                              const void * w_q8_0, const float * x,
                              const float * d_logit) const override {
         hip_kernels::shexp_down_add_q8_0(stream_, rows, cols, dst, w_q8_0, x, d_logit);
+    }
+
+    void shexp_gate_up_silu_q8_0(size_t n_ff, size_t cols, float * out,
+                                 const void * w_q8_0, const float * x) const override {
+        hip_kernels::shexp_gate_up_silu_q8_0(stream_, n_ff, cols, out, w_q8_0, x);
+    }
+
+    void shexp_down_add_moe_q8_0(size_t rows, size_t cols, float * dst,
+                                 const void * w_q8_0, const float * x,
+                                 const float * d_logit, const void * moe_scratch,
+                                 size_t count) const override {
+        hip_kernels::shexp_down_add_moe_q8_0(stream_, rows, cols, dst, w_q8_0, x,
+                                             d_logit, moe_scratch, count);
     }
 
     void hc_gate_mix_batch(const float * xn, const float * gate, float * out, size_t m,

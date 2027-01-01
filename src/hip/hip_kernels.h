@@ -134,6 +134,9 @@ void hc_gate_mix(hipStream_t stream, const float * xn, const float * gate,
                  float * out, size_t n_embd, size_t n_streams, float scale);
 void hc_combine(hipStream_t stream, float * hc_x, const float * block_out,
                 const float * inject, size_t n_embd, size_t n_streams, float scale);
+void hc_combine_rms(hipStream_t stream, float * hc_x, const float * block_out,
+                    const float * inject, const float * norm_w, float * xn,
+                    size_t n_embd, size_t n_streams, float scale, float eps);
 void add_sigmoid_scaled(hipStream_t stream, float * dst, const float * src,
                         const float * d_logit, size_t n);
 void hc_down_silu_q8_0(hipStream_t stream, size_t n_down, size_t n_silu, size_t cols,
@@ -149,6 +152,11 @@ void gdn_decode_step(hipStream_t stream, const float * qkv, float * conv_hist,
                      float eps, bool sigmoid_z);
 void shexp_down_add_q8_0(hipStream_t stream, size_t rows, size_t cols, float * dst,
                          const void * w_q8_0, const float * x, const float * d_logit);
+void shexp_gate_up_silu_q8_0(hipStream_t stream, size_t n_ff, size_t cols, float * out,
+                             const void * w_q8_0, const float * x);
+void shexp_down_add_moe_q8_0(hipStream_t stream, size_t rows, size_t cols, float * dst,
+                             const void * w_q8_0, const float * x, const float * d_logit,
+                             const void * moe_scratch, size_t count);
 void hc_gate_mix_batch(hipStream_t stream, const float * xn, const float * gate,
                        float * out, size_t m, size_t n_embd, size_t n_streams, float scale);
 void hc_combine_batch(hipStream_t stream, const float * block_out, const float * inject,

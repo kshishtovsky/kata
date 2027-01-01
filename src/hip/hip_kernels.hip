@@ -2400,9 +2400,11 @@ void moe_gpu_layer(hipStream_t stream, const kata::MoeGpuLayerArgs & a) {
                                  std::to_string(a.t_de));
     }
 
-    const unsigned int sum_blocks = static_cast<unsigned int>((a.n_embd + 255) / 256);
-    hipLaunchKernelGGL(moe_weighted_sum_dev_kernel, dim3(sum_blocks), dim3(256), 0, stream,
-                       sc, a.n_expert_used, a.n_embd, a.d_out);
+    if (!a.skip_weighted_sum) {
+        const unsigned int sum_blocks = static_cast<unsigned int>((a.n_embd + 255) / 256);
+        hipLaunchKernelGGL(moe_weighted_sum_dev_kernel, dim3(sum_blocks), dim3(256), 0, stream,
+                           sc, a.n_expert_used, a.n_embd, a.d_out);
+    }
 }
 
 __global__ void quantize_q8_K_rows_kernel(const float * __restrict__ src,
@@ -10321,6 +10323,81 @@ __global__ void hc_combine_kernel(float * __restrict__ hc_x,
     hc_x[idx] += w * block_out[d];
 }
 
+__global__ void hc_combine_rms_kernel(float * __restrict__ hc_x,
+                                      const float * __restrict__ block_out,
+                                      const float * __restrict__ inject,
+                                      const float * __restrict__ norm_w,
+                                      float * __restrict__ xn,
+                                      size_t n_embd, size_t n_streams,
+                                      float scale, float eps) {
+    const size_t h = blockIdx.x;
+    if (h >= n_streams) return;
+    const size_t tid = threadIdx.x;
+    float * xr = hc_x + h * n_embd;
+    float * xnr = xn + h * n_embd;
+    const float * wr = norm_w ? norm_w + h * n_embd : nullptr;
+    const float w = 2.0f / (1.0f + expf(-inject[h] * scale));
+    const bool vec = (n_embd & 3u) == 0u;
+    const size_t n4 = n_embd >> 2;
+    float sum_sq = 0.0f;
+    if (vec) {
+        float4 * x4 = reinterpret_cast<float4 *>(xr);
+        const float4 * b4 = reinterpret_cast<const float4 *>(block_out);
+        for (size_t c = tid; c < n4; c += blockDim.x) {
+            const float4 old = x4[c];
+            const float4 b = b4[c];
+            float4 v;
+            v.x = old.x + w * b.x;
+            v.y = old.y + w * b.y;
+            v.z = old.z + w * b.z;
+            v.w = old.w + w * b.w;
+            x4[c] = v;
+            sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (size_t d = tid; d < n_embd; d += blockDim.x) {
+            const float v = xr[d] + w * block_out[d];
+            xr[d] = v;
+            sum_sq += v * v;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        sum_sq += __shfl_xor_sync(0xffffffffull, sum_sq, off, 32);
+    __shared__ float sdata[8];
+    const size_t wave = tid >> 5;
+    if ((tid & 31) == 0) sdata[wave] = sum_sq;
+    __syncthreads();
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) total += sdata[i];
+    const float inv_rms = 1.0f / sqrtf(total / static_cast<float>(n_embd) + eps);
+    if (vec) {
+        const float4 * x4 = reinterpret_cast<const float4 *>(xr);
+        float4 * xn4 = reinterpret_cast<float4 *>(xnr);
+        for (size_t c = tid; c < n4; c += blockDim.x) {
+            const float4 v = x4[c];
+            float4 r;
+            r.x = v.x * inv_rms;
+            r.y = v.y * inv_rms;
+            r.z = v.z * inv_rms;
+            r.w = v.w * inv_rms;
+            if (wr) {
+                const size_t c0 = c * 4;
+                r.x *= wr[c0];
+                r.y *= wr[c0 + 1];
+                r.z *= wr[c0 + 2];
+                r.w *= wr[c0 + 3];
+            }
+            xn4[c] = r;
+        }
+    } else {
+        for (size_t d = tid; d < n_embd; d += blockDim.x) {
+            const float v = xr[d] * inv_rms;
+            xnr[d] = wr ? (v * wr[d]) : v;
+        }
+    }
+}
+
 __global__ void add_sigmoid_scaled_kernel(float * __restrict__ dst,
                                           const float * __restrict__ src,
                                           const float * __restrict__ d_logit,
@@ -10996,6 +11073,15 @@ void hc_combine(hipStream_t stream, float * hc_x, const float * block_out,
                        dim3(256), 0, stream, hc_x, block_out, inject, n_embd, n_streams, scale);
 }
 
+void hc_combine_rms(hipStream_t stream, float * hc_x, const float * block_out,
+                    const float * inject, const float * norm_w, float * xn,
+                    size_t n_embd, size_t n_streams, float scale, float eps) {
+    if (n_embd == 0 || n_streams == 0) return;
+    hipLaunchKernelGGL(hc_combine_rms_kernel, dim3(static_cast<unsigned int>(n_streams)),
+                       dim3(256), 0, stream, hc_x, block_out, inject, norm_w, xn,
+                       n_embd, n_streams, scale, eps);
+}
+
 void add_sigmoid_scaled(hipStream_t stream, float * dst, const float * src,
                         const float * d_logit, size_t n) {
     if (n == 0) return;
@@ -11190,6 +11276,97 @@ __global__ void shexp_down_add_q8_0_kernel(size_t rows, size_t nb,
     const float g = 1.0f / (1.0f + expf(-(*d_logit)));
     if (lane == 0) dst[row0] += g * acc0;
     if (two && lane == 0) dst[row0 + 1] += g * acc1;
+}
+
+// Q8_0 shexp gate/up paired GEMV with SiLU(gate)*up epilogue. Same lane
+// mapping and reduction order as gemv_q8_0_f32_kernel; shares x loads across
+// gate and up rows and removes the silu_mul launch.
+__global__ void shexp_gate_up_silu_q8_0_kernel(size_t n_ff, size_t nb,
+                                               float * __restrict__ out,
+                                               const kata::block_q8_0 * __restrict__ w,
+                                               const float * __restrict__ x) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t j = static_cast<size_t>(blockIdx.x) * 4 + wave;
+    if (j >= n_ff) return;
+    const kata::block_q8_0 * wg = w + j * nb;
+    const kata::block_q8_0 * wu = w + (n_ff + j) * nb;
+    const int blk_off = lane >> 2;
+    const int sub = (lane & 3) * 8;
+    float g = 0.0f, u = 0.0f;
+    for (size_t b = blk_off; b < nb; b += 8) {
+        const float4 x0 = *reinterpret_cast<const float4 *>(x + b * 32 + sub);
+        const float4 x1 = *reinterpret_cast<const float4 *>(x + b * 32 + sub + 4);
+        uint32_t q00, q01;
+        __builtin_memcpy(&q00, wg[b].qs + sub, 4);
+        __builtin_memcpy(&q01, wg[b].qs + sub + 4, 4);
+        g += f16_dev(wg[b].d) * q8_dot8_x(q00, q01, x0, x1);
+        __builtin_memcpy(&q00, wu[b].qs + sub, 4);
+        __builtin_memcpy(&q01, wu[b].qs + sub + 4, 4);
+        u += f16_dev(wu[b].d) * q8_dot8_x(q00, q01, x0, x1);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        g += __shfl_xor_sync(0xffffffffull, g, off, 32);
+        u += __shfl_xor_sync(0xffffffffull, u, off, 32);
+    }
+    if (lane == 0) out[j] = (g / (1.0f + expf(-g))) * u;
+}
+
+// shexp down GEMV + routed-expert weighted sum + sigmoid(*d_logit) add:
+// replaces moe_weighted_sum_dev_kernel followed by shexp_down_add_q8_0.
+__global__ void shexp_down_add_moe_q8_0_kernel(size_t rows, size_t nb,
+                                               float * __restrict__ dst,
+                                               const kata::block_q8_0 * __restrict__ w,
+                                               const float * __restrict__ x,
+                                               const float * __restrict__ d_logit,
+                                               const MoeDeviceScratch * __restrict__ sc,
+                                               size_t count) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t row0 = static_cast<size_t>(blockIdx.x) * 8 + wave * 2;
+    if (row0 >= rows) return;
+    const bool two = row0 + 1 < rows;
+    const kata::block_q8_0 * wr0 = w + row0 * nb;
+    const kata::block_q8_0 * wr1 = wr0 + nb;
+    const int blk_off = lane >> 2;
+    const int sub = (lane & 3) * 8;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (size_t b = blk_off; b < nb; b += 8) {
+        const float4 x0 = *reinterpret_cast<const float4 *>(x + b * 32 + sub);
+        const float4 x1 = *reinterpret_cast<const float4 *>(x + b * 32 + sub + 4);
+        uint32_t q00, q01, q10, q11;
+        __builtin_memcpy(&q00, wr0[b].qs + sub, 4);
+        __builtin_memcpy(&q01, wr0[b].qs + sub + 4, 4);
+        acc0 += f16_dev(wr0[b].d) * q8_dot8_x(q00, q01, x0, x1);
+        if (two) {
+            __builtin_memcpy(&q10, wr1[b].qs + sub, 4);
+            __builtin_memcpy(&q11, wr1[b].qs + sub + 4, 4);
+            acc1 += f16_dev(wr1[b].d) * q8_dot8_x(q10, q11, x0, x1);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc0 += __shfl_xor_sync(0xffffffffull, acc0, off, 32);
+        acc1 += __shfl_xor_sync(0xffffffffull, acc1, off, 32);
+    }
+    if (lane == 0) {
+        float r0 = 0.0f, r1 = 0.0f;
+        for (size_t i = 0; i < count; ++i) {
+            const float wi = sc->weights[i];
+            if (wi != 0.0f) {
+                r0 += wi * sc->out_d[i][row0];
+                if (two) r1 += wi * sc->out_d[i][row0 + 1];
+            }
+        }
+        const float g = 1.0f / (1.0f + expf(-(*d_logit)));
+        r0 += g * acc0;
+        dst[row0] = r0;
+        if (two) {
+            r1 += g * acc1;
+            dst[row0 + 1] = r1;
+        }
+    }
 }
 
 // Prefill preserves each decode kernel's arithmetic and reduction order; only
@@ -11840,6 +12017,26 @@ void shexp_down_add_q8_0(hipStream_t stream, size_t rows, size_t cols, float * d
                        dim3(static_cast<unsigned int>((rows + 7) / 8)), dim3(128), 0, stream,
                        rows, nb, dst, static_cast<const kata::block_q8_0 *>(w_q8_0),
                        x, d_logit);
+}
+
+void shexp_gate_up_silu_q8_0(hipStream_t stream, size_t n_ff, size_t cols, float * out,
+                             const void * w_q8_0, const float * x) {
+    if (n_ff == 0 || cols == 0 || (cols % 32) != 0) return;
+    const size_t nb = cols / 32;
+    hipLaunchKernelGGL(shexp_gate_up_silu_q8_0_kernel,
+                       dim3(static_cast<unsigned int>((n_ff + 3) / 4)), dim3(128), 0, stream,
+                       n_ff, nb, out, static_cast<const kata::block_q8_0 *>(w_q8_0), x);
+}
+
+void shexp_down_add_moe_q8_0(hipStream_t stream, size_t rows, size_t cols, float * dst,
+                             const void * w_q8_0, const float * x, const float * d_logit,
+                             const void * moe_scratch, size_t count) {
+    if (rows == 0 || cols == 0 || !moe_scratch) return;
+    const size_t nb = cols / 32;
+    hipLaunchKernelGGL(shexp_down_add_moe_q8_0_kernel,
+                       dim3(static_cast<unsigned int>((rows + 7) / 8)), dim3(128), 0, stream,
+                       rows, nb, dst, static_cast<const kata::block_q8_0 *>(w_q8_0),
+                       x, d_logit, static_cast<const MoeDeviceScratch *>(moe_scratch), count);
 }
 
 void gather_conv_rows(hipStream_t stream, const float * src, float * dst, size_t m,

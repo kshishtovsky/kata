@@ -299,6 +299,7 @@ struct MoeGpuLayerArgs {
     void * d_scratch;   // at least 2048 bytes of device scratch
     float min_weight = 0.0f;
     bool warp_rows = false;
+    bool skip_weighted_sum = false;
 };
 
 struct MoePrefillRouteArgs {
@@ -497,6 +498,11 @@ public:
                              size_t n_embd, size_t n_streams, float scale) const {}
     virtual void hc_combine(float * hc_x, const float * block_out, const float * inject,
                             size_t n_embd, size_t n_streams, float scale) const {}
+    // Fused decode HC combine + RMSNorm for the next HC mix: updates hc_x,
+    // writes xn = rms_norm(hc_x) * norm_w. Kills one rms_norm launch per mix.
+    virtual void hc_combine_rms(float * hc_x, const float * block_out, const float * inject,
+                                const float * norm_w, float * xn, size_t n_embd,
+                                size_t n_streams, float scale, float eps) const {}
     virtual void add_sigmoid_scaled(float * dst, const float * src,
                                     const float * d_logit, size_t n) const {}
     // Fused decode epilogues (Qwen4 hybrid-conv / GDN / shared-expert / attn prep).
@@ -524,6 +530,15 @@ public:
     virtual void shexp_down_add_q8_0(size_t rows, size_t cols, float * dst,
                                      const void * w_q8_0, const float * x,
                                      const float * d_logit) const {}
+    // Q8_0 QMoE-style paired gate/up GEMV + SiLU(gate)*up in one launch.
+    virtual void shexp_gate_up_silu_q8_0(size_t n_ff, size_t cols, float * out,
+                                         const void * w_q8_0, const float * x) const {}
+    // Shared-expert down GEMV + routed-expert weighted sum in one launch
+    // (used when moe_gpu_layer skipped its weighted-sum launch).
+    virtual void shexp_down_add_moe_q8_0(size_t rows, size_t cols, float * dst,
+                                         const void * w_q8_0, const float * x,
+                                         const float * d_logit, const void * moe_scratch,
+                                         size_t count) const {}
     // Qwen4 prefill forms. GPU-only and non-pure like the decode epilogues:
     // parity tests in tests/test_hip_kernels.cpp catch a backend that silently does nothing.
     virtual void hc_combine_batch(const float * block_out, const float * inject,
