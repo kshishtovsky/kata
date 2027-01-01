@@ -4384,7 +4384,8 @@ struct Model::Impl {
                     gpu_moe_scratch.data(),
                     cfg.moe_min_weight_value(),
                     cfg.moe_warp_rows_value(),
-                    fuse_shexp_down
+                    fuse_shexp_down,
+                    cfg.moe_router_fuse_value()
                 });
                 moe_skipped_weighted_sum = fuse_shexp_down;
                 gadd(t_moe_gpu, te);

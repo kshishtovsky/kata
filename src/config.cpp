@@ -109,6 +109,11 @@ Config resolve_config(const Config & explicit_cfg) {
             c.moe_warp_rows = std::string(e) != "0";
         }
     }
+    if (!c.moe_router_fuse.has_value()) {
+        if (const char * e = std::getenv("KATA_MOE_ROUTER_FUSE")) {
+            c.moe_router_fuse = std::string(e) != "0";
+        }
+    }
     if (c.spec_topk == 0) {
         const size_t k = env_size("KATA_SPEC_TOPK", 1);
         c.spec_topk = k < 1 ? 1 : k;
@@ -137,6 +142,7 @@ std::string describe(const Config & c) {
     if (c.qsa_scores_legacy_value()) s += " qsa_scores=legacy";
     if (!c.gdn_eg_value()) s += " gdn_eg=off";
     if (!c.moe_warp_rows_value()) s += " moe_warp_rows=off";
+    if (!c.moe_router_fuse_value()) s += " moe_router_fuse=off";
     if (!c.qsa_pre_round_value()) s += " qsa_preround=off";
     if (c.qsa_sparse_legacy_value()) s += " qsa_sparse=legacy";
     if (c.qsa_sparse_fp16_value()) s += " qsa_sparse=fp16";

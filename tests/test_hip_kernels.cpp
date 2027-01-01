@@ -3875,3 +3875,88 @@ TEST(HipKernels, MoeDownIqDequantMatchesCpuReference) {
 
 } // namespace
 
+TEST(HipKernels, MoeRouterQuantFuseMatchesSeparate) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu || !gpu->supports_device_moe()) GTEST_SKIP() << "no GPU device-MoE backend";
+    const size_t n_exp = 66, n_embd = 256, n_ff = 256;
+    std::mt19937 rng(9090);
+    struct Slab { kata::DeviceBuffer data, ptrs; };
+    auto slab_iq2 = [&]() {
+        const size_t nb = n_embd / 256;
+        const size_t slab_bytes = n_ff * nb * sizeof(kata::block_iq2_xxs);
+        std::vector<uint8_t> bytes(n_exp * slab_bytes);
+        for (size_t i = 0; i < n_exp * n_ff * nb; ++i) {
+            kata::block_iq2_xxs b{};
+            b.d = 0x3c00;
+            for (uint16_t & q : b.qs) q = static_cast<uint16_t>(rng());
+            std::memcpy(bytes.data() + i * sizeof(b), &b, sizeof(b));
+        }
+        auto data = gpu->alloc_buffer(bytes.size());
+        data.upload(bytes.data(), bytes.size());
+        auto ptrs = gpu->alloc_buffer(n_exp * sizeof(void *));
+        uint8_t * base = static_cast<uint8_t *>(data.data());
+        std::vector<const void *> pv(n_exp);
+        for (size_t e = 0; e < n_exp; ++e) pv[e] = base + e * slab_bytes;
+        ptrs.upload(pv.data(), pv.size() * sizeof(void *));
+        return Slab{std::move(data), std::move(ptrs)};
+    };
+    auto slab_iq3 = [&]() {
+        const size_t nb = n_ff / 256;
+        const size_t slab_bytes = n_embd * nb * sizeof(kata::block_iq3_s);
+        std::vector<uint8_t> bytes(n_exp * slab_bytes);
+        for (size_t i = 0; i < n_exp * n_embd * nb; ++i) {
+            kata::block_iq3_s b{};
+            b.d = 0x3c00;
+            for (uint8_t & q : b.qs) q = static_cast<uint8_t>(rng());
+            for (uint8_t & q : b.qh) q = static_cast<uint8_t>(rng());
+            for (uint8_t & q : b.signs) q = static_cast<uint8_t>(rng());
+            std::memcpy(bytes.data() + i * sizeof(b), &b, sizeof(b));
+        }
+        auto data = gpu->alloc_buffer(bytes.size());
+        data.upload(bytes.data(), bytes.size());
+        auto ptrs = gpu->alloc_buffer(n_exp * sizeof(void *));
+        uint8_t * base = static_cast<uint8_t *>(data.data());
+        std::vector<const void *> pv(n_exp);
+        for (size_t e = 0; e < n_exp; ++e) pv[e] = base + e * slab_bytes;
+        ptrs.upload(pv.data(), pv.size() * sizeof(void *));
+        return Slab{std::move(data), std::move(ptrs)};
+    };
+    auto g_slab = slab_iq2(), u_slab = slab_iq2(), d_slab = slab_iq3();
+    std::vector<float> gate_inp(n_exp * n_embd), x(n_embd);
+    for (float & v : gate_inp) v = 0.1f * static_cast<float>((rng() % 21) - 10);
+    for (float & v : x) v = 0.25f * static_cast<float>((rng() % 9) - 4);
+    auto d_gate = gpu->alloc_buffer(gate_inp.size() * sizeof(float));
+    auto d_in = gpu->alloc_buffer(x.size() * sizeof(float));
+    d_gate.upload(gate_inp.data(), gate_inp.size() * sizeof(float));
+    d_in.upload(x.data(), x.size() * sizeof(float));
+    auto d_out0 = gpu->alloc_buffer(n_embd * sizeof(float));
+    auto d_out1 = gpu->alloc_buffer(n_embd * sizeof(float));
+    auto d_aq = gpu->alloc_buffer((n_embd / 256) * sizeof(kata::block_q8_K));
+    auto d_aq_down = gpu->alloc_buffer((n_ff / 256) * sizeof(kata::block_q8_K));
+    auto d_gu = gpu->alloc_buffer(2 * n_ff * sizeof(float));
+    auto d_down = gpu->alloc_buffer(n_embd * sizeof(float));
+    auto d_scratch = gpu->alloc_buffer(4096);
+    for (int arm = 0; arm < 2; ++arm) {
+        gpu->moe_gpu_layer({
+            n_exp, 1, n_embd, n_ff, 16, 16, 21, false, true,
+            static_cast<const float *>(d_gate.data()), nullptr,
+            static_cast<const void * const *>(g_slab.ptrs.data()),
+            static_cast<const void * const *>(u_slab.ptrs.data()),
+            static_cast<const void * const *>(d_slab.ptrs.data()),
+            static_cast<const float *>(d_in.data()),
+            static_cast<float *>(arm ? d_out1.data() : d_out0.data()),
+            d_aq.data(), static_cast<float *>(d_gu.data()),
+            static_cast<float *>(d_down.data()), d_aq_down.data(),
+            d_scratch.data(), 0.0f, true, false, arm != 0
+        });
+        gpu->synchronize();
+    }
+    std::vector<float> o0(n_embd), o1(n_embd);
+    d_out0.download(o0.data(), o0.size() * sizeof(float));
+    d_out1.download(o1.data(), o1.size() * sizeof(float));
+    for (size_t i = 0; i < o0.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(o0[i]));
+        EXPECT_NEAR(o1[i], o0[i], 1e-6f * std::max(1.0f, std::fabs(o0[i]))) << "i=" << i;
+    }
+}
+

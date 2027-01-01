@@ -99,6 +99,9 @@ struct Config {
     // (KATA_MOE_WARP_ROWS=0 is the block-per-row-wave A arm).
     std::optional<bool> moe_warp_rows;
     bool moe_warp_rows_value() const { return moe_warp_rows.value_or(true); }
+    // Decode E=256 MoE router GEMV + activation q8_K in one launch.
+    std::optional<bool> moe_router_fuse;
+    bool moe_router_fuse_value() const { return moe_router_fuse.value_or(true); }
 };
 
 // Explicit values win, then KATA_* environment variables, then the defaults.

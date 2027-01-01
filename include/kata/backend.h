@@ -300,6 +300,7 @@ struct MoeGpuLayerArgs {
     float min_weight = 0.0f;
     bool warp_rows = false;
     bool skip_weighted_sum = false;
+    bool fuse_router_quant = false;
 };
 
 struct MoePrefillRouteArgs {

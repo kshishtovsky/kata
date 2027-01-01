@@ -168,6 +168,17 @@ TEST(Config, MoeWarpRowsDefaultsOnAndEnvCanDisable) {
     EXPECT_NE(kata::describe(off).find("moe_warp_rows=off"), std::string::npos);
 }
 
+TEST(Config, MoeRouterFuseKnobDefaultsOnAndReadsEnvOnce) {
+    const kata::Config none = kata::resolve_config({});
+    EXPECT_TRUE(none.moe_router_fuse_value());
+    EXPECT_EQ(kata::describe(none).find("moe_router_fuse"), std::string::npos);
+    _putenv_s("KATA_MOE_ROUTER_FUSE", "0");
+    kata::Config off = kata::resolve_config({});
+    _putenv_s("KATA_MOE_ROUTER_FUSE", "");
+    EXPECT_FALSE(off.moe_router_fuse_value());
+    EXPECT_NE(kata::describe(off).find("moe_router_fuse=off"), std::string::npos);
+}
+
 TEST(Config, GdnEgReuseDefaultsOnAndEnvCanDisable) {
     const kata::Config none = kata::resolve_config(kata::Config());
     EXPECT_TRUE(none.gdn_eg_value());

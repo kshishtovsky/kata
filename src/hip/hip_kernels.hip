@@ -1101,6 +1101,80 @@ __global__ void moe_router_gemv_kernel(size_t n_expert, size_t n_embd,
     if (threadIdx.x == 0) sc->logits[e] = sdata[0];
 }
 
+// Fused E=256 MoE router GEMV + q8_K activation quantisation: router blocks
+// [0,n_expert) do the GEMV, quant blocks append the n_embd/256 block kernel.
+// Both branches keep the exact arithmetic/shared reductions of the two
+// replaced kernels, removing one launch per decode MoE layer.
+__global__ void moe_router_quant_e256_kernel(size_t n_expert, size_t n_embd,
+                                             const float * __restrict__ gate_inp,
+                                             const float * __restrict__ d_in,
+                                             MoeDeviceScratch * sc,
+                                             kata::block_q8_K * __restrict__ d_aq) {
+    const size_t bid = blockIdx.x;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (bid < n_expert) {
+        const float * row = gate_inp + bid * n_embd;
+        float sum = 0.0f;
+        const size_t n4 = n_embd >> 2;
+        const auto * row4 = reinterpret_cast<const float4 *>(row);
+        const auto * in4 = reinterpret_cast<const float4 *>(d_in);
+        for (size_t c = tid; c < n4; c += blockDim.x) {
+            const float4 a = row4[c];
+            const float4 b = in4[c];
+            sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+        __shared__ float sdata[256];
+        sdata[tid] = sum;
+        __syncthreads();
+        for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {
+            if (tid < static_cast<int>(s)) sdata[tid] += sdata[tid + s];
+            __syncthreads();
+        }
+        if (tid == 0) sc->logits[bid] = sdata[0];
+        return;
+    }
+    const size_t nb = n_embd / kata::QK_K;
+    const size_t bi = bid - n_expert;
+    if (bi >= nb) return;
+    const float v = d_in[bi * kata::QK_K + tid];
+    const float av = fabsf(v);
+    __shared__ float s_abs[256];
+    __shared__ float s_val[256];
+    __shared__ int s_qs[256];
+    s_abs[tid] = av;
+    s_val[tid] = v;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s && s_abs[tid + s] > s_abs[tid]) {
+            s_abs[tid] = s_abs[tid + s];
+            s_val[tid] = s_val[tid + s];
+        }
+        __syncthreads();
+    }
+    const float amax = s_abs[0];
+    const float maxv = s_val[0];
+    if (amax == 0.0f) {
+        if (tid == 0) d_aq[bi].d = 0.0f;
+        d_aq[bi].qs[tid] = 0;
+        if (tid < 16) d_aq[bi].bsums[tid] = 0;
+        return;
+    }
+    const float iscale = -127.0f / maxv;
+    int q = __float2int_rn(iscale * v);
+    if (q > 127) q = 127;
+    if (q < -128) q = -128;
+    d_aq[bi].qs[tid] = static_cast<int8_t>(q);
+    s_qs[tid] = q;
+    __syncthreads();
+    if (tid < 16) {
+        int bsum = 0;
+        const int base = tid * 16;
+        for (int k = 0; k < 16; ++k) bsum += s_qs[base + k];
+        d_aq[bi].bsums[tid] = static_cast<int16_t>(bsum);
+    }
+    if (tid == 0) d_aq[bi].d = 1.0f / iscale;
+}
+
 __global__ void moe_topk_prepare_kernel(size_t n_expert, size_t n_expert_used,
                                         size_t n_embd, size_t n_ff_exp,
                                         bool sigmoid_gate,
@@ -2228,7 +2302,10 @@ void moe_weighted_sum(hipStream_t stream, size_t count, size_t cols,
 
 void moe_gpu_layer(hipStream_t stream, const kata::MoeGpuLayerArgs & a) {
     auto * sc = static_cast<MoeDeviceScratch *>(a.d_scratch);
-    if (a.quantize_in) {
+    const bool fused_router = a.fuse_router_quant && a.quantize_in &&
+                              a.n_expert > 64 && (a.n_embd % kata::QK_K) == 0 &&
+                              a.n_embd <= 256 * kata::QK_K;
+    if (!fused_router && a.quantize_in) {
         quantize_q8_K(stream, a.d_in, a.d_aq, a.n_embd);
     }
 
@@ -2244,9 +2321,17 @@ void moe_gpu_layer(hipStream_t stream, const kata::MoeGpuLayerArgs & a) {
                            a.exp_gate_ptrs, a.exp_up_ptrs, a.exp_down_ptrs,
                            a.d_aq, a.d_gu, a.d_down, a.d_aq_down, sc, a.min_weight);
     } else {
-        hipLaunchKernelGGL(moe_router_gemv_kernel, dim3(static_cast<unsigned int>(a.n_expert)),
-                           dim3(256), 0, stream,
-                           a.n_expert, a.n_embd, a.gate_inp, a.d_in, sc);
+        if (fused_router) {
+            hipLaunchKernelGGL(moe_router_quant_e256_kernel,
+                               dim3(static_cast<unsigned int>(a.n_expert + a.n_embd / kata::QK_K)),
+                               dim3(256), 0, stream,
+                               a.n_expert, a.n_embd, a.gate_inp, a.d_in, sc,
+                               static_cast<kata::block_q8_K *>(a.d_aq));
+        } else {
+            hipLaunchKernelGGL(moe_router_gemv_kernel, dim3(static_cast<unsigned int>(a.n_expert)),
+                               dim3(256), 0, stream,
+                               a.n_expert, a.n_embd, a.gate_inp, a.d_in, sc);
+        }
         // T2.2: 32-lane register top-k replaces the 1-thread fallback (E=256).
         hipLaunchKernelGGL(moe_topk_wave32_e256_kernel, dim3(1), dim3(32), 0, stream,
                            a.n_expert, a.n_expert_used, a.n_embd, a.n_ff_exp,
