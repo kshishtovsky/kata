@@ -4,6 +4,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <cmath>
+#include <algorithm>
+#include <string>
 #include <vector>
 int main(int argc, char ** argv) {
     if (argc < 3) { std::fprintf(stderr, "usage: %s <model.gguf> <tokens.bin> [n_ctx] [max_tokens]\n", argv[0]); return 2; }
@@ -29,11 +32,48 @@ int main(int argc, char ** argv) {
         // fp32 KV baseline; individual experiments can override via env later.
         cfg.gpu_kv_dtype = kata::KvDtype::Fp32;
     }
-    kata::Model m(cfg);
-    m.load(argv[1], n_ctx + 1);
-    size_t counted = 0;
-    const double pp = m.perplexity(tok.data(), tok.size(), n_ctx, &counted);
-    std::printf("PPL %.4f over %zu tokens (n_ctx %zu, %zu of %zu used)\n",
-                pp, counted, n_ctx, tok.size(), tok.size());
-    return 0;
+    try {
+        const char * ple = std::getenv("KATA_PLE_GGUF");
+        kata::Model m(cfg);
+        m.load(argv[1], n_ctx + 1, ple ? std::string(ple) : std::string());
+        // Optional prefill path (KATA_PPL_PREFILL=<chunk>): teacher-forced NLL
+        // through prefill_logits so prefill-only kernels are exercised.
+        const char * pf = std::getenv("KATA_PPL_PREFILL");
+        if (pf && std::strtoul(pf, nullptr, 10) > 0) {
+            const size_t chunk = std::strtoul(pf, nullptr, 10);
+            const size_t nv = m.n_vocab();
+            std::vector<float> buf(chunk * nv);
+            kata::ModelState st{};
+            st.pos = 0;
+            double sum_nll = 0.0;
+            size_t cnt = 0;
+            for (size_t start = 0; start < tok.size(); start += chunk) {
+                const size_t mm = std::min(chunk, tok.size() - start);
+                m.prefill_logits(tok.data() + start, mm, st, buf.data());
+                for (size_t r = 0; r < mm; ++r) {
+                    const size_t ti = start + r + 1;
+                    if (ti >= tok.size()) break;
+                    const float * lg = buf.data() + r * nv;
+                    float mx = lg[0];
+                    for (size_t v = 1; v < nv; ++v) mx = std::max(mx, lg[v]);
+                    double se = 0.0;
+                    for (size_t v = 0; v < nv; ++v) se += std::exp(double(lg[v]) - double(mx));
+                    sum_nll += double(mx) + std::log(se) - double(lg[tok[ti]]);
+                    ++cnt;
+                }
+            }
+            const double pp = cnt ? std::exp(sum_nll / double(cnt)) : 0.0;
+            std::printf("PPL %.4f over %zu tokens (prefill chunk %zu, %zu of %zu used)\n",
+                        pp, cnt, chunk, tok.size(), tok.size());
+            return 0;
+        }
+        size_t counted = 0;
+        const double pp = m.perplexity(tok.data(), tok.size(), n_ctx, &counted);
+        std::printf("PPL %.4f over %zu tokens (n_ctx %zu, %zu of %zu used)\n",
+                    pp, counted, n_ctx, tok.size(), tok.size());
+        return 0;
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "ppl exception: %s\n", e.what());
+        return 1;
+    }
 }
