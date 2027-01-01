@@ -110,6 +110,16 @@ PlacementPlan resolve_placement(const Placement & requested,
     plan.resolved = requested;
     Placement & r = plan.resolved;
 
+    // Reject malformed bitmaps before any auto or explicit branch indexes
+    // them (short bitmaps used to cause OOB reads/writes in both paths).
+    if (!r.expert_bitmap.empty() && r.expert_bitmap.size() != profile.total_experts()) {
+        throw std::runtime_error(
+            "kata placement: expert_bitmap size (" +
+            std::to_string(r.expert_bitmap.size()) +
+            ") does not match model total experts (" +
+            std::to_string(profile.total_experts()) + ")");
+    }
+
     if (r.auto_place) {
         if (!caps.available) {
             // Auto-placement on a CPU-only machine stays cleanly on CPU.
@@ -231,6 +241,13 @@ PlacementPlan resolve_placement(const Placement & requested,
     }
     if (r.experts == Device::Gpu) {
         const size_t total_exp = profile.total_experts();
+        if (r.experts_on_gpu > total_exp) {
+            throw std::runtime_error(
+                "kata placement: experts_on_gpu (" +
+                std::to_string(r.experts_on_gpu) +
+                ") exceeds model total experts (" +
+                std::to_string(total_exp) + ")");
+        }
         if (!r.expert_bitmap.empty()) {
             plan.experts_on_gpu_count = count_bitmap_gpu(r.expert_bitmap);
         } else if (r.experts_on_gpu > 0) {

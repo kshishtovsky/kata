@@ -128,6 +128,34 @@ TEST(Placement, RejectsImpossiblePlacementsLoudly) {
     EXPECT_THROW((void)kata::resolve_placement(bad_bmp, p, gpu_with_vram(16384)), std::runtime_error);
 }
 
+TEST(Placement, MalformedExpertBitmapWithMixedSizesThrowsBeforeIndexing) {
+    // Regression: explicit placement used to index r.expert_bitmap[e] for all
+    // total_exp experts before validate_placement threw on a short bitmap,
+    // causing an intermittent OOB read (SEH 0xc0000005 in full-suite runs).
+    kata::ModelMemoryProfile p = lfm_profile(1024);
+    p.expert_bytes_by_index.assign(p.total_experts(), 0);
+    for (size_t i = 0; i < p.total_experts(); ++i)
+        p.expert_bytes_by_index[i] = 100 + (i % 7) * 10;
+    kata::Placement req;
+    req.experts = kata::Device::Gpu;
+    req.expert_bitmap = {1, 0, 1};
+    EXPECT_THROW((void)kata::resolve_placement(req, p, gpu_with_vram(16384)),
+                 std::runtime_error);
+    // auto_place also loads the heatmap/bitmap before validation; it must reject
+    // the malformed length up front too.
+    req.auto_place = true;
+    req.vram_budget_bytes = 2048ULL * 1024 * 1024;
+    EXPECT_THROW((void)kata::resolve_placement(req, p, gpu_with_vram(8192)),
+                 std::runtime_error);
+    // experts_on_gpu > total_experts used to fill past the newly allocated
+    // bitmap before validate_placement rejected it; must throw before the fill.
+    kata::Placement over;
+    over.experts = kata::Device::Gpu;
+    over.experts_on_gpu = p.total_experts() + 1;
+    EXPECT_THROW((void)kata::resolve_placement(over, p, gpu_with_vram(16384)),
+                 std::runtime_error);
+}
+
 TEST(Placement, MixedQuantLayersUseExactBytesAndWholeLayers) {
     // Qwen4 tail: blk.32..39 are 562 MiB while earlier layers are 448 MiB.
     // A 450 MiB remainder must not split one heavy layer into 204/256 experts.
