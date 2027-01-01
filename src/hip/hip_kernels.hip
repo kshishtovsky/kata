@@ -1621,6 +1621,7 @@ __device__ __forceinline__ float iq4_xs_block_dot_q8(const kata::block_iq4_xs & 
                                                      int lane) {
     const float d = f16_dev(blk.d) * ab.d;
     float acc = 0.0f;
+    constexpr const int8_t * kv = kata::kvalues_iq4nl;
     #pragma unroll
     for (int s = 0; s < 2; ++s) {
         const int ib32 = lane * 2 + s;
@@ -1629,17 +1630,29 @@ __device__ __forceinline__ float iq4_xs_block_dot_q8(const kata::block_iq4_xs & 
         const float dl = d * static_cast<float>(ls - 32);
         const uint8_t * qp = blk.qs + 16 * ib32;
         const int8_t * q8 = ab.qs + 32 * ib32;
+        uint64_t qlo, qhi;
+        __builtin_memcpy(&qlo, qp, 8);
+        __builtin_memcpy(&qhi, qp + 8, 8);
         int a0 = 0, a1 = 0;
         #pragma unroll
         for (int wi = 0; wi < 4; ++wi) {
+            const uint64_t word = (wi < 2) ? (qlo >> (8 * (wi * 4)))
+                                           : (qhi >> (8 * ((wi - 2) * 4)));
+            const uint8_t b0 = static_cast<uint8_t>(word);
+            const uint8_t b1 = static_cast<uint8_t>(word >> 8);
+            const uint8_t b2 = static_cast<uint8_t>(word >> 16);
+            const uint8_t b3 = static_cast<uint8_t>(word >> 24);
+            const unsigned int w0 =
+                static_cast<uint8_t>(kv[b0 & 0x0F]) |
+                (static_cast<unsigned int>(static_cast<uint8_t>(kv[b1 & 0x0F])) << 8) |
+                (static_cast<unsigned int>(static_cast<uint8_t>(kv[b2 & 0x0F])) << 16) |
+                (static_cast<unsigned int>(static_cast<uint8_t>(kv[b3 & 0x0F])) << 24);
+            const unsigned int w1 =
+                static_cast<uint8_t>(kv[b0 >> 4]) |
+                (static_cast<unsigned int>(static_cast<uint8_t>(kv[b1 >> 4])) << 8) |
+                (static_cast<unsigned int>(static_cast<uint8_t>(kv[b2 >> 4])) << 16) |
+                (static_cast<unsigned int>(static_cast<uint8_t>(kv[b3 >> 4])) << 24);
             const int l = wi * 4;
-            unsigned int w0 = 0, w1 = 0;
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint8_t b = qp[l + k];
-                w0 |= static_cast<unsigned int>(static_cast<uint8_t>(kata::kvalues_iq4nl[b & 0x0F])) << (8 * k);
-                w1 |= static_cast<unsigned int>(static_cast<uint8_t>(kata::kvalues_iq4nl[b >> 4])) << (8 * k);
-            }
             const int y0 = *reinterpret_cast<const int *>(q8 + l);
             const int y1 = *reinterpret_cast<const int *>(q8 + 16 + l);
             a0 = sdot4_ss_dev(static_cast<int>(w0), y0, a0);

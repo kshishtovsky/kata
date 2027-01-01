@@ -776,6 +776,35 @@ TEST(HipKernels, TypedQuantDequantAndGemvMatchCpu) {
                     << "tp=" << tp << " t=" << t << " r=" << r;
             }
         }
+        if (tp == 23) {
+            const size_t nb = cols / kata::QK_K;
+            std::vector<kata::block_q8_K> xq(nb);
+            kata::quantize_row_q8_K(xf.data(), xq.data(), cols);
+            auto dxq = gpu->alloc_buffer(nb * sizeof(kata::block_q8_K));
+            dxq.upload(xq.data(), dxq.bytes());
+            auto dout_q = gpu->alloc_buffer(rows * sizeof(float));
+            float * out_p[1] = {static_cast<float *>(dout_q.data())};
+            const void * w_p[1] = {dw.data()};
+            const void * x_p[1] = {dxq.data()};
+            gpu->gemv_iq4_xs_q8_K_ptrs({1, rows, cols, out_p, w_p, x_p});
+            gpu->synchronize();
+            std::vector<float> got_q(rows);
+            dout_q.download(got_q.data(), got_q.size() * sizeof(float));
+            std::vector<float> wrow(cols);
+            for (size_t r = 0; r < rows; ++r) {
+                kata::dequantize_row(tp, raw.data() + r * row_bytes, wrow.data(), cols);
+                double ref = 0.0;
+                for (size_t c = 0; c < cols; ++c) {
+                    const size_t bi = c / kata::QK_K;
+                    const size_t ci = c % kata::QK_K;
+                    ref += static_cast<double>(wrow[c]) *
+                           static_cast<double>(xq[bi].d * static_cast<float>(xq[bi].qs[ci]));
+                }
+                EXPECT_NEAR(got_q[r], static_cast<float>(ref),
+                            1e-3f * std::max(1.0f, std::fabs(static_cast<float>(ref))))
+                    << "iq4_xs q8 row=" << r;
+            }
+        }
     }
 }
 
