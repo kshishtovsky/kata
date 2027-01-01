@@ -8007,6 +8007,10 @@ __device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group3
         const float * w = static_cast<const float *>(blk_ptr);
         #pragma unroll
         for (int k = 0; k < 8; ++k) out[k] = w[group32 * 8 + k];
+    } else if constexpr (Type == 60) { // predequantized FP16 dense
+        const _Float16 * w = static_cast<const _Float16 *>(blk_ptr);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) out[k] = static_cast<float>(w[group32 * 8 + k]);
     } else if constexpr (Type == 8) { // Q8_0
         const auto * blk = static_cast<const kata::block_q8_0 *>(blk_ptr) + (group32 >> 2);
         const float d = f16_dev(blk->d);
@@ -9615,6 +9619,7 @@ inline int macro_block_bytes(uint32_t type) {
         case 23: return 136;
         case 29: return 56;
         case 30: return 512;
+        case 60: return 512;
         default: return 0;
     }
 }
@@ -9883,6 +9888,7 @@ bool gemm_wmma_f32_pub(hipStream_t stream, uint32_t type, size_t m, size_t rows,
         case 23: launch_gemm_wmma_f32<23>(stream, w, x, out, mi, ri, ci); return true;
         case 29: launch_gemm_wmma_f32<29>(stream, w, x, out, mi, ri, ci); return true;
         case 30: launch_gemm_wmma_f32<30>(stream, w, x, out, mi, ri, ci); return true;
+        case 60: launch_gemm_wmma_f32<60>(stream, w, x, out, mi, ri, ci); return true;
         default: return false;
     }
 #endif

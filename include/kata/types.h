@@ -162,5 +162,6 @@ static_assert(sizeof(GpuQ6KBlock) == 288, "GpuQ6KBlock must be 288 bytes");
 
 constexpr uint32_t GGML_TYPE_GPU_Q4_K = 1012;
 constexpr uint32_t GGML_TYPE_GPU_Q6_K = 1014;
+constexpr uint32_t GGML_TYPE_GPU_F16_DENSE = 60;
 
 } // namespace kata

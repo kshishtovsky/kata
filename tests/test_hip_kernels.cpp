@@ -2276,6 +2276,49 @@ TEST(HipKernels, WmmaDenseM128QuantTypesMatchDequantReference) {
     }
 }
 
+TEST(HipKernels, DenseF16TypeMatchesQ8_0Bitwise) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    std::mt19937 rng(2028);
+    std::uniform_int_distribution<int> bdist(-128, 127);
+    const size_t rows = 260, cols = 8192, m = 512;
+    const size_t nb = cols / 32;
+    std::vector<uint8_t> raw(rows * nb * sizeof(kata::block_q8_0));
+    static const float kScales[7] = {6e-8f, 1e-6f, 1e-4f, 0.002f, 0.1f, 1.0f, 16.0f};
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t b = 0; b < nb; ++b) {
+            auto * blk = reinterpret_cast<kata::block_q8_0 *>(
+                raw.data() + (r * nb + b) * sizeof(kata::block_q8_0));
+            blk->d = kata::f32_to_f16(kScales[(r + b) % 7]);
+            for (int k = 0; k < 32; ++k) blk->qs[k] = static_cast<int8_t>(bdist(rng));
+        }
+    }
+    std::vector<float> x(m * cols);
+    for (size_t i = 0; i < x.size(); ++i)
+        x[i] = 0.25f * static_cast<float>(1 + ((i * 7) % 5));
+    auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
+    auto dw8 = gpu->alloc_buffer(raw.size());
+    const size_t n = rows * cols;
+    auto dw16 = gpu->alloc_buffer(n * sizeof(uint16_t));
+    auto d8 = gpu->alloc_buffer(m * rows * sizeof(float));
+    auto d16 = gpu->alloc_buffer(m * rows * sizeof(float));
+    dx.upload(x.data(), dx.bytes());
+    dw8.upload(raw.data(), dw8.bytes());
+    gpu->dequant_to_f16(8u, dw8.data(), dw16.data(), n);
+    gpu->synchronize();
+    const kata::GemmArgs a8{m, rows, cols, static_cast<float *>(d8.data()), dw8.data(),
+                            static_cast<const void *>(dx.data()), nullptr};
+    const kata::GemmArgs a16{m, rows, cols, static_cast<float *>(d16.data()), dw16.data(),
+                             static_cast<const void *>(dx.data()), nullptr};
+    gpu->gemm_typed_f32(8u, a8);
+    gpu->gemm_typed_f32(kata::GGML_TYPE_GPU_F16_DENSE, a16);
+    gpu->synchronize();
+    std::vector<float> o8(m * rows), o16(m * rows);
+    d8.download(o8.data(), o8.size() * sizeof(float));
+    d16.download(o16.data(), o16.size() * sizeof(float));
+    EXPECT_EQ(std::memcmp(o8.data(), o16.data(), o8.size() * sizeof(float)), 0);
+}
+
 // MoE prefill WMMA gate/up and down kernels: counts <= 16, 17..32 and > 32
 // (multi-tile tok loop), a zero-count expert, partial row tiles, and routed-pair
 // token mapping. Operands are exact f16/bf16 values, so the f32 accumulator

@@ -354,6 +354,7 @@ struct Model::Impl {
         DeviceBuffer gdn_qkv, gdn_gate, ssm_conv1d, ssm_dt_bias, ssm_a, ssm_norm, ssm_alpha, ssm_beta, ssm_out;
         DeviceBuffer hc_attn_norm, hc_attn_down, hc_attn_up;
         DeviceBuffer hc_ffn_norm, hc_ffn_down, hc_ffn_up;
+        DeviceBuffer hc_attn_down_f16, hc_ffn_down_f16;
         DeviceBuffer shexp_gate_inp, shexp_gate, shexp_up, shexp_gu, shexp_down;
         DeviceBuffer gate, up, w_gu, down;
         DeviceBuffer gate_inp, exp_probs_b;
@@ -377,7 +378,7 @@ struct Model::Impl {
     uint32_t gpu_t_hc_out_down = 0, gpu_t_hc_out_up = 0;
     std::vector<GpuLayer> gpu_layers;
     DeviceBuffer gpu_tok_embd, gpu_out_norm;
-    DeviceBuffer gpu_hc_out_norm, gpu_hc_out_down, gpu_hc_out_up;
+    DeviceBuffer gpu_hc_out_norm, gpu_hc_out_down, gpu_hc_out_up, gpu_hc_out_down_f16;
     DeviceBuffer gpu_hc_x, gpu_hc_xn, gpu_hc_lo, gpu_hc_gate, gpu_hc_inj, gpu_shexp_logit, gpu_shexp_out;
     DeviceBuffer gpu_gdn_conv_hist, gpu_gdn_state, gpu_gdn_z, gpu_gdn_alpha, gpu_gdn_beta, gpu_q_gate;
     DeviceBuffer gpu_pgdn_z, gpu_pgdn_alpha, gpu_pgdn_beta, gpu_pq_gate;
@@ -635,6 +636,21 @@ struct Model::Impl {
         return upload_buf(gpu, f.data(*t), t->n_bytes);
     }
 
+    // Pre-dequantize Q8_0 HC-down rows once at load to FP16 so the dense
+    // GEMM reuses them (hipBLASLt path or WMMA fallback) without per-tile unpack.
+    // Use the GPU dequant kernel so fp16 rounding matches the generic path bitwise.
+    static DeviceBuffer upload_q8_0_as_f16(const Backend & gpu, const GgufFile & f,
+                                            const std::string & name, const DeviceBuffer & src) {
+        const GgufTensor * t = f.find(name);
+        if (!t || t->type != 8 || !src.valid()) return DeviceBuffer{};
+        const size_t n = (t->n_bytes / sizeof(kata::block_q8_0)) * 32;
+        DeviceBuffer dst = gpu.alloc_buffer(n * sizeof(uint16_t));
+        if (!dst.valid()) return dst;
+        gpu.dequant_to_f16(8, src.data(), dst.data(), n);
+        gpu.synchronize();
+        return dst;
+    }
+
     static DeviceBuffer upload_tensor_repack(const Backend & gpu, const GgufFile & f,
                                              const std::string & name, uint32_t & out_type) {
         const GgufTensor * t = f.find(name);
@@ -728,6 +744,7 @@ struct Model::Impl {
             if (is_qwen4exp) {
                 gpu_hc_out_norm = upload_tensor(*gpu, file, "output_hc_norm.weight");
                 gpu_hc_out_down = upload_tensor(*gpu, file, "output_hc_down.weight");
+                gpu_hc_out_down_f16 = upload_q8_0_as_f16(*gpu, file, "output_hc_down.weight", gpu_hc_out_down);
                 gpu_t_hc_out_down = t_hc_out_down;
                 gpu_hc_out_up = upload_tensor(*gpu, file, "output_hc_up.weight");
                 gpu_t_hc_out_up = t_hc_out_up;
@@ -782,11 +799,13 @@ struct Model::Impl {
                 if (is_qwen4exp) {
                     gl.hc_attn_norm = upload_tensor(*gpu, file, p + "hc_attn_norm.weight");
                     gl.hc_attn_down = upload_tensor(*gpu, file, p + "hc_attn_down_inject.weight");
+                    gl.hc_attn_down_f16 = upload_q8_0_as_f16(*gpu, file, p + "hc_attn_down_inject.weight", gl.hc_attn_down);
                     gl.t_hc_attn_down = L.t_hc_attn_down;
                     gl.hc_attn_up = upload_tensor(*gpu, file, p + "hc_attn_up.weight");
                     gl.t_hc_attn_up = L.t_hc_attn_up;
                     gl.hc_ffn_norm = upload_tensor(*gpu, file, p + "hc_ffn_norm.weight");
                     gl.hc_ffn_down = upload_tensor(*gpu, file, p + "hc_ffn_down_inject.weight");
+                    gl.hc_ffn_down_f16 = upload_q8_0_as_f16(*gpu, file, p + "hc_ffn_down_inject.weight", gl.hc_ffn_down);
                     gl.t_hc_ffn_down = L.t_hc_ffn_down;
                     gl.hc_ffn_up = upload_tensor(*gpu, file, p + "hc_ffn_up.weight");
                     gl.t_hc_ffn_up = L.t_hc_ffn_up;
@@ -3067,7 +3086,8 @@ struct Model::Impl {
             // the down projection land packed after the block, HC_STREAMS per
             // token, which is what hc_combine_batch expects.
             auto hc_mix_batch = [&](const DeviceBuffer & w_norm, const DeviceBuffer & w_down,
-                                    uint32_t t_down, const DeviceBuffer & w_up, uint32_t t_up,
+                                    const DeviceBuffer & w_down_f16, uint32_t t_down,
+                                    const DeviceBuffer & w_up, uint32_t t_up,
                                     float * d_out, bool want_inject) {
                 const auto thh = ptick();
                 gpu->hc_rms_norm_batch(d_hc_x, static_cast<const float *>(w_norm.data()),
@@ -3078,7 +3098,12 @@ struct Model::Impl {
                 // token (the per-token batch kernels made HC 58 ms of a 81-token
                 // prefill). Output HC is BF16, per-layer HC is Q8_0; both go
                 // through the generic typed tiled kernel.
-                gpu_gemm_f32(*gpu, t_down, m, n_down, hc_dim, d_hc_lo, w_down.data(), d_hc_xn, dw_f16);
+                if (m >= 64 && w_down_f16.valid()) {
+                    gpu_gemm_f32(*gpu, GGML_TYPE_GPU_F16_DENSE, m, n_down, hc_dim, d_hc_lo,
+                                 w_down_f16.data(), d_hc_xn, dw_f16);
+                } else {
+                    gpu_gemm_f32(*gpu, t_down, m, n_down, hc_dim, d_hc_lo, w_down.data(), d_hc_xn, dw_f16);
+                }
                 const float * up_in;
                 if (want_inject) {
                     gpu->hc_pack_silu_inject(d_hc_lo, d_hc_pack, m, n_down, hc_rank, hc_scale);
@@ -3153,8 +3178,8 @@ struct Model::Impl {
                     padd(pt_ple, tpp);
                 }
 
-                hc_mix_batch(gl.hc_attn_norm, gl.hc_attn_down, gl.t_hc_attn_down,
-                             gl.hc_attn_up, gl.t_hc_attn_up, d_norm, true);
+                hc_mix_batch(gl.hc_attn_norm, gl.hc_attn_down, gl.hc_attn_down_f16,
+                             gl.t_hc_attn_down, gl.hc_attn_up, gl.t_hc_attn_up, d_norm, true);
                 pdump("q4mixa" + std::to_string(il), gpu_pnorm, n_embd);
 
                 // (attn block follows)
@@ -3278,8 +3303,8 @@ struct Model::Impl {
                 gpu->hc_combine_batch(d_spr, hc_inject(true), d_hc_x, m, n_embd,
                                       kata::HC_STREAMS, hc_scale);
                 pdump("q4hca" + std::to_string(il), gpu_phc_x, hc_dim);
-                hc_mix_batch(gl.hc_ffn_norm, gl.hc_ffn_down, gl.t_hc_ffn_down,
-                             gl.hc_ffn_up, gl.t_hc_ffn_up, d_norm, true);
+                hc_mix_batch(gl.hc_ffn_norm, gl.hc_ffn_down, gl.hc_ffn_down_f16,
+                             gl.t_hc_ffn_down, gl.hc_ffn_up, gl.t_hc_ffn_up, d_norm, true);
                 pdump("q4mixf" + std::to_string(il), gpu_pnorm, n_embd);
 
                 // Routed experts. Layers whose whole expert set is resident go
@@ -3359,8 +3384,8 @@ struct Model::Impl {
             }
 
             // Output hyper-connection mix, then the vocabulary projection.
-            hc_mix_batch(gpu_hc_out_norm, gpu_hc_out_down, gpu_t_hc_out_down,
-                         gpu_hc_out_up, gpu_t_hc_out_up, d_spr, false);
+            hc_mix_batch(gpu_hc_out_norm, gpu_hc_out_down, gpu_hc_out_down_f16,
+                         gpu_t_hc_out_down, gpu_hc_out_up, gpu_t_hc_out_up, d_spr, false);
             pdump("q4final", gpu_pspr, n_embd);
             st.pos += m;
             if (qsa_active) qsa_next_pos = st.pos;

@@ -443,9 +443,11 @@ public:
 
     void gemm_typed_f32(uint32_t ggml_type, const GemmArgs & a) const override {
         if ((hipblaslt_ok_ || hipblas_ok_) && a.scratch && a.m >= 32) {
-            void * w_f16 = a.scratch;
-            void * x_f16 = static_cast<uint16_t *>(a.scratch) + a.rows * a.cols;
-            hip_kernels::dequant_typed_f16(stream_, ggml_type, a.w, w_f16, a.rows, a.cols);
+            const bool pre_f16 = ggml_type == kata::GGML_TYPE_GPU_F16_DENSE;
+            void * w_f16 = pre_f16 ? const_cast<void *>(a.w) : a.scratch;
+            void * x_f16 = static_cast<uint16_t *>(a.scratch) + (pre_f16 ? 0 : a.rows * a.cols);
+            if (!pre_f16)
+                hip_kernels::dequant_typed_f16(stream_, ggml_type, a.w, w_f16, a.rows, a.cols);
             hip_kernels::float_to_f16(stream_, static_cast<const float *>(a.x), x_f16, a.m * a.cols);
             if (hipblaslt_ok_ && run_hipblaslt_gemm_f16_f32(w_f16, x_f16, a.out, a.rows, a.m, a.cols)) return;
             if (hipblas_ok_ && run_hipblas_gemm_f16_f32(w_f16, x_f16, a.out, a.rows, a.m, a.cols)) return;
@@ -455,6 +457,10 @@ public:
 
     void dequant_to_f32(uint32_t ggml_type, const void * src, float * dst, size_t n) const override {
         hip_kernels::dequant_typed_f32(stream_, ggml_type, src, dst, n);
+    }
+
+    void dequant_to_f16(uint32_t ggml_type, const void * src, void * dst, size_t n) const override {
+        hip_kernels::dequant_typed_f16(stream_, ggml_type, src, dst, 1, n);
     }
 
     void split_qkv_rows(const float * qkv, float * q, float * k, float * v,
