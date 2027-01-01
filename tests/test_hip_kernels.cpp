@@ -2676,7 +2676,8 @@ TEST(HipKernels, QsaBf16ProjectionRoundsActivationToBf16) {
             << "pre-rounded proj mismatch i=" << i;
     }
 
-    // Batched prefill path (m >= 64) uses WMMA when activations are pre-rounded.
+    // Batched prefill path (m >= 64) uses the exact tiled kernel when
+    // activations are pre-rounded.
     {
         const size_t mb = 64;
         std::vector<float> xb(mb * cols);
@@ -2706,8 +2707,8 @@ TEST(HipKernels, QsaBf16ProjectionRoundsActivationToBf16) {
                 << "batched bf16 proj idx=" << i;
     }
 
-    // Compare naive per-token projection against the WMMA fast path on the
-    // real prefill batch shape (m=2048) for rows=128 and rows=512.
+    // Compare naive per-token projection against the exact tiled fast path on
+    // the real prefill batch shape (m=2048) for rows=128 and rows=512.
     for (size_t rows : {size_t(128), size_t(512)}) {
         const size_t mb = 2048;
         std::vector<uint16_t> wb(rows * cols);
@@ -2724,7 +2725,7 @@ TEST(HipKernels, QsaBf16ProjectionRoundsActivationToBf16) {
         auto dxb = gpu->alloc_buffer(xb.size() * sizeof(float));
         auto dxbr = gpu->alloc_buffer(xb.size() * sizeof(float));
         auto dnaive = gpu->alloc_buffer(mb * rows * sizeof(float));
-        auto dwmma = gpu->alloc_buffer(mb * rows * sizeof(float));
+        auto dtiled = gpu->alloc_buffer(mb * rows * sizeof(float));
         dwb.upload(wb.data(), wb.size() * sizeof(uint16_t));
         dxb.upload(xb.data(), xb.size() * sizeof(float));
         gpu->qsa_bf16_round({static_cast<const float *>(dxb.data()),
@@ -2732,17 +2733,17 @@ TEST(HipKernels, QsaBf16ProjectionRoundsActivationToBf16) {
         gpu->qsa_bf16_proj({static_cast<const float *>(dxbr.data()), dwb.data(),
                             static_cast<float *>(dnaive.data()), mb, rows, cols, false});
         gpu->qsa_bf16_proj({static_cast<const float *>(dxbr.data()), dwb.data(),
-                            static_cast<float *>(dwmma.data()), mb, rows, cols, true});
+                            static_cast<float *>(dtiled.data()), mb, rows, cols, true});
         gpu->synchronize();
-        std::vector<float> na(mb * rows), wm(mb * rows);
+        std::vector<float> na(mb * rows), tiled(mb * rows);
         dnaive.download(na.data(), na.size() * sizeof(float));
-        dwmma.download(wm.data(), wm.size() * sizeof(float));
+        dtiled.download(tiled.data(), tiled.size() * sizeof(float));
         size_t diffs = 0;
         double max_abs = 0.0;
         for (size_t i = 0; i < na.size(); ++i) {
-            if (std::memcmp(&wm[i], &na[i], sizeof(float)) != 0) {
+            if (std::memcmp(&tiled[i], &na[i], sizeof(float)) != 0) {
                 ++diffs;
-                max_abs = std::max(max_abs, std::fabs(static_cast<double>(wm[i]) - na[i]));
+                max_abs = std::max(max_abs, std::fabs(static_cast<double>(tiled[i]) - na[i]));
             }
         }
         EXPECT_EQ(diffs, 0u) << "rows=" << rows << " max_abs=" << max_abs;
