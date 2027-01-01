@@ -2416,6 +2416,46 @@ TEST(HipKernels, SharedExpertF16DenseMatchesQ8Bitwise) {
     }
 }
 
+TEST(HipKernels, MoeScatterAddFloat4MatchesScalarBitwise) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    std::mt19937 rng(2031);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    const size_t m = 17, nu = 8, cols = 2048, npairs = m * nu;
+    std::vector<float> src(npairs * cols);
+    for (float & v : src) v = fdist(rng);
+    std::vector<uint32_t> idx(m * nu);
+    std::vector<float> w(m * nu);
+    for (size_t i = 0; i < m * nu; ++i) {
+        idx[i] = (i % 5 == 3) ? 0xffffffffu : static_cast<uint32_t>(i);
+        w[i] = fdist(rng);
+    }
+    auto dsrc = gpu->alloc_buffer(src.size() * sizeof(float));
+    auto dsrc_mis = gpu->alloc_buffer(src.size() * sizeof(float) + 16);
+    auto didx = gpu->alloc_buffer(idx.size() * sizeof(uint32_t));
+    auto dw = gpu->alloc_buffer(w.size() * sizeof(float));
+    auto dvec = gpu->alloc_buffer(m * cols * sizeof(float));
+    auto dsca = gpu->alloc_buffer(m * cols * sizeof(float) + 16);
+    dsrc.upload(src.data(), dsrc.bytes());
+    didx.upload(idx.data(), didx.bytes());
+    dw.upload(w.data(), dw.bytes());
+    float * src_mis = static_cast<float *>(dsrc_mis.data()) + 1;
+    gpu->copy_d2d(src_mis, dsrc.data(), src.size() * sizeof(float));
+    float * dst_vec = static_cast<float *>(dvec.data());
+    float * dst_sca = static_cast<float *>(dsca.data()) + 1;
+    gpu->moe_scatter_add(static_cast<const float *>(dsrc.data()), dst_vec,
+                         static_cast<const uint32_t *>(didx.data()),
+                         static_cast<const float *>(dw.data()), m, nu, cols);
+    gpu->moe_scatter_add(src_mis, dst_sca,
+                         static_cast<const uint32_t *>(didx.data()),
+                         static_cast<const float *>(dw.data()), m, nu, cols);
+    gpu->synchronize();
+    std::vector<float> ov(m * cols), os(m * cols);
+    dvec.download(ov.data(), ov.size() * sizeof(float));
+    dsca.download(os.data(), os.size() * sizeof(float), sizeof(float));
+    EXPECT_EQ(std::memcmp(ov.data(), os.data(), ov.size() * sizeof(float)), 0);
+}
+
 // MoE prefill WMMA gate/up and down kernels: counts <= 16, 17..32 and > 32
 // (multi-tile tok loop), a zero-count expert, partial row tiles, and routed-pair
 // token mapping. Operands are exact f16/bf16 values, so the f32 accumulator
