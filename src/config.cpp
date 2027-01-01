@@ -155,7 +155,7 @@ std::string describe(const Config & c) {
     if (c.gdn_row_tile_value() != 16) {
         s += " gdn_tile=" + std::to_string(c.gdn_row_tile_value());
     }
-    if (!c.gdn_wmma_value()) s += " gdn_wmma=off";
+    if (c.gdn_wmma_value()) s += " gdn_wmma=on";
     if (c.moe_min_weight_value() > 0.0f) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%.6g", c.moe_min_weight_value());
