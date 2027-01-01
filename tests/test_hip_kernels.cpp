@@ -2369,6 +2369,53 @@ TEST(HipKernels, HcUpF16BatchMatchesQ8Bitwise) {
     }
 }
 
+TEST(HipKernels, SharedExpertF16DenseMatchesQ8Bitwise) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    std::mt19937 rng(2030);
+    std::uniform_int_distribution<int> bdist(-128, 127);
+    struct Shape { size_t rows, cols; };
+    const Shape shapes[] = {{1024, 2048}, {2048, 512}};
+    for (const Shape & sh : shapes) {
+        const size_t nb = sh.cols / 32;
+        std::vector<uint8_t> raw(sh.rows * nb * sizeof(kata::block_q8_0));
+        for (size_t r = 0; r < sh.rows; ++r) {
+            for (size_t b = 0; b < nb; ++b) {
+                auto * blk = reinterpret_cast<kata::block_q8_0 *>(
+                    raw.data() + (r * nb + b) * sizeof(kata::block_q8_0));
+                blk->d = kata::f32_to_f16(0.002f * static_cast<float>(1 + ((r + b) % 7)));
+                for (int k = 0; k < 32; ++k) blk->qs[k] = static_cast<int8_t>(bdist(rng));
+            }
+        }
+        auto dw8 = gpu->alloc_buffer(raw.size());
+        auto dw16 = gpu->alloc_buffer(sh.rows * sh.cols * sizeof(uint16_t));
+        dw8.upload(raw.data(), dw8.bytes());
+        gpu->dequant_to_f16(8u, dw8.data(), dw16.data(), sh.rows * sh.cols);
+        gpu->synchronize();
+        for (const size_t m : {size_t{2048}, size_t{65}}) {
+            std::vector<float> x(m * sh.cols);
+            for (size_t i = 0; i < x.size(); ++i)
+                x[i] = 0.25f * static_cast<float>(1 + ((i * 7) % 5));
+            auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
+            auto d8 = gpu->alloc_buffer(m * sh.rows * sizeof(float));
+            auto d16 = gpu->alloc_buffer(m * sh.rows * sizeof(float));
+            dx.upload(x.data(), dx.bytes());
+            const kata::GemmArgs a8{m, sh.rows, sh.cols, static_cast<float *>(d8.data()),
+                                    dw8.data(), static_cast<const void *>(dx.data()), nullptr};
+            const kata::GemmArgs a16{m, sh.rows, sh.cols, static_cast<float *>(d16.data()),
+                                     dw16.data(), static_cast<const void *>(dx.data()), nullptr};
+            gpu->gemm_typed_f32(8u, a8);
+            gpu->gemm_typed_f32(kata::GGML_TYPE_GPU_F16_DENSE, a16);
+            gpu->synchronize();
+            std::vector<float> o8(m * sh.rows), o16(m * sh.rows);
+            d8.download(o8.data(), o8.size() * sizeof(float));
+            d16.download(o16.data(), o16.size() * sizeof(float));
+            EXPECT_EQ(std::memcmp(o8.data(), o16.data(), o8.size() * sizeof(float)), 0)
+                << "rows=" << sh.rows << " cols=" << sh.cols << " m=" << m;
+        }
+    }
+}
+
 // MoE prefill WMMA gate/up and down kernels: counts <= 16, 17..32 and > 32
 // (multi-tile tok loop), a zero-count expert, partial row tiles, and routed-pair
 // token mapping. Operands are exact f16/bf16 values, so the f32 accumulator
