@@ -3245,7 +3245,7 @@ struct Model::Impl {
                     }
                     gpu->write_kv_batch({dk_cache, dv_cache, pos0, m, n_ctx, n_head_kv, head_dim,
                                          d_k, d_v, cfg.gpu_kv_dtype, dks, dvs});
-                    // QSA selects cells only once context exceeds the 2051-cell identity bound.
+                    // QSA activates sparse cells after 2051; selection width caps at 1539.
                     if (gl.has_idx && qsa_active && pos0 + m > 2051) {
                         float * d_idx_q_raw = static_cast<float *>(gpu_idx_q_raw.data());
                         float * d_idx_q = static_cast<float *>(gpu_idx_q.data());

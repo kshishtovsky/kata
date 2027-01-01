@@ -154,7 +154,7 @@ struct AttnPrefillArgs {
 
 // ---- Qwen4 QSA (full-attention indexer + sparse attention, block 4, top-k 2048) ----
 // Geometry is fixed to the shipped model: idx_n_head 4, idx_dim 128, idx_block 4,
-// idx_top_k 2048 (selection width min(n_kv, 2051)), rope partial NeoX 64 dims, base 1e7.
+// idx_top_k 1536 (selection width min(n_kv, 1539)), rope partial NeoX 64 dims, base 1e7.
 // Indexer projections are BF16 weights with BF16-rounded activations: Strata's
 // project_bf16 / bf16_gemv order (lane-strided FMA + warp reduction), not the
 // f32-activation dense GEMM path.

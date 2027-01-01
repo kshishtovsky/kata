@@ -2614,7 +2614,7 @@ void select_cells(const std::vector<float> & scores, int nq, int pos0, int strid
     ids.resize(nq);
     for (int q = 0; q < nq; ++q) {
         const int n_kv = pos0 + q + 1;
-        const int width = std::min(n_kv, 2051);
+        const int width = std::min(n_kv, 1539);
         const int n_vis = n_kv / 4;
         const int tail_count = n_kv & 3;
         std::vector<std::pair<float, int32_t>> cells;
@@ -3018,7 +3018,7 @@ TEST(HipKernels, QsaSelectTopkMatchesReferenceWithTiesAndBoundaryBlock) {
     auto run_case = [&](int nq, int pos0, int stride,
                         const std::vector<float> & scores) {
         auto dsc = gpu->alloc_buffer(scores.size() * sizeof(float));
-        const int ids_stride = 2051;
+        const int ids_stride = 1539;
         auto dids = gpu->alloc_buffer(static_cast<size_t>(nq) * ids_stride * sizeof(int32_t));
         dsc.upload(scores.data(), scores.size() * sizeof(float));
         gpu->qsa_select_topk({static_cast<const float *>(dsc.data()),
@@ -3046,7 +3046,7 @@ TEST(HipKernels, QsaSelectTopkMatchesReferenceWithTiesAndBoundaryBlock) {
         run_case(nq, pos0, stride, scores);
     }
     {
-        const int nq = 1, pos0 = 2050, stride = 600;
+        const int nq = 1, pos0 = 1530, stride = 400;
         std::vector<float> scores(static_cast<size_t>(nq) * stride, 0.0f);
         run_case(nq, pos0, stride, scores);
     }
@@ -3063,7 +3063,7 @@ TEST(HipKernels, QsaSelectTopkMatchesReferenceWithTiesAndBoundaryBlock) {
         }
         run_case(nq, pos0, stride, scores);
     }
-    // Adversarial: top 512 blocks have high IDs, the score-rank-512 boundary
+    // Adversarial: top 384 blocks have high IDs, the score-rank-384 boundary
     // block has a low ID, and ties at the boundary are broken by ascending ID.
     for (int tie_variant = 0; tie_variant < 2; ++tie_variant) {
         const int pos0 = 2399, nq = 1, stride = 600;
@@ -3180,11 +3180,11 @@ TEST(HipKernels, QsaSparseAttnMatchesCpuOverSelectedCells) {
             k_ref = k_cpu;
             v_ref = v_cpu;
         }
-        const int ids_stride = 2051;
+        const int ids_stride = 1539;
         std::vector<int32_t> ids(nq * ids_stride);
         for (size_t t = 0; t < nq; ++t) {
             const size_t n_kv = pos0 + t + 1;
-            const size_t width = std::min<size_t>(n_kv, 2051);
+            const size_t width = std::min<size_t>(n_kv, 1539);
             // Random subset of cells (includes sparse old positions and the tail).
             std::vector<int32_t> all(n_kv);
             for (size_t i = 0; i < n_kv; ++i) all[i] = static_cast<int32_t>(i);
@@ -3272,7 +3272,7 @@ TEST(HipKernels, QsaSparseAttnMatchesCpuOverSelectedCells) {
         }
         for (size_t t = 0; t < nq; ++t) {
             const size_t n_kv = pos0 + t + 1;
-            const size_t width = std::min<size_t>(n_kv, 2051);
+            const size_t width = std::min<size_t>(n_kv, 1539);
             for (size_t h = 0; h < n_heads; ++h) {
                 const size_t kvh = h / (n_heads / n_kv_heads);
                 std::vector<float> sc(width);
@@ -3337,10 +3337,10 @@ TEST(HipKernels, QsaSparseAttnWmmaInt4TailWidthsMatchLegacy) {
                          dks.data(), dvs.data()});
     const struct { size_t pos0, nq; } cases[] = {{0, 33}, {2032, 19}};
     for (const auto & cs : cases) {
-        const size_t ids_stride = 2051;
+        const size_t ids_stride = 1539;
         std::vector<int32_t> ids(cs.nq * ids_stride, 0);
         for (size_t t = 0; t < cs.nq; ++t) {
-            const size_t width = std::min<size_t>(cs.pos0 + t + 1, 2051);
+            const size_t width = std::min<size_t>(cs.pos0 + t + 1, 1539);
             for (size_t j = 0; j < width; ++j) ids[t * ids_stride + j] = static_cast<int32_t>(j);
         }
         std::vector<float> q(cs.nq * n_heads * head_dim);
@@ -3467,7 +3467,7 @@ TEST(HipKernels, QsaSparseDecodeSplitKMatchesCpu) {
         for (size_t ci = 0; ci < 2; ++ci) {
             const size_t pos = pos_cases[ci];
             const size_t total = pos + 1, n_ctx = total;
-            const size_t width = std::min<size_t>(total, 2051);
+            const size_t width = std::min<size_t>(total, 1539);
             const size_t kv_elems = n_kv_heads * n_ctx * head_dim;
             std::vector<float> k_cpu(kv_elems), v_cpu(kv_elems);
             for (float & v : k_cpu) v = dist(rng);
@@ -3528,7 +3528,7 @@ TEST(HipKernels, QsaSparseDecodeSplitKMatchesCpu) {
                             }
                         }
             }
-            const int ids_stride = 2051;
+            const int ids_stride = 1539;
             std::vector<int32_t> ids(ids_stride);
             if (width == total) {
                 for (size_t i = 0; i < width; ++i) ids[i] = static_cast<int32_t>(i);

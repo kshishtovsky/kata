@@ -6372,14 +6372,14 @@ void write_kv_batch(hipStream_t stream, const kata::WriteKvBatchArgs & a) {
 // ---------------------------------------------------------------------------
 // Qwen4 QSA: indexer keys/scores, top-k cell selection and sparse attention.
 // Geometry fixed to the shipped model: idx_n_head 4, idx_dim 128, block 4,
-// top-k 2048 (width min(n_kv, 2051)), partial NeoX rope 64 dims, base 1e7.
+// top-k 1536 cells (width min(n_kv, 1539)), partial NeoX rope 64 dims, base 1e7.
 // ---------------------------------------------------------------------------
 namespace qsa {
 constexpr int kIdxDim = 128;
 constexpr int kIdxHeads = 4;
 constexpr int kBlock = 4;
-constexpr int kTopK = 2048;
-constexpr int kWidth = kTopK + kBlock - 1;  // 2051
+constexpr int kTopK = 1536;
+constexpr int kWidth = kTopK + kBlock - 1;  // 1539
 constexpr int kRot = 64;
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -6720,8 +6720,8 @@ __device__ __forceinline__ uint32_t sort_key(float f) {
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
-// Top-k cell selection per query. Below width 2051 the selection is identity.
-// Above it, the 4-cell tail is forced selected and the top 512 blocks (+) the
+// Top-k cell selection per query. Below width 1539 the selection is identity.
+// Above it, the 3-cell tail is forced selected and the top 384 blocks (+) the
 // boundary block's first rem cells are emitted in ascending cell order.
 __global__ void select_topk_kernel(const float * __restrict__ scores,
                                    int32_t * __restrict__ ids, int nq, int pos0,
@@ -6741,7 +6741,7 @@ __global__ void select_topk_kernel(const float * __restrict__ scores,
     const int n_vis = n_kv >> 2;
     const int tail_count = n_kv & 3;
     const int rem = 3 - tail_count;
-    const int ksel = 512 + (rem > 0 ? 1 : 0);
+    const int ksel = kTopK / kBlock + (rem > 0 ? 1 : 0);
     __shared__ int hist[256];
     __shared__ int sh_eq_cnt[8], sh_eq_off[8];
     __shared__ int sh_sel_cnt[8], sh_sel_off[8];
@@ -7715,7 +7715,7 @@ void qsa_sparse_attn(hipStream_t stream, const kata::QsaAttnArgs & a) {
     if (a.nq == 0 || a.head_dim != 256 || a.n_head != a.n_kv_heads * 8) return;
     if (a.nq == 1 && a.split_scratch != nullptr && a.n_head == 16 && a.n_kv_heads == 2) {
         int width = static_cast<int>(a.pos0) + 1;
-        if (width > 2051) width = 2051;
+        if (width > qsa::kWidth) width = qsa::kWidth;
         int n_splits = (width + 63) / 64;
         if (n_splits > 32) n_splits = 32;
         if (n_splits < 1) n_splits = 1;

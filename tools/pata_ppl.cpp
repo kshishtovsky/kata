@@ -29,12 +29,25 @@ int main(int argc, char ** argv) {
         cfg.placement.experts = kata::Device::Gpu;
         cfg.placement.experts_on_gpu = 0;
         cfg.placement.router = kata::Device::Gpu;
-        // fp32 KV baseline; individual experiments can override via env later.
         cfg.gpu_kv_dtype = kata::KvDtype::Fp32;
+        if (const char * kv = std::getenv("KATA_PPL_KV")) {
+            const std::string k(kv);
+            if (k == "int4") cfg.gpu_kv_dtype = kata::KvDtype::Int4;
+            else if (k == "int8") cfg.gpu_kv_dtype = kata::KvDtype::Int8;
+            else if (k == "fp16") cfg.gpu_kv_dtype = kata::KvDtype::Fp16;
+            else if (k == "fp32") cfg.gpu_kv_dtype = kata::KvDtype::Fp32;
+        }
     }
     try {
         const char * ple = std::getenv("KATA_PLE_GGUF");
-        kata::Model m(cfg);
+        const kata::Config rcfg = kata::resolve_config(cfg);
+        const char * kvname = "fp32";
+        if (rcfg.gpu_kv_dtype == kata::KvDtype::Int4) kvname = "int4";
+        else if (rcfg.gpu_kv_dtype == kata::KvDtype::Int8) kvname = "int8";
+        else if (rcfg.gpu_kv_dtype == kata::KvDtype::Fp16) kvname = "fp16";
+        std::fprintf(stderr, "ppl: kv=%s wmma_sparse=%d\n", kvname,
+                     rcfg.qsa_sparse_wmma_int4_value() ? 1 : 0);
+        kata::Model m(rcfg);
         m.load(argv[1], n_ctx + 1, ple ? std::string(ple) : std::string());
         // Optional prefill path (KATA_PPL_PREFILL=<chunk>): teacher-forced NLL
         // through prefill_logits so prefill-only kernels are exercised.
