@@ -3089,14 +3089,18 @@ struct Model::Impl {
 
             embed_rows(tokens + off, m);
             // Hyper-connection streams start as HC copies of the embedding.
-            for (size_t t = 0; t < m; ++t)
-                for (int h = 0; h < kata::HC_STREAMS; ++h)
-                    std::memcpy(phc_x.data() + t * hc_dim + (size_t)h * n_embd,
-                                px.data() + t * n_embd, n_embd * sizeof(float));
-            gpu_phc_x.upload(phc_x.data(), m * hc_dim * sizeof(float));
             if (q4dbg) {
+                for (size_t t = 0; t < m; ++t)
+                    for (int h = 0; h < kata::HC_STREAMS; ++h)
+                        std::memcpy(phc_x.data() + t * hc_dim + (size_t)h * n_embd,
+                                    px.data() + t * n_embd, n_embd * sizeof(float));
+                gpu_phc_x.upload(phc_x.data(), m * hc_dim * sizeof(float));
                 dump("q4emb", px.data() + drow * n_embd, n_embd);
                 dump("q4hcx0", phc_x.data() + drow * hc_dim, hc_dim);
+            } else {
+                gpu_px.upload(px.data(), m * n_embd * sizeof(float));
+                gpu->hc_init_streams(static_cast<const float *>(gpu_px.data()), d_hc_x, m,
+                                     n_embd, kata::HC_STREAMS);
             }
 
             const float * hc_pending_block = nullptr;

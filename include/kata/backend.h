@@ -469,6 +469,8 @@ public:
                                            float * hc_x_inout, const float * w, float * out,
                                            size_t rows, size_t cols, size_t n_streams,
                                            float scale, float eps) const {}
+    virtual void hc_init_streams(const float * px, float * hc_x, size_t m, size_t cols,
+                                 size_t n_streams) const {}
     virtual void hc_rms_norm_batch(const float * x, const float * w, float * out, size_t rows,
                                    size_t cols, size_t n_streams, float eps) const {}
     // Copy [m][cols] out of rows wider than cols (src stride in floats). The Qwen4

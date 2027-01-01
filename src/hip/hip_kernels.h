@@ -103,6 +103,8 @@ void split_qkv_rows(hipStream_t stream, const float * qkv, float * q, float * k,
                     size_t m, size_t qw, size_t kw);
 void split_q_gate_rows(hipStream_t stream, const float * qg, float * q, float * gate,
                        size_t m, size_t n_heads, size_t head_dim);
+void hc_init_streams(hipStream_t stream, const float * px, float * hc_x, size_t m,
+                     size_t cols, size_t n_streams);
 void hc_rms_norm_batch(hipStream_t stream, const float * x, const float * w, float * out,
                        size_t rows, size_t cols, size_t n_streams, float eps);
 void hc_pack_silu_inject(hipStream_t stream, const float * src, float * dst, size_t m,

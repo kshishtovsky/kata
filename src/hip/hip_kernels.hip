@@ -11679,6 +11679,18 @@ __global__ void gather_conv_rows_kernel(const float * __restrict__ src, float * 
     dst[i] = src[tok * src_stride + c];
 }
 
+__global__ void hc_init_streams_kernel(const float * __restrict__ px,
+                                       float * __restrict__ hc_x, size_t m, size_t cols,
+                                       size_t n_streams) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= m * cols) return;
+    const size_t tok = i / cols;
+    const size_t d = i - tok * cols;
+    const float v = px[i];
+    for (size_t h = 0; h < n_streams; ++h)
+        hc_x[(tok * n_streams + h) * cols + d] = v;
+}
+
 __global__ void hc_rms_norm_batch_kernel(const float * __restrict__ x,
                                          const float * __restrict__ w,
                                          float * __restrict__ out, size_t rows, size_t cols,
@@ -12402,6 +12414,15 @@ void gather_conv_rows(hipStream_t stream, const float * src, float * dst, size_t
     const size_t total = m * conv_dim;
     hipLaunchKernelGGL(gather_conv_rows_kernel, dim3(static_cast<unsigned int>((total + 255) / 256)),
                        dim3(256), 0, stream, src, dst, m, conv_dim, src_stride);
+}
+
+void hc_init_streams(hipStream_t stream, const float * px, float * hc_x, size_t m,
+                     size_t cols, size_t n_streams) {
+    if (m == 0 || cols == 0 || n_streams == 0) return;
+    const size_t total = m * cols;
+    hipLaunchKernelGGL(hc_init_streams_kernel,
+                       dim3(static_cast<unsigned int>((total + 255) / 256)), dim3(256),
+                       0, stream, px, hc_x, m, cols, n_streams);
 }
 
 void hc_rms_norm_batch(hipStream_t stream, const float * x, const float * w, float * out,

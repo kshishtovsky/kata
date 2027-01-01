@@ -498,6 +498,11 @@ public:
                                                out, rows, cols, n_streams, scale, eps);
     }
 
+    void hc_init_streams(const float * px, float * hc_x, size_t m, size_t cols,
+                         size_t n_streams) const override {
+        hip_kernels::hc_init_streams(stream_, px, hc_x, m, cols, n_streams);
+    }
+
     void hc_rms_norm_batch(const float * x, const float * w, float * out, size_t rows,
                            size_t cols, size_t n_streams, float eps) const override {
         hip_kernels::hc_rms_norm_batch(stream_, x, w, out, rows, cols, n_streams, eps);
