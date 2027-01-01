@@ -3316,5 +3316,79 @@ TEST(HipKernels, MoeGateUpIqPairDequantMatchesLegacy) {
     EXPECT_EQ(check(kata::block_iq2_s{}, 22), 0u);
 }
 
+TEST(HipKernels, MoeDownIqDequantMatchesCpuReference) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const size_t n_exp = 1, rows = 64, cols = 512, nb = cols / 256, pairs = 8;
+    std::vector<uint32_t> counts = {pairs}, offsets = {0};
+    auto d_offs = gpu->alloc_buffer(sizeof(uint32_t));
+    auto d_cnts = gpu->alloc_buffer(sizeof(uint32_t));
+    d_offs.upload(offsets.data(), sizeof(uint32_t));
+    d_cnts.upload(counts.data(), sizeof(uint32_t));
+    std::mt19937 rng(31415);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> x(pairs * cols);
+    for (float & v : x) v = dist(rng);
+    auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
+    dx.upload(x.data(), x.size() * sizeof(float));
+    auto dout = gpu->alloc_buffer(pairs * rows * sizeof(float));
+    auto check = [&](auto tag, uint32_t wtype) {
+        using Block = decltype(tag);
+        const size_t block_bytes = sizeof(Block);
+        const size_t slab_bytes = rows * nb * block_bytes;
+        std::vector<uint8_t> bytes(slab_bytes);
+        for (size_t i = 0; i < rows * nb; ++i) {
+            Block b;
+            b.d = 0x3400;  // 0.25 in f16
+            uint8_t * raw = reinterpret_cast<uint8_t *>(&b) + 2;
+            for (size_t j = 0; j < block_bytes - 2; ++j)
+                raw[j] = static_cast<uint8_t>(rng());
+            std::memcpy(bytes.data() + i * block_bytes, &b, block_bytes);
+        }
+        auto data = gpu->alloc_buffer(bytes.size());
+        data.upload(bytes.data(), bytes.size());
+        auto ptrs = gpu->alloc_buffer(sizeof(void *));
+        const void * ptr = data.data();
+        ptrs.upload(&ptr, sizeof(void *));
+        std::vector<float> wf(rows * cols);
+        for (size_t r = 0; r < rows; ++r)
+            kata::dequantize_row(wtype, bytes.data() + r * nb * block_bytes,
+                                 wf.data() + r * cols, cols);
+        gpu->moe_prefill_gemm(
+            {wtype, n_exp, pairs, rows, cols,
+             static_cast<float *>(dout.data()),
+             static_cast<const void * const *>(ptrs.data()),
+             static_cast<const void *>(dx.data()),
+             static_cast<const uint32_t *>(d_offs.data()),
+             static_cast<const uint32_t *>(d_cnts.data()), true, false, nullptr, true});
+        gpu->synchronize();
+        std::vector<float> got(pairs * rows);
+        dout.download(got.data(), got.size() * sizeof(float));
+        double worst = 0.0;
+        for (size_t p = 0; p < pairs; ++p) {
+            for (size_t r = 0; r < rows; ++r) {
+                double ref = 0.0, l1 = 0.0;
+                for (size_t c = 0; c < cols; ++c) {
+                    const double prod =
+                        static_cast<double>(wf[r * cols + c]) * x[p * cols + c];
+                    ref += prod;
+                    l1 += std::fabs(prod);
+                }
+                const float rf = static_cast<float>(ref);
+                const float tol = 3e-3f * std::max(1.0f, static_cast<float>(l1));
+                worst = std::max(worst, static_cast<double>(std::fabs(got[p * rows + r] - rf) / tol));
+                EXPECT_NEAR(got[p * rows + r], rf, tol)
+                    << "type=" << wtype << " pair=" << p << " row=" << r;
+            }
+        }
+        return worst;
+    };
+    EXPECT_LE(check(kata::block_iq2_xxs{}, 16), 1.0);
+    EXPECT_LE(check(kata::block_iq2_xs{}, 17), 1.0);
+    EXPECT_LE(check(kata::block_iq3_xxs{}, 18), 1.0);
+    EXPECT_LE(check(kata::block_iq3_s{}, 21), 1.0);
+    EXPECT_LE(check(kata::block_iq2_s{}, 22), 1.0);
+}
+
 } // namespace
 
