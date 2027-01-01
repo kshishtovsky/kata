@@ -776,7 +776,7 @@ TEST(HipKernels, TypedQuantDequantAndGemvMatchCpu) {
                     << "tp=" << tp << " t=" << t << " r=" << r;
             }
         }
-        if (tp == 23) {
+        if (tp == 23 || tp == 16 || tp == 21) {
             const size_t nb = cols / kata::QK_K;
             std::vector<kata::block_q8_K> xq(nb);
             kata::quantize_row_q8_K(xf.data(), xq.data(), cols);
@@ -786,7 +786,8 @@ TEST(HipKernels, TypedQuantDequantAndGemvMatchCpu) {
             float * out_p[1] = {static_cast<float *>(dout_q.data())};
             const void * w_p[1] = {dw.data()};
             const void * x_p[1] = {dxq.data()};
-            gpu->gemv_iq4_xs_q8_K_ptrs({1, rows, cols, out_p, w_p, x_p});
+            if (tp == 23) gpu->gemv_iq4_xs_q8_K_ptrs({1, rows, cols, out_p, w_p, x_p});
+            else ASSERT_TRUE(gpu->gemv_typed_q8_K_ptrs(tp, {1, rows, cols, out_p, w_p, x_p})) << "tp=" << tp;
             gpu->synchronize();
             std::vector<float> got_q(rows);
             dout_q.download(got_q.data(), got_q.size() * sizeof(float));
@@ -802,7 +803,7 @@ TEST(HipKernels, TypedQuantDequantAndGemvMatchCpu) {
                 }
                 EXPECT_NEAR(got_q[r], static_cast<float>(ref),
                             1e-3f * std::max(1.0f, std::fabs(static_cast<float>(ref))))
-                    << "iq4_xs q8 row=" << r;
+                    << "typed q8 row=" << r << " tp=" << tp;
             }
         }
     }
