@@ -3175,10 +3175,11 @@ struct Model::Impl {
                         + gdn_idx * (ssm_d_conv - 1) * conv_dim;
                     float * d_state = static_cast<float *>(gpu_gdn_state.data())
                         + gdn_idx * ssm_dt_rank * ssm_d_state * ssm_d_state;
+                    float * d_gconv = d_bcx;
                     gpu->gdn_conv_silu(d_conv, d_hist,
                                        static_cast<const float *>(gl.ssm_conv1d.data()),
-                                       d_conv, m, conv_dim, ssm_d_conv - 1);
-                    gpu->gdn_delta(d_conv, d_alpha, d_beta,
+                                       d_gconv, m, conv_dim, ssm_d_conv - 1);
+                    gpu->gdn_delta(d_gconv, d_alpha, d_beta,
                                    static_cast<const float *>(gl.ssm_dt_bias.data()),
                                    static_cast<const float *>(gl.ssm_a.data()),
                                    d_gdn_z,

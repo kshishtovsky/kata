@@ -8512,6 +8512,119 @@ __global__ void gemm_typed_wmma_f32_kernel(const uint8_t * __restrict__ w, int m
     }
 }
 
+template <int Type>
+__global__ void gemm_typed_wmma_f32_m128_kernel(const uint8_t * __restrict__ w, int mb_bytes,
+                                                const float * __restrict__ x,
+                                                float * __restrict__ out,
+                                                float * __restrict__ partial,
+                                                size_t partial_stride,
+                                                int m, int rows, int nb) {
+    __shared__ __align__(16) _Float16 sa[128][72];
+    __shared__ __align__(16) _Float16 sb[64][72];
+    const int tid = static_cast<int>(threadIdx.x);   // 256 = 8 warps
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = static_cast<int>(blockIdx.x) * 64;
+    const int tok0 = static_cast<int>(blockIdx.y) * 128;
+    if (row0 >= rows || tok0 >= m) return;
+    const int r = tid >> 2;
+    const int q = tid & 3;
+    const bool valid_r = (row0 + r < rows);
+    const uint8_t * wrow = w + static_cast<size_t>(row0 + (valid_r ? r : 0)) * nb * mb_bytes;
+    const int kchunks = nb * 4;
+    const int z = static_cast<int>(blockIdx.z);
+    const int kc0 = (z * kchunks) / static_cast<int>(gridDim.z);
+    const int kc1 = ((z + 1) * kchunks) / static_cast<int>(gridDim.z);
+    const int xt = tid >> 2;
+    const int xg = tid & 3;
+    wmma_fp32x8 c00 = {0, 0, 0, 0, 0, 0, 0, 0}, c01 = c00;
+    wmma_fp32x8 c10 = c00, c11 = c00;
+    for (int kc = kc0; kc < kc1; ++kc) {
+        const int bb = kc >> 2;
+        const int hc = kc & 3;
+        if (valid_r) {
+            const uint8_t * wb = wrow + static_cast<size_t>(bb) * mb_bytes;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int gin = q * 2 + j;
+                float w8[8];
+                dequant_8_elems<Type>(wb, hc * 8 + gin, w8);
+                _Float16 * d = &sb[r][gin * 8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) d[i] = static_cast<_Float16>(w8[i]);
+            }
+        }
+        const int kstart = bb * 256 + hc * 64;
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int g = pass * 4 + xg;
+            #pragma unroll
+            for (int mr = 0; mr < 2; ++mr) {
+                const int tr = xt + mr * 64;
+                _Float16 * d = &sa[tr][g * 8];
+                if (tok0 + tr < m) {
+                    const float * src = x + static_cast<size_t>(tok0 + tr) * (nb * 256) + kstart + g * 8;
+                    const float4 a = *reinterpret_cast<const float4 *>(src);
+                    const float4 b4 = *reinterpret_cast<const float4 *>(src + 4);
+                    d[0] = static_cast<_Float16>(a.x); d[1] = static_cast<_Float16>(a.y);
+                    d[2] = static_cast<_Float16>(a.z); d[3] = static_cast<_Float16>(a.w);
+                    d[4] = static_cast<_Float16>(b4.x); d[5] = static_cast<_Float16>(b4.y);
+                    d[6] = static_cast<_Float16>(b4.z); d[7] = static_cast<_Float16>(b4.w);
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) d[i] = static_cast<_Float16>(0.0f);
+                }
+            }
+        }
+        __syncthreads();
+        const int mbase = (wave >> 1) * 32;
+        const int ntile = (wave & 1) * 32;
+        #pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const int kbase = sub * 16;
+            #pragma unroll
+            for (int mh = 0; mh < 2; ++mh) {
+                wmma_fp16x16 af, b0f, b1f;
+                const int a_row = mbase + mh * 16 + (lane & 15);
+                const int b_row0 = ntile + (lane & 15);
+                const int b_row1 = b_row0 + 16;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    af[i] = sa[a_row][kbase + i];
+                    b0f[i] = sb[b_row0][kbase + i];
+                    b1f[i] = sb[b_row1][kbase + i];
+                }
+                if (mh == 0) {
+                    c00 = wmma_f16_16x16x16(af, b0f, c00);
+                    c01 = wmma_f16_16x16x16(af, b1f, c01);
+                } else {
+                    c10 = wmma_f16_16x16x16(af, b0f, c10);
+                    c11 = wmma_f16_16x16x16(af, b1f, c11);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const int mbase = (wave >> 1) * 32;
+    const int ntile = (wave & 1) * 32;
+    const int n_out0 = row0 + ntile + (lane & 15);
+    const int n_out1 = n_out0 + 16;
+    float * dst = partial ? partial + static_cast<size_t>(z) * partial_stride : out;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int m_out0 = tok0 + mbase + 2 * i + (lane >> 4);
+        const int m_out1 = m_out0 + 16;
+        if (m_out0 < m) {
+            if (n_out0 < rows) dst[static_cast<size_t>(m_out0) * rows + n_out0] = c00[i];
+            if (n_out1 < rows) dst[static_cast<size_t>(m_out0) * rows + n_out1] = c01[i];
+        }
+        if (m_out1 < m) {
+            if (n_out0 < rows) dst[static_cast<size_t>(m_out1) * rows + n_out0] = c10[i];
+            if (n_out1 < rows) dst[static_cast<size_t>(m_out1) * rows + n_out1] = c11[i];
+        }
+    }
+}
+
 __global__ void gemm_splitk_reduce_kernel(const float * __restrict__ partial,
                                           float * __restrict__ out, size_t n, int split) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -8565,8 +8678,9 @@ __global__ void moe_prefill_gate_up_typed_kernel(
             for (int s = 0; s < 8; ++s) {
                 wmma_load_a_f32(sa, x_all, d_tok, off, tok0, cnt, cols,
                                 bb * 256 + s * 32, tid);
-                wmma_load_a_f32(sa + 32, x_all, d_tok, off, tok0 + 32, cnt, cols,
-                                bb * 256 + s * 32, tid);
+                if (tok0 + 32 < cnt)
+                    wmma_load_a_f32(sa + 32, x_all, d_tok, off, tok0 + 32, cnt, cols,
+                                    bb * 256 + s * 32, tid);
                 if (valid_r) {
                     if (pair_dequant) {
                         float wg16[16], wu16[16];
@@ -8690,8 +8804,9 @@ __global__ void moe_prefill_down_typed_kernel(
             for (int s = 0; s < 8; ++s) {
                 wmma_load_a_f32(sa, xe, nullptr, 0, tok0, cnt, cols,
                                 bb * 256 + s * 32, tid);
-                wmma_load_a_f32(sa + 32, xe, nullptr, 0, tok0 + 32, cnt, cols,
-                                bb * 256 + s * 32, tid);
+                if (tok0 + 32 < cnt)
+                    wmma_load_a_f32(sa + 32, xe, nullptr, 0, tok0 + 32, cnt, cols,
+                                    bb * 256 + s * 32, tid);
                 if (valid_r) {
                     float w0[8];
                     dequant_8_elems<Type>(wbase + static_cast<size_t>(bb) * mb_bytes,
@@ -8930,11 +9045,11 @@ static void launch_gemm_wmma_f32(hipStream_t stream, const void * w, const float
                                  float * out, int m, int rows, int cols) {
     const int nb = cols / 256;
     const int mb = macro_block_bytes(Type);
-    const int mtiles = (m + 63) / 64;
+    const bool m128 = m >= 128 && cols >= 512 && rows >= 512;
+    const int mtiles = m128 ? (m + 127) / 128 : (m + 63) / 64;
     const int ntiles = (rows + 63) / 64;
-    // Keep the pre-M64 split heuristic and K partition boundaries so the
-    // larger token tile changes throughput without changing summation order.
-    const int base_blocks = ((m + 31) / 32) * ntiles;
+    // M128 halves the output-tile count, so size split-K from actual tiles.
+    const int base_blocks = m128 ? (mtiles * ntiles) : (((m + 31) / 32) * ntiles);
     int split = 1;
     if (base_blocks < 168)
         split = std::min(8, (168 + base_blocks - 1) / base_blocks);
@@ -8957,13 +9072,23 @@ static void launch_gemm_wmma_f32(hipStream_t stream, const void * w, const float
             }
         }
         if (partial_buf) {
-            hipLaunchKernelGGL((gemm_typed_wmma_f32_kernel<Type>),
-                               dim3(static_cast<unsigned int>(ntiles),
-                                    static_cast<unsigned int>(mtiles),
-                                    static_cast<unsigned int>(split)),
-                               dim3(256), 0, stream,
-                               static_cast<const uint8_t *>(w), mb, x, out,
-                               partial_buf, static_cast<size_t>(m) * rows, m, rows, nb);
+            if (m128) {
+                hipLaunchKernelGGL((gemm_typed_wmma_f32_m128_kernel<Type>),
+                                   dim3(static_cast<unsigned int>(ntiles),
+                                        static_cast<unsigned int>(mtiles),
+                                        static_cast<unsigned int>(split)),
+                                   dim3(256), 0, stream,
+                                   static_cast<const uint8_t *>(w), mb, x, out,
+                                   partial_buf, static_cast<size_t>(m) * rows, m, rows, nb);
+            } else {
+                hipLaunchKernelGGL((gemm_typed_wmma_f32_kernel<Type>),
+                                   dim3(static_cast<unsigned int>(ntiles),
+                                        static_cast<unsigned int>(mtiles),
+                                        static_cast<unsigned int>(split)),
+                                   dim3(256), 0, stream,
+                                   static_cast<const uint8_t *>(w), mb, x, out,
+                                   partial_buf, static_cast<size_t>(m) * rows, m, rows, nb);
+            }
             const size_t n = static_cast<size_t>(m) * rows;
             hipLaunchKernelGGL(gemm_splitk_reduce_kernel,
                                dim3(static_cast<unsigned int>((n + 255) / 256)),
@@ -8971,12 +9096,21 @@ static void launch_gemm_wmma_f32(hipStream_t stream, const void * w, const float
             return;
         }
     }
-    hipLaunchKernelGGL((gemm_typed_wmma_f32_kernel<Type>),
-                       dim3(static_cast<unsigned int>(ntiles),
-                            static_cast<unsigned int>(mtiles), 1u),
-                       dim3(256), 0, stream,
-                       static_cast<const uint8_t *>(w), mb, x, out,
-                       static_cast<float *>(nullptr), static_cast<size_t>(0), m, rows, nb);
+    if (m128) {
+        hipLaunchKernelGGL((gemm_typed_wmma_f32_m128_kernel<Type>),
+                           dim3(static_cast<unsigned int>(ntiles),
+                                static_cast<unsigned int>(mtiles), 1u),
+                           dim3(256), 0, stream,
+                           static_cast<const uint8_t *>(w), mb, x, out,
+                           static_cast<float *>(nullptr), static_cast<size_t>(0), m, rows, nb);
+    } else {
+        hipLaunchKernelGGL((gemm_typed_wmma_f32_kernel<Type>),
+                           dim3(static_cast<unsigned int>(ntiles),
+                                static_cast<unsigned int>(mtiles), 1u),
+                           dim3(256), 0, stream,
+                           static_cast<const uint8_t *>(w), mb, x, out,
+                           static_cast<float *>(nullptr), static_cast<size_t>(0), m, rows, nb);
+    }
 }
 
 #ifndef KATA_WMMA_ARCH
@@ -9437,6 +9571,81 @@ __global__ void gdn_conv_silu_kernel(const float * __restrict__ qkv,
     if (d_conv > 2) conv_hist[2 * conv_dim + c] = h2;
 }
 
+template <int TILE_M>
+__global__ void gdn_conv_silu_tiled_kernel(const float * __restrict__ qkv,
+                                           float * __restrict__ conv_hist,
+                                           const float * __restrict__ conv_w,
+                                           float * __restrict__ qkv_out,
+                                           size_t m, size_t conv_dim, size_t d_conv) {
+    const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    const size_t start = static_cast<size_t>(blockIdx.y) * TILE_M;
+    if (start >= m) return;
+    const size_t end = (start + TILE_M < m) ? (start + TILE_M) : m;
+    const size_t kw = d_conv + 1;
+    const float * w = conv_w + c * kw;
+    float h0, h1, h2;
+    if (start == 0) {
+        h0 = conv_hist[c];
+        h1 = (d_conv > 1) ? conv_hist[conv_dim + c] : 0.0f;
+        h2 = (d_conv > 2) ? conv_hist[2 * conv_dim + c] : 0.0f;
+    } else if (d_conv == 3) {
+        h0 = qkv[(start - 3) * conv_dim + c];
+        h1 = qkv[(start - 2) * conv_dim + c];
+        h2 = qkv[(start - 1) * conv_dim + c];
+    } else {
+        h0 = qkv[(start - 2) * conv_dim + c];
+        h1 = qkv[(start - 1) * conv_dim + c];
+        h2 = 0.0f;
+    }
+    for (size_t tok = start; tok < end; ++tok) {
+        const float x = qkv[tok * conv_dim + c];
+        float sum = w[d_conv] * x;
+        if (d_conv == 3) {
+            sum += w[0] * h0 + w[1] * h1 + w[2] * h2;
+            h0 = h1; h1 = h2; h2 = x;
+        } else {
+            sum += w[0] * h0 + w[1] * h1;
+            h0 = h1; h1 = x;
+        }
+        qkv_out[tok * conv_dim + c] = sum / (1.0f + expf(-sum));
+    }
+}
+
+__global__ void gdn_conv_hist_update_kernel(const float * __restrict__ qkv,
+                                            float * __restrict__ conv_hist,
+                                            size_t m, size_t conv_dim, size_t d_conv) {
+    const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    if (d_conv == 3) {
+        if (m >= 3) {
+            conv_hist[c] = qkv[(m - 3) * conv_dim + c];
+            conv_hist[conv_dim + c] = qkv[(m - 2) * conv_dim + c];
+            conv_hist[2 * conv_dim + c] = qkv[(m - 1) * conv_dim + c];
+        } else if (m == 2) {
+            const float o2 = conv_hist[2 * conv_dim + c];
+            conv_hist[c] = o2;
+            conv_hist[conv_dim + c] = qkv[c];
+            conv_hist[2 * conv_dim + c] = qkv[conv_dim + c];
+        } else if (m == 1) {
+            const float o1 = conv_hist[conv_dim + c];
+            const float o2 = conv_hist[2 * conv_dim + c];
+            conv_hist[c] = o1;
+            conv_hist[conv_dim + c] = o2;
+            conv_hist[2 * conv_dim + c] = qkv[c];
+        }
+    } else {
+        if (m >= 2) {
+            conv_hist[c] = qkv[(m - 2) * conv_dim + c];
+            conv_hist[conv_dim + c] = qkv[(m - 1) * conv_dim + c];
+        } else if (m == 1) {
+            const float o1 = conv_hist[conv_dim + c];
+            conv_hist[c] = o1;
+            conv_hist[conv_dim + c] = qkv[c];
+        }
+    }
+}
+
 __global__ void gdn_l2_norm_qk_kernel(float * __restrict__ qkv_conv,
                                       size_t m, size_t conv_dim,
                                       size_t n_k_heads, size_t head_dim, float eps) {
@@ -9820,7 +10029,7 @@ __global__ void gdn_chunk_qkt_kernel(const float * __restrict__ qkv_conv,
 // Holds 32 rows of state S[j0..j0+31, 0..127] in registers across chunks; the
 // shared intra-chunk M[t,c] and W/Q/K staging are recomputed per tile, so 32
 // rows cut that duplicate work and barriers 4x vs the old 8-row tile.
-template <int RT>
+template <int RT, int CH>
 __global__ void gdn_chunk_recurrence_out32_kernel(const float * __restrict__ qkv_conv,
                                                 const float * __restrict__ u_mat,
                                                 const float * __restrict__ w_mat,
@@ -9849,31 +10058,29 @@ __global__ void gdn_chunk_recurrence_out32_kernel(const float * __restrict__ qkv
         s[r] = (tid < head_dim) ? s_head[(j0 + r) * head_dim + tid] : 0.0f;
     }
 
-    __shared__ __align__(16) float s_g[16];
-    __shared__ float s_unew[16][RT];  // u_new[t][r] for the RT value rows of this block
-    __shared__ float s_qkt[16][16];   // M[t, c] = exp(G_t - G_c) * (q_t . k_c) * q_scale (c <= t)
-    __shared__ float s_sq[16][RT];    // (S_in * q_t)[r] * exp(G_t) * q_scale
+    __shared__ float s_unew[CH][RT];  // u_new[t][r] for the RT value rows of this block
+    __shared__ float s_qkt[CH][CH];   // M[t, c] = exp(G_t - G_c) * (q_t . k_c) * q_scale (c <= t)
+    __shared__ float s_sq[CH][RT];    // (S_in * q_t)[r] * exp(G_t) * q_scale
     // Row stride 132 floats keeps the 8/4/16 shared rows on distinct bank
     // groups (stride 128 put every row on bank 0: 8-way float4 conflicts).
     __shared__ __align__(16) float s_S[RT][132];
-    __shared__ float s_eg[16];    // exp(G_t), one per chunk token
-    __shared__ float s_kd[16];    // exp(G_total - G_t)
+    __shared__ float s_eg[CH];    // exp(G_t), one per chunk token
+    __shared__ float s_kd[CH];    // exp(G_total - G_t)
     __shared__ float s_egtot;     // exp(G_total)
 
     for (size_t ci = 0; ci < n_chunks; ++ci) {
         const size_t tok0 = ci * chunk;
         const size_t cl = (tok0 + chunk <= m) ? chunk : (m - tok0);
-
-        if (tid < cl) s_g[tid] = g_cum[(vh * n_chunks + ci) * chunk + tid];
-        __syncthreads();
-        const float g_total = s_g[cl - 1];
+        const float * grow = g_cum + (vh * n_chunks + ci) * chunk;
+        const float g_total = (tid < cl) ? grow[cl - 1] : 0.0f;
         // Precompute the decays once per chunk instead of per thread per token:
         // step 4 alone used to execute 16 expf per thread per chunk.
         if (tid < cl) {
-            s_eg[tid] = expf(s_g[tid]);
-            s_kd[tid] = expf(g_total - s_g[tid]);
+            const float gs = grow[tid];
+            s_eg[tid] = expf(gs);
+            s_kd[tid] = expf(g_total - gs);
         }
-        if (tid == 0) s_egtot = expf(g_total);
+        if (tid == 0) s_egtot = expf(grow[cl - 1]);
         // Only the state tile lives in shared; W/q/k are read from global
         // (they are reused via L1) so shared use drops from ~50 KB to ~24 KB
         // and two blocks fit per CU.
@@ -9882,9 +10089,10 @@ __global__ void gdn_chunk_recurrence_out32_kernel(const float * __restrict__ qkv
             for (int r = 0; r < RT; ++r) s_S[r][tid] = s[r];
         }
         {
-            const float * qrow = qkt + (vh * n_chunks + ci) * chunk * chunk;
-            for (size_t idx = tid; idx < chunk * chunk; idx += blockDim.x)
-                s_qkt[idx / chunk][idx % chunk] = qrow[idx];
+            const float * qrow = qkt + (vh * n_chunks + ci) * CH * CH;
+            #pragma unroll
+            for (int idx = tid; idx < CH * CH; idx += 128)
+                s_qkt[idx / CH][idx % CH] = qrow[idx];
         }
         __syncthreads();
 
@@ -9898,7 +10106,8 @@ __global__ void gdn_chunk_recurrence_out32_kernel(const float * __restrict__ qkv
         const size_t lane_id = tid & 31;
         const size_t rr = warp_id * RPW + (lane_id & (RPW - 1));
         const size_t tl = lane_id >> TSHIFT;
-        for (size_t tb = 0; tb < cl; tb += TSTEP) {
+        #pragma unroll
+        for (size_t tb = 0; tb < CH; tb += TSTEP) {
             const size_t tt = tb + tl;
             if (tt >= cl) continue;
             const float4 * sp = reinterpret_cast<const float4 *>(&s_S[rr][0]);
@@ -9922,11 +10131,16 @@ __global__ void gdn_chunk_recurrence_out32_kernel(const float * __restrict__ qkv
         __syncthreads();
 
         // 3. Emit outputs: out[tok0+t, vh, j0+r] = s_sq[t][r] + sum_{c<=t} M[t, c] * u_new[c][r].
-        for (size_t idx = tid; idx < cl * RT; idx += blockDim.x) {
+        #pragma unroll
+        for (size_t idx = tid; idx < CH * RT; idx += 128) {
             const size_t t = idx / RT;
             const size_t r = idx % RT;
+            if (t >= cl) continue;
             float acc = s_sq[t][r];
-            for (size_t c = 0; c <= t; ++c) acc += s_qkt[t][c] * s_unew[c][r];
+            #pragma unroll
+            for (size_t c = 0; c < CH; ++c) {
+                if (c <= t) acc += s_qkt[t][c] * s_unew[c][r];
+            }
             out[((tok0 + t) * n_v_heads + vh) * head_dim + j0 + r] = acc;
         }
 
@@ -9934,7 +10148,9 @@ __global__ void gdn_chunk_recurrence_out32_kernel(const float * __restrict__ qkv
         const float eg_tot = s_egtot;
         #pragma unroll
         for (int r = 0; r < RT; ++r) s[r] *= eg_tot;
-        for (size_t t = 0; t < cl; ++t) {
+        #pragma unroll
+        for (size_t t = 0; t < CH; ++t) {
+            if (t >= cl) continue;
             const float kt = (tid < head_dim)
                 ? (s_kd[t] * qkv_conv[(tok0 + t) * conv_dim + key_dim + kh * head_dim + tid])
                 : 0.0f;
@@ -10126,6 +10342,15 @@ void gdn_conv_silu(hipStream_t stream, const float * qkv, float * conv_hist, con
     if (m == 0 || conv_dim == 0) return;
     const unsigned int threads = 256;
     const unsigned int blocks = static_cast<unsigned int>((conv_dim + threads - 1) / threads);
+    if (qkv != qkv_out && m > 1 && (d_conv == 2 || d_conv == 3)) {
+        constexpr size_t TILE_M = 128;
+        const unsigned int tiles = static_cast<unsigned int>((m + TILE_M - 1) / TILE_M);
+        hipLaunchKernelGGL((gdn_conv_silu_tiled_kernel<TILE_M>), dim3(blocks, tiles), dim3(threads),
+                           0, stream, qkv, conv_hist, conv_w, qkv_out, m, conv_dim, d_conv);
+        hipLaunchKernelGGL(gdn_conv_hist_update_kernel, dim3(blocks), dim3(threads), 0, stream,
+                           qkv, conv_hist, m, conv_dim, d_conv);
+        return;
+    }
     hipLaunchKernelGGL(gdn_conv_silu_kernel, dim3(blocks), dim3(threads), 0, stream,
                        qkv, conv_hist, conv_w, qkv_out, m, conv_dim, d_conv);
 }
@@ -10151,7 +10376,7 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
     // registers across chunks. Decode (m==1) and short prompts stay serial.
     // ponytail: per-call hipMalloc scratch; reuse a persistent slab if prefill
     // call count ever shows allocator overhead.
-    constexpr size_t CHUNK = 16;
+    constexpr size_t CHUNK = 8;
     const bool use_chunked = (m >= 64 && head_dim == 128);
     if (use_chunked) {
         const size_t n_chunks = (m + CHUNK - 1) / CHUNK;
@@ -10209,13 +10434,13 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
                                    m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
                                    q_scale);
                 if (tile_rows == 32) {
-                    hipLaunchKernelGGL((gdn_chunk_recurrence_out32_kernel<32>),
+                    hipLaunchKernelGGL((gdn_chunk_recurrence_out32_kernel<32, 8>),
                                        grid_chunk, dim3(128), 0, stream,
                                        qkv_conv, u_mat, w_mat, g_cum, qkt, state, out,
                                        m, n_k_heads, n_v_heads, head_dim, CHUNK, n_chunks,
                                        q_scale);
                 } else {
-                    hipLaunchKernelGGL((gdn_chunk_recurrence_out32_kernel<16>),
+                    hipLaunchKernelGGL((gdn_chunk_recurrence_out32_kernel<16, 8>),
                                        dim3(static_cast<unsigned int>(n_v_heads),
                                             static_cast<unsigned int>((head_dim + 15) / 16)),
                                        dim3(128), 0, stream,

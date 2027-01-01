@@ -923,6 +923,59 @@ TEST(HipKernels, ChunkedGdnPrefillMatchesSerialRef) {
     EXPECT_EQ(eg_diffs, 0u);
 }
 
+TEST(HipKernels, GdnConvTiledMatchesSequentialReference) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    constexpr size_t conv_dim = 300, d_conv = 3, kw = d_conv + 1;
+    std::vector<float> qkv_base(conv_dim * 300), hist_base(3 * conv_dim), w(conv_dim * kw);
+    for (size_t i = 0; i < qkv_base.size(); ++i)
+        qkv_base[i] = 0.01f * static_cast<float>(static_cast<int>(i * 7 % 37) - 18);
+    for (size_t i = 0; i < hist_base.size(); ++i)
+        hist_base[i] = 0.02f * static_cast<float>(static_cast<int>(i * 5 % 23) - 11);
+    for (size_t i = 0; i < w.size(); ++i)
+        w[i] = 0.03f * static_cast<float>(static_cast<int>(i * 11 % 19) - 9);
+    for (const size_t m : {size_t{2}, size_t{130}, size_t{257}}) {
+        std::vector<float> qkv(qkv_base.begin(), qkv_base.begin() + m * conv_dim);
+        std::vector<float> want_out(m * conv_dim), want_hist = hist_base;
+        std::vector<float> h = hist_base;
+        for (size_t tok = 0; tok < m; ++tok) {
+            for (size_t c = 0; c < conv_dim; ++c) {
+                const float x = qkv[tok * conv_dim + c];
+                const float * wc = w.data() + c * kw;
+                float sum = wc[3] * x + wc[0] * h[c] + wc[1] * h[conv_dim + c] +
+                            wc[2] * h[2 * conv_dim + c];
+                h[c] = h[conv_dim + c];
+                h[conv_dim + c] = h[2 * conv_dim + c];
+                h[2 * conv_dim + c] = x;
+                want_out[tok * conv_dim + c] = sum / (1.0f + std::exp(-sum));
+            }
+        }
+        want_hist = h;
+        auto dqkv = gpu->alloc_buffer(qkv.size() * sizeof(float));
+        auto dhist = gpu->alloc_buffer(hist_base.size() * sizeof(float));
+        auto dw = gpu->alloc_buffer(w.size() * sizeof(float));
+        auto dout = gpu->alloc_buffer(qkv.size() * sizeof(float));
+        dqkv.upload(qkv.data(), dqkv.bytes());
+        dhist.upload(hist_base.data(), dhist.bytes());
+        dw.upload(w.data(), dw.bytes());
+        gpu->gdn_conv_silu(static_cast<const float *>(dqkv.data()),
+                           static_cast<float *>(dhist.data()),
+                           static_cast<const float *>(dw.data()),
+                           static_cast<float *>(dout.data()), m, conv_dim, d_conv);
+        gpu->synchronize();
+        std::vector<float> got(dqkv.bytes() / sizeof(float));
+        std::vector<float> got_hist(dhist.bytes() / sizeof(float));
+        dout.download(got.data(), got.size() * sizeof(float));
+        dhist.download(got_hist.data(), got_hist.size() * sizeof(float));
+        for (size_t i = 0; i < want_out.size(); ++i)
+            EXPECT_NEAR(got[i], want_out[i], 1e-5f * std::max(1.0f, std::fabs(want_out[i])))
+                << "m=" << m << " out idx=" << i;
+        for (size_t i = 0; i < want_hist.size(); ++i)
+            EXPECT_NEAR(got_hist[i], want_hist[i], 1e-5f * std::max(1.0f, std::fabs(want_hist[i])))
+                << "m=" << m << " hist idx=" << i;
+    }
+}
+
 // Closes the small-rows occupancy bug in gemv_q8_0_f32: (rows+7)/8 blocks with
 // 8 waves each left 33-64 blocks on 84 CUs for hc_down 260x8192 / shexp
 // 512x2048, and the scalar qs loads were replaced by 4-byte memcpy loads +
@@ -1703,7 +1756,7 @@ TEST(HipKernels, WmmaDenseGemmSplitKMatchesDoubleReference) {
     const kata::Backend * gpu = kata::gpu_backend();
     if (!gpu) GTEST_SKIP() << "no GPU backend available";
 
-    const size_t rows = 260, cols = 512, nb = cols / 256;
+    const size_t rows = 520, cols = 512, nb = cols / 256;
     std::vector<float> wf(rows * cols);
     std::vector<uint16_t> wb(rows * cols);
     for (size_t r = 0; r < rows; ++r) {
@@ -1739,6 +1792,63 @@ TEST(HipKernels, WmmaDenseGemmSplitKMatchesDoubleReference) {
                 EXPECT_NEAR(got[t * rows + r], rf,
                             2e-4f * std::max(1.0f, std::fabs(rf)))
                     << "m=" << m << " t=" << t << " r=" << r;
+            }
+        }
+        if (::testing::Test::HasFailure()) return;
+    }
+}
+
+TEST(HipKernels, WmmaDenseM128QuantTypesMatchDequantReference) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const size_t rows = 512, cols = 512, m = 130;
+    std::mt19937 rng(2027);
+    std::uniform_int_distribution<int> bdist(0, 255);
+    std::vector<float> x(m * cols);
+    for (size_t t = 0; t < m; ++t)
+        for (size_t c = 0; c < cols; ++c)
+            x[t * cols + c] = 0.25f * static_cast<float>(1 + ((t * 7 + c) % 4));
+    auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
+    dx.upload(x.data(), dx.bytes());
+    auto dout = gpu->alloc_buffer(m * rows * sizeof(float));
+    for (const uint32_t tp : {23u, 13u, 12u, 8u}) {
+        const size_t bs = kata::ggml_type_block_size(tp);
+        const size_t ts = kata::ggml_type_size(tp);
+        const size_t nb = cols / bs;
+        const size_t row_bytes = nb * ts;
+        std::vector<uint8_t> raw(rows * row_bytes);
+        for (uint8_t & b : raw) b = static_cast<uint8_t>(bdist(rng));
+        for (size_t r = 0; r < rows; ++r) {
+            for (size_t b = 0; b < nb; ++b) {
+                uint8_t * blk = raw.data() + r * row_bytes + b * ts;
+                blk[0] = 0x00;
+                blk[1] = 0x34;
+                if (tp == 12 || tp == 13) {
+                    blk[2] = 0x00;
+                    blk[3] = 0x30;
+                }
+            }
+        }
+        auto dw = gpu->alloc_buffer(raw.size());
+        dw.upload(raw.data(), dw.bytes());
+        gpu->gemm_typed_f32(tp, {m, rows, cols, static_cast<float *>(dout.data()),
+                                 dw.data(), static_cast<const void *>(dx.data()), nullptr});
+        gpu->synchronize();
+        std::vector<float> got(m * rows);
+        dout.download(got.data(), got.size() * sizeof(float));
+        std::vector<float> w_deq(cols);
+        for (size_t r = 0; r < rows; ++r) {
+            kata::dequantize_row(tp, raw.data() + r * row_bytes, w_deq.data(), cols);
+            for (size_t t = 0; t < m; ++t) {
+                double ref = 0.0, abs_ref = 0.0;
+                for (size_t c = 0; c < cols; ++c) {
+                    const double term = static_cast<double>(w_deq[c]) * x[t * cols + c];
+                    ref += term;
+                    abs_ref += std::fabs(term);
+                }
+                const float rf = static_cast<float>(ref);
+                EXPECT_NEAR(got[t * rows + r], rf, 5e-3f * static_cast<float>(abs_ref) + 0.05f)
+                    << "tp=" << tp << " t=" << t << " r=" << r;
             }
         }
         if (::testing::Test::HasFailure()) return;
