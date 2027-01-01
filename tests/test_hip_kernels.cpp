@@ -3067,7 +3067,7 @@ TEST(HipKernels, QsaSparseAttnMatchesCpuOverSelectedCells) {
             EXPECT_LE(diff, 1e-6 * std::max(1.0, std::fabs(static_cast<double>(got_ilp[i]))))
                 << "mode=" << mode << " two-head vs one-head ILP differs at " << i;
         }
-        RecordProperty("max_two_head_ilp_diff", max_ilp_diff);
+        RecordProperty("max_two_head_ilp_diff_mode" + std::to_string(mode), max_ilp_diff);
         if (::testing::Test::HasFailure()) return;
         // The 4-cell batched softmax changes float summation order relative to
         // the legacy per-cell online loop; require close numerical agreement.
