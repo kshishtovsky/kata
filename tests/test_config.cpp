@@ -208,6 +208,16 @@ TEST(Config, QsaSparseFp16IsOptInAndDescribed) {
     EXPECT_NE(kata::describe(fp16).find("qsa_sparse=fp16"), std::string::npos);
 }
 
+TEST(Config, QsaSparseWmmaInt4IsOptInAndDescribed) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(none.qsa_sparse_wmma_int4_value());
+    EXPECT_EQ(kata::describe(none).find("wmma_int4"), std::string::npos);
+    EnvGuard g("KATA_QSA_SPARSE_WMMA", "1");
+    const kata::Config wmma = kata::resolve_config(kata::Config());
+    EXPECT_TRUE(wmma.qsa_sparse_wmma_int4_value());
+    EXPECT_NE(kata::describe(wmma).find("qsa_sparse=wmma_int4"), std::string::npos);
+}
+
 TEST(Config, QsaPreRoundDefaultsOnAndEnvCanDisable) {
     const kata::Config none = kata::resolve_config(kata::Config());
     EXPECT_TRUE(none.qsa_pre_round_value());

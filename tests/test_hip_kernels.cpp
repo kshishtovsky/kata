@@ -2817,6 +2817,26 @@ TEST(HipKernels, QsaSparseAttnMatchesCpuOverSelectedCells) {
                 << "mode=" << mode << " ILP vs legacy differs";
         }
         if (::testing::Test::HasFailure()) return;
+        std::vector<float> got_wmma;
+        if (dtype == kata::KvDtype::Int4) {
+            auto dwmma = gpu->alloc_buffer(q.size() * sizeof(float));
+            gpu->qsa_sparse_attn({static_cast<const float *>(dq.data()),
+                                  static_cast<const int32_t *>(dids.data()),
+                                  dk.data(), dv.data(), static_cast<float *>(dwmma.data()),
+                                  nq, pos0, static_cast<size_t>(ids_stride), n_ctx,
+                                  n_heads, n_kv_heads, head_dim, scale, dtype,
+                                  quantized ? dks.data() : nullptr,
+                                  quantized ? dvs.data() : nullptr, nullptr, false, false, true});
+            gpu->synchronize();
+            got_wmma.resize(q.size());
+            dwmma.download(got_wmma.data(), got_wmma.size() * sizeof(float));
+            for (size_t i = 0; i < got_wmma.size(); ++i) {
+                EXPECT_NEAR(got_wmma[i], got_legacy[i],
+                            1e-4f * std::max(1.0f, std::fabs(got_legacy[i])))
+                    << "mode=" << mode << " WMMA vs legacy differs";
+            }
+            if (::testing::Test::HasFailure()) return;
+        }
         for (size_t t = 0; t < nq; ++t) {
             const size_t n_kv = pos0 + t + 1;
             const size_t width = std::min<size_t>(n_kv, 2051);
@@ -2847,7 +2867,7 @@ TEST(HipKernels, QsaSparseAttnMatchesCpuOverSelectedCells) {
                                 ref, mode == 0 ? 5e-4f : 6e-3f)
                         << "mode=" << mode << " t=" << t << " h=" << h << " d=" << d;
                     if (mode == 3) {
-                        EXPECT_NEAR(got[(t * n_heads + h) * head_dim + d], ref,
+                        EXPECT_NEAR(got_wmma[(t * n_heads + h) * head_dim + d], ref,
                                     1e-5f * std::max(1.0f, std::fabs(ref)))
                             << "Int4 WMMA double-ref t=" << t << " h=" << h << " d=" << d;
                     }
@@ -2906,8 +2926,10 @@ TEST(HipKernels, QsaSparseAttnWmmaInt4TailWidthsMatchLegacy) {
                                      kata::KvDtype::Int4, dks.data(), dvs.data()};
         auto a = base;
         a.out = static_cast<float *>(dout.data());
+        a.wmma_int4_sparse = true;
         gpu->qsa_sparse_attn(a);
         a.out = static_cast<float *>(dleg.data());
+        a.wmma_int4_sparse = false;
         a.legacy_prefill = true;
         gpu->qsa_sparse_attn(a);
         gpu->synchronize();

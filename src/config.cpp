@@ -89,6 +89,11 @@ Config resolve_config(const Config & explicit_cfg) {
             c.qsa_sparse_fp16 = std::string(e) != "0";
         }
     }
+    if (!c.qsa_sparse_wmma_int4.has_value()) {
+        if (const char * e = std::getenv("KATA_QSA_SPARSE_WMMA")) {
+            c.qsa_sparse_wmma_int4 = std::string(e) != "0";
+        }
+    }
     if (!c.moe_pair_dequant.has_value()) {
         if (const char * e = std::getenv("KATA_MOE_PAIR_DEQUANT")) {
             c.moe_pair_dequant = std::string(e) != "0";
@@ -135,6 +140,7 @@ std::string describe(const Config & c) {
     if (!c.qsa_pre_round_value()) s += " qsa_preround=off";
     if (c.qsa_sparse_legacy_value()) s += " qsa_sparse=legacy";
     if (c.qsa_sparse_fp16_value()) s += " qsa_sparse=fp16";
+    if (c.qsa_sparse_wmma_int4_value()) s += " qsa_sparse=wmma_int4";
     if (!c.moe_pair_dequant_value()) s += " moe_pair_dequant=off";
     if (c.gdn_row_tile_value() != 16) {
         s += " gdn_tile=" + std::to_string(c.gdn_row_tile_value());

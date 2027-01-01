@@ -253,6 +253,7 @@ struct QsaAttnArgs {
     float * split_scratch = nullptr;
     bool legacy_prefill = false;
     bool fp16_qk = false;
+    bool wmma_int4_sparse = false;
 };
 
 // Batched shortconv over `m` tokens, updating `hist` [d_conv * nc] in place.

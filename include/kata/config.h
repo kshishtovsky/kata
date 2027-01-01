@@ -83,6 +83,10 @@ struct Config {
     // before fdot2); default stays FP32 until the PPL gate is run.
     std::optional<bool> qsa_sparse_fp16;
     bool qsa_sparse_fp16_value() const { return qsa_sparse_fp16.value_or(false); }
+    // Opt-in exact-int4 WMMA sparse prefill kernel (KATA_QSA_SPARSE_WMMA=1).
+    // Default stays scalar FP32 until the two-corpus PPL gate is run.
+    std::optional<bool> qsa_sparse_wmma_int4;
+    bool qsa_sparse_wmma_int4_value() const { return qsa_sparse_wmma_int4.value_or(false); }
     // Paired 16-element gate_up dequant for IQ2_XXS (KATA_MOE_PAIR_DEQUANT=0
     // is the single-block A arm).
     std::optional<bool> moe_pair_dequant;

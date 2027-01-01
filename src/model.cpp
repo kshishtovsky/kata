@@ -3270,7 +3270,8 @@ struct Model::Impl {
                                               n_ctx, n_head, n_head_kv, head_dim, scale,
                                               cfg.gpu_kv_dtype, dks, dvs, nullptr,
                                               cfg.qsa_sparse_legacy_value(),
-                                              cfg.qsa_sparse_fp16_value()});
+                                              cfg.qsa_sparse_fp16_value(),
+                                              cfg.qsa_sparse_wmma_int4_value()});
                     } else {
                         gpu->attn_prefill({d_q, dk_cache, dv_cache, pos0, m, n_ctx, n_head, n_head_kv,
                                            head_dim, scale, d_attn, cfg.gpu_kv_dtype, dks, dvs});

@@ -7382,12 +7382,22 @@ void qsa_sparse_attn(hipStream_t stream, const kata::QsaAttnArgs & a) {
                                static_cast<int>(a.n_head), static_cast<int>(a.n_kv_heads),
                                static_cast<int>(a.head_dim), a.scale);
         } else if constexpr (DT == kata::KvDtype::Int4) {
-            hipLaunchKernelGGL(qsa::sparse_attn_wmma_int4_kernel, grid, dim3(256), 0, stream,
-                               a.q, a.ids, a.k_cache, a.v_cache, a.k_scales, a.v_scales,
-                               a.out, static_cast<int>(a.nq), static_cast<int>(a.pos0),
-                               static_cast<int>(a.ids_stride), static_cast<int>(a.n_ctx),
-                               static_cast<int>(a.n_head), static_cast<int>(a.n_kv_heads),
-                               static_cast<int>(a.head_dim), a.scale);
+            if (a.wmma_int4_sparse) {
+                hipLaunchKernelGGL(qsa::sparse_attn_wmma_int4_kernel, grid, dim3(256), 0, stream,
+                                   a.q, a.ids, a.k_cache, a.v_cache, a.k_scales, a.v_scales,
+                                   a.out, static_cast<int>(a.nq), static_cast<int>(a.pos0),
+                                   static_cast<int>(a.ids_stride), static_cast<int>(a.n_ctx),
+                                   static_cast<int>(a.n_head), static_cast<int>(a.n_kv_heads),
+                                   static_cast<int>(a.head_dim), a.scale);
+            } else {
+                hipLaunchKernelGGL((qsa::sparse_attn_kernel<DT, true, false>), grid, dim3(256),
+                                   0, stream, a.q, a.ids, a.k_cache, a.v_cache, a.k_scales,
+                                   a.v_scales, a.out, static_cast<int>(a.nq),
+                                   static_cast<int>(a.pos0), static_cast<int>(a.ids_stride),
+                                   static_cast<int>(a.n_ctx), static_cast<int>(a.n_head),
+                                   static_cast<int>(a.n_kv_heads), static_cast<int>(a.head_dim),
+                                   a.scale);
+            }
         } else {
             hipLaunchKernelGGL((qsa::sparse_attn_kernel<DT, true, false>), grid, dim3(256), 0, stream,
                                a.q, a.ids, a.k_cache, a.v_cache, a.k_scales, a.v_scales,
