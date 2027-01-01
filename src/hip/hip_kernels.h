@@ -164,6 +164,9 @@ void hc_combine_batch(hipStream_t stream, const float * block_out, const float *
 void hc_down_silu_q8_0_batch(hipStream_t stream, const void * w_q8_0, const float * x,
                              float * out, size_t m, size_t n_down, size_t n_silu,
                              size_t cols, float scale);
+void hc_up_gate_mix_f16_batch(hipStream_t stream, const void * w_f16, const float * lo,
+                              const float * xn, float * out, size_t m, size_t n_embd,
+                              size_t n_streams, size_t cols, size_t lo_stride, float scale);
 void hc_up_gate_mix_q8_0_batch(hipStream_t stream, const void * w_q8_0, const float * lo,
                                const float * xn, float * out, size_t m, size_t n_embd,
                                size_t n_streams, size_t cols, size_t lo_stride, float scale);

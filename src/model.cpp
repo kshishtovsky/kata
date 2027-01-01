@@ -355,6 +355,7 @@ struct Model::Impl {
         DeviceBuffer hc_attn_norm, hc_attn_down, hc_attn_up;
         DeviceBuffer hc_ffn_norm, hc_ffn_down, hc_ffn_up;
         DeviceBuffer hc_attn_down_f16, hc_ffn_down_f16;
+        DeviceBuffer hc_attn_up_f16, hc_ffn_up_f16;
         DeviceBuffer shexp_gate_inp, shexp_gate, shexp_up, shexp_gu, shexp_down;
         DeviceBuffer gate, up, w_gu, down;
         DeviceBuffer gate_inp, exp_probs_b;
@@ -378,7 +379,8 @@ struct Model::Impl {
     uint32_t gpu_t_hc_out_down = 0, gpu_t_hc_out_up = 0;
     std::vector<GpuLayer> gpu_layers;
     DeviceBuffer gpu_tok_embd, gpu_out_norm;
-    DeviceBuffer gpu_hc_out_norm, gpu_hc_out_down, gpu_hc_out_up, gpu_hc_out_down_f16;
+    DeviceBuffer gpu_hc_out_norm, gpu_hc_out_down, gpu_hc_out_up, gpu_hc_out_down_f16,
+        gpu_hc_out_up_f16;
     DeviceBuffer gpu_hc_x, gpu_hc_xn, gpu_hc_lo, gpu_hc_gate, gpu_hc_inj, gpu_shexp_logit, gpu_shexp_out;
     DeviceBuffer gpu_gdn_conv_hist, gpu_gdn_state, gpu_gdn_z, gpu_gdn_alpha, gpu_gdn_beta, gpu_q_gate;
     DeviceBuffer gpu_pgdn_z, gpu_pgdn_alpha, gpu_pgdn_beta, gpu_pq_gate;
@@ -747,6 +749,7 @@ struct Model::Impl {
                 gpu_hc_out_down_f16 = upload_q8_0_as_f16(*gpu, file, "output_hc_down.weight", gpu_hc_out_down);
                 gpu_t_hc_out_down = t_hc_out_down;
                 gpu_hc_out_up = upload_tensor(*gpu, file, "output_hc_up.weight");
+                gpu_hc_out_up_f16 = upload_q8_0_as_f16(*gpu, file, "output_hc_up.weight", gpu_hc_out_up);
                 gpu_t_hc_out_up = t_hc_out_up;
             } else {
                 gpu_out_norm = upload_tensor(*gpu, file, file.find("output_norm.weight") ? "output_norm.weight" : "token_embd_norm.weight");
@@ -802,12 +805,14 @@ struct Model::Impl {
                     gl.hc_attn_down_f16 = upload_q8_0_as_f16(*gpu, file, p + "hc_attn_down_inject.weight", gl.hc_attn_down);
                     gl.t_hc_attn_down = L.t_hc_attn_down;
                     gl.hc_attn_up = upload_tensor(*gpu, file, p + "hc_attn_up.weight");
+                    gl.hc_attn_up_f16 = upload_q8_0_as_f16(*gpu, file, p + "hc_attn_up.weight", gl.hc_attn_up);
                     gl.t_hc_attn_up = L.t_hc_attn_up;
                     gl.hc_ffn_norm = upload_tensor(*gpu, file, p + "hc_ffn_norm.weight");
                     gl.hc_ffn_down = upload_tensor(*gpu, file, p + "hc_ffn_down_inject.weight");
                     gl.hc_ffn_down_f16 = upload_q8_0_as_f16(*gpu, file, p + "hc_ffn_down_inject.weight", gl.hc_ffn_down);
                     gl.t_hc_ffn_down = L.t_hc_ffn_down;
                     gl.hc_ffn_up = upload_tensor(*gpu, file, p + "hc_ffn_up.weight");
+                    gl.hc_ffn_up_f16 = upload_q8_0_as_f16(*gpu, file, p + "hc_ffn_up.weight", gl.hc_ffn_up);
                     gl.t_hc_ffn_up = L.t_hc_ffn_up;
                 } else {
                     gl.attn_norm = upload_tensor(*gpu, file, p + "attn_norm.weight");
@@ -3087,8 +3092,8 @@ struct Model::Impl {
             // token, which is what hc_combine_batch expects.
             auto hc_mix_batch = [&](const DeviceBuffer & w_norm, const DeviceBuffer & w_down,
                                     const DeviceBuffer & w_down_f16, uint32_t t_down,
-                                    const DeviceBuffer & w_up, uint32_t t_up,
-                                    float * d_out, bool want_inject) {
+                                    const DeviceBuffer & w_up, const DeviceBuffer & w_up_f16,
+                                    uint32_t t_up, float * d_out, bool want_inject) {
                 const auto thh = ptick();
                 gpu->hc_rms_norm_batch(d_hc_x, static_cast<const float *>(w_norm.data()),
                                        d_hc_xn, m * (size_t)kata::HC_STREAMS, n_embd,
@@ -3113,8 +3118,14 @@ struct Model::Impl {
                     up_in = d_hc_lo;
                 }
                 if (t_up == 8 && hc_rank == 256 && m >= 64 && (n_embd % 64) == 0) {
-                    gpu->hc_up_gate_mix_q8_0_batch(w_up.data(), up_in, d_hc_xn, d_out, m, n_embd,
-                                                   kata::HC_STREAMS, hc_rank, hc_rank, hc_scale);
+                    if (w_up_f16.valid())
+                        gpu->hc_up_gate_mix_f16_batch(w_up_f16.data(), up_in, d_hc_xn, d_out, m,
+                                                      n_embd, kata::HC_STREAMS, hc_rank,
+                                                      hc_rank, hc_scale);
+                    else
+                        gpu->hc_up_gate_mix_q8_0_batch(w_up.data(), up_in, d_hc_xn, d_out, m,
+                                                       n_embd, kata::HC_STREAMS, hc_rank,
+                                                       hc_rank, hc_scale);
                 } else {
                     gpu_gemm_f32(*gpu, t_up, m, hc_dim, hc_rank, d_gate, w_up.data(), up_in, dw_f16);
                     gpu->hc_gate_mix_batch(d_hc_xn, d_gate, d_out, m, n_embd,
@@ -3179,7 +3190,8 @@ struct Model::Impl {
                 }
 
                 hc_mix_batch(gl.hc_attn_norm, gl.hc_attn_down, gl.hc_attn_down_f16,
-                             gl.t_hc_attn_down, gl.hc_attn_up, gl.t_hc_attn_up, d_norm, true);
+                             gl.t_hc_attn_down, gl.hc_attn_up, gl.hc_attn_up_f16,
+                             gl.t_hc_attn_up, d_norm, true);
                 pdump("q4mixa" + std::to_string(il), gpu_pnorm, n_embd);
 
                 // (attn block follows)
@@ -3304,7 +3316,8 @@ struct Model::Impl {
                                       kata::HC_STREAMS, hc_scale);
                 pdump("q4hca" + std::to_string(il), gpu_phc_x, hc_dim);
                 hc_mix_batch(gl.hc_ffn_norm, gl.hc_ffn_down, gl.hc_ffn_down_f16,
-                             gl.t_hc_ffn_down, gl.hc_ffn_up, gl.t_hc_ffn_up, d_norm, true);
+                             gl.t_hc_ffn_down, gl.hc_ffn_up, gl.hc_ffn_up_f16,
+                             gl.t_hc_ffn_up, d_norm, true);
                 pdump("q4mixf" + std::to_string(il), gpu_pnorm, n_embd);
 
                 // Routed experts. Layers whose whole expert set is resident go
@@ -3385,7 +3398,8 @@ struct Model::Impl {
 
             // Output hyper-connection mix, then the vocabulary projection.
             hc_mix_batch(gpu_hc_out_norm, gpu_hc_out_down, gpu_hc_out_down_f16,
-                         gpu_t_hc_out_down, gpu_hc_out_up, gpu_t_hc_out_up, d_spr, false);
+                         gpu_t_hc_out_down, gpu_hc_out_up, gpu_hc_out_up_f16,
+                         gpu_t_hc_out_up, d_spr, false);
             pdump("q4final", gpu_pspr, n_embd);
             st.pos += m;
             if (qsa_active) qsa_next_pos = st.pos;

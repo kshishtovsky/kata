@@ -624,6 +624,13 @@ public:
                                              cols, scale);
     }
 
+    void hc_up_gate_mix_f16_batch(const void * w_f16, const float * lo, const float * xn,
+                                  float * out, size_t m, size_t n_embd, size_t n_streams,
+                                  size_t cols, size_t lo_stride, float scale) const override {
+        hip_kernels::hc_up_gate_mix_f16_batch(stream_, w_f16, lo, xn, out, m, n_embd,
+                                              n_streams, cols, lo_stride, scale);
+    }
+
     void hc_up_gate_mix_q8_0_batch(const void * w_q8_0, const float * lo, const float * xn,
                                    float * out, size_t m, size_t n_embd, size_t n_streams,
                                    size_t cols, size_t lo_stride, float scale) const override {
