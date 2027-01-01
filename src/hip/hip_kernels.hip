@@ -9338,7 +9338,6 @@ __global__ void moe_prefill_gate_up_typed_kernel(
         const uint32_t * __restrict__ d_tok,
         const uint32_t * __restrict__ d_offsets,
         const uint32_t * __restrict__ d_counts, int skip_empty_tokens, int pair_dequant) {
-    (void)pair_dequant;
     // 256 threads, 64-row x 64-token tile, K=64 per barrier/image: same
     // layout family as dense M128 WMMA, half the fragments/thread.
     __shared__ _Float16 sa[64][72];
@@ -9388,15 +9387,30 @@ __global__ void moe_prefill_gate_up_typed_kernel(
                 }
             }
             if (valid_r) {
-                float wg16[16], wu16[16];
-                dequant_16_elems<Type>(wg + static_cast<size_t>(bb) * mb_bytes,
-                                       kc * 8 + q * 2, wg16);
-                dequant_16_elems<Type>(wu + static_cast<size_t>(bb) * mb_bytes,
-                                       kc * 8 + q * 2, wu16);
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    sbg[r][q * 16 + i] = static_cast<_Float16>(wg16[i]);
-                    sbu[r][q * 16 + i] = static_cast<_Float16>(wu16[i]);
+                const uint8_t * wgb = wg + static_cast<size_t>(bb) * mb_bytes;
+                const uint8_t * wub = wu + static_cast<size_t>(bb) * mb_bytes;
+                if (pair_dequant) {
+                    float wg16[16], wu16[16];
+                    dequant_16_elems<Type>(wgb, kc * 8 + q * 2, wg16);
+                    dequant_16_elems<Type>(wub, kc * 8 + q * 2, wu16);
+                    #pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        sbg[r][q * 16 + i] = static_cast<_Float16>(wg16[i]);
+                        sbu[r][q * 16 + i] = static_cast<_Float16>(wu16[i]);
+                    }
+                } else {
+                    float wg0[8], wg1[8], wu0[8], wu1[8];
+                    dequant_8_elems<Type>(wgb, kc * 8 + q * 2, wg0);
+                    dequant_8_elems<Type>(wgb, kc * 8 + q * 2 + 1, wg1);
+                    dequant_8_elems<Type>(wub, kc * 8 + q * 2, wu0);
+                    dequant_8_elems<Type>(wub, kc * 8 + q * 2 + 1, wu1);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        sbg[r][q * 16 + i] = static_cast<_Float16>(wg0[i]);
+                        sbg[r][q * 16 + 8 + i] = static_cast<_Float16>(wg1[i]);
+                        sbu[r][q * 16 + i] = static_cast<_Float16>(wu0[i]);
+                        sbu[r][q * 16 + 8 + i] = static_cast<_Float16>(wu1[i]);
+                    }
                 }
             }
             __syncthreads();
