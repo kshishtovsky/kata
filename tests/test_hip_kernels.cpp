@@ -2842,9 +2842,15 @@ TEST(HipKernels, QsaSparseAttnMatchesCpuOverSelectedCells) {
                         const double w = std::exp(static_cast<double>(sc[j] - mx)) / denom;
                         acc += w * v_ref[(kvh * n_ctx + static_cast<size_t>(cell)) * head_dim + d];
                     }
+                    const float ref = static_cast<float>(acc);
                     EXPECT_NEAR(got[(t * n_heads + h) * head_dim + d],
-                                static_cast<float>(acc), mode == 0 ? 5e-4f : 6e-3f)
+                                ref, mode == 0 ? 5e-4f : 6e-3f)
                         << "mode=" << mode << " t=" << t << " h=" << h << " d=" << d;
+                    if (mode == 3) {
+                        EXPECT_NEAR(got[(t * n_heads + h) * head_dim + d], ref,
+                                    1e-5f * std::max(1.0f, std::fabs(ref)))
+                            << "Int4 WMMA double-ref t=" << t << " h=" << h << " d=" << d;
+                    }
                     if (::testing::Test::HasFailure()) return;
                 }
             }
