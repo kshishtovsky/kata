@@ -1,0 +1,81 @@
+diff --git a/src/hip/hip_kernels.hip b/src/hip/hip_kernels.hip
+index 70b28e2..43b1022 100644
+--- a/src/hip/hip_kernels.hip
++++ b/src/hip/hip_kernels.hip
+@@ -8284,6 +8306,15 @@ __device__ __forceinline__ void dequant_16_elems(const void * blk_ptr, int group
+     }
+ }
+ 
++// Non-temporal packed weight loads for IQ2_XXS/IQ3_S decode, adapted from
++// Strata-rdna3 via Carnelian (MIT): 2-byte aligned may_alias types.
++#if defined(__HIPCC__)
++using kata_nt_u8 = uint8_t __attribute__((aligned(1), may_alias));
++using kata_nt_u16 = uint16_t __attribute__((aligned(2), may_alias));
++using kata_nt_u32 = uint32_t __attribute__((aligned(2), may_alias));
++using kata_nt_u64 = uint64_t __attribute__((aligned(2), may_alias));
++#endif
++
+ template <int Type>
+ __device__ __forceinline__ bool iq_dot8_q8(const void * blk_ptr, int group32,
+                                            const int8_t * xq, float & out) {
+@@ -8295,10 +8326,20 @@ __device__ __forceinline__ bool iq_dot8_q8(const void * blk_ptr, int group32,
+             const auto & blk = *static_cast<const kata::block_iq2_xxs *>(blk_ptr);
+             const int ib32 = group32 >> 2;
+             const int l = group32 & 3;
+-            const uint16_t * qp = blk.qs + 4 * ib32;
+-            const uint32_t aux0 = static_cast<uint32_t>(qp[0]) | (static_cast<uint32_t>(qp[1]) << 16);
+-            const uint32_t aux1 = static_cast<uint32_t>(qp[2]) | (static_cast<uint32_t>(qp[3]) << 16);
+-            db = f16_dev(blk.d) * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
++#if defined(__HIPCC__)
++            const uint64_t q64 = __builtin_nontemporal_load(
++                reinterpret_cast<const kata_nt_u64 *>(blk.qs + 4 * ib32));
++            const uint16_t dh = __builtin_nontemporal_load(reinterpret_cast<const kata_nt_u16 *>(&blk.d));
++#else
++            const uint64_t q64 = static_cast<uint64_t>(blk.qs[4 * ib32]) |
++                (static_cast<uint64_t>(blk.qs[4 * ib32 + 1]) << 16) |
++                (static_cast<uint64_t>(blk.qs[4 * ib32 + 2]) << 32) |
++                (static_cast<uint64_t>(blk.qs[4 * ib32 + 3]) << 48);
++            const uint16_t dh = blk.d;
++#endif
++            const uint32_t aux0 = static_cast<uint32_t>(q64);
++            const uint32_t aux1 = static_cast<uint32_t>(q64 >> 32);
++            db = f16_dev(dh) * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
+             grid = kata::iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
+             signs = kata::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+         } else if constexpr (Type == 17) {
+@@ -8336,14 +8377,30 @@ __device__ __forceinline__ bool iq_dot8_q8(const void * blk_ptr, int group32,
+             const auto & blk = *static_cast<const kata::block_iq3_s *>(blk_ptr);
+             const int ib32 = group32 >> 2;
+             const int l = group32 & 3;
++#if defined(__HIPCC__)
++            const uint8_t sc_b = __builtin_nontemporal_load(
++                reinterpret_cast<const kata_nt_u8 *>(blk.scales + (ib32 >> 1)));
++            const uint16_t dh = __builtin_nontemporal_load(reinterpret_cast<const kata_nt_u16 *>(&blk.d));
++            const uint8_t qhb = __builtin_nontemporal_load(
++                reinterpret_cast<const kata_nt_u8 *>(blk.qh + ib32));
++            signs = __builtin_nontemporal_load(
++                reinterpret_cast<const kata_nt_u8 *>(blk.signs + 4 * ib32 + l));
++            const uint16_t qpair = __builtin_nontemporal_load(
++                reinterpret_cast<const kata_nt_u16 *>(blk.qs + 8 * ib32 + 2 * l));
++#else
+             const uint8_t sc_b = blk.scales[ib32 >> 1];
+-            const int sc_v = (ib32 & 1) ? (sc_b >> 4) : (sc_b & 0x0F);
+-            db = f16_dev(blk.d) * static_cast<float>(1 + 2 * sc_v);
++            const uint16_t dh = blk.d;
+             const uint8_t qhb = blk.qh[ib32];
+             signs = blk.signs[4 * ib32 + l];
+-            const uint8_t * qp = blk.qs + 8 * ib32;
+-            const uint32_t g1 = kata::iq3s_grid[qp[2 * l + 0] | ((static_cast<uint32_t>(qhb) << (8 - 2 * l)) & 256u)];
+-            const uint32_t g2 = kata::iq3s_grid[qp[2 * l + 1] | ((static_cast<uint32_t>(qhb) << (7 - 2 * l)) & 256u)];
++            const uint16_t qpair = static_cast<uint16_t>(blk.qs[8 * ib32 + 2 * l]) |
++                (static_cast<uint16_t>(blk.qs[8 * ib32 + 2 * l + 1]) << 8);
++#endif
++            const int sc_v = (ib32 & 1) ? (sc_b >> 4) : (sc_b & 0x0F);
++            db = f16_dev(dh) * static_cast<float>(1 + 2 * sc_v);
++            const uint32_t qp0 = qpair & 0xFFu;
++            const uint32_t qp1 = qpair >> 8;
++            const uint32_t g1 = kata::iq3s_grid[qp0 | ((static_cast<uint32_t>(qhb) << (8 - 2 * l)) & 256u)];
++            const uint32_t g2 = kata::iq3s_grid[qp1 | ((static_cast<uint32_t>(qhb) << (7 - 2 * l)) & 256u)];
+             grid = static_cast<uint64_t>(g1) | (static_cast<uint64_t>(g2) << 32);
+         }
+         const uint64_t mask = iq_sign_mask64(signs);

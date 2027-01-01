@@ -1,0 +1,1625 @@
+# EXP-0111 — Long-context prefill (128K/512K) and warp4 QSA block scores
+
+**Status:** PARTIAL — the 128K and 512K runs completed and produced finite
+logits, but quality/correctness is **not validated**: clean 128K runs differ in
+logits, one instrumented 128K run produced NaN, and the official PPL gate was
+not run. 128K prefill: 74.6 s baseline, 70.7 s with warp4 block scores +
+BF16 activation pre-round + ILP sparse attention. 512K prefill: 704.7 s
+(744 tok/s) with int4 KV.
+
+**Date:** 2027-01-01
+
+## 1. Problem
+
+The Qwen4 target is long context (128K–512K). Prior measurements stopped at
+2600/8191 tokens because fp16 KV (10.7 GB) does not fit with 13.4 GB of
+experts on the 20.4 GB card. Int4 KV fits, but the long-context stage split
+and QSA selection/attention costs had never been measured.
+
+## 2. Changes
+
+- No model-weight or result-changing math changes in this experiment. Added
+  the research knob `Config::qsa_scores_legacy` (`KATA_QSA_SCORES_LEGACY=1`)
+  as the A arm for the QSA block-score kernel.
+- `qsa::block_scores_warp4_kernel` (`src/hip/hip_kernels.hip`): each warp
+  scores four pooled blocks instead of one. `q_idx[q][0..3]` is loaded into
+  registers once per four blocks, and the 4×4 independent wave-reduction
+  streams are interleaved so shuffle latency overlaps. Floating-point order per
+  score is unchanged (same per-lane dot and same `shfl_xor` 16..1 order).
+- Host launch `qsa_block_scores` selects the legacy one-warp-per-block kernel
+  when `legacy` is set, otherwise the warp4 kernel with grid.y =
+  ceil(max_blocks / 32).
+- Tests: `Config.QsaScoresLegacyIsOptInAndDescribed`; existing
+  `HipKernels.QsaIndexerPoolingNormRopeAndBlockScoresMatchCpu` exercises the
+  warp4 path and now runs an exact legacy-vs-warp4 comparison over
+  `nq=5, pos0=21, max_blocks=150, score_stride=160`: every output element is
+  compared bitwise (`memcmp`), including the `-1e30` invisible-block tail and
+  the untouched stride entries past `max_blocks`.
+- `qsa_bf16_round` (`QsaBf16RoundArgs`) rounds an activation tensor once;
+  `QsaBf16ProjArgs::x_pre_rounded` selects the kernel template that skips the
+  per-element `bf16_round`. The qwen4 prefill calls the round once per
+  layer/chunk and feeds both the indexer k and q projections from it
+  (`Config::qsa_pre_round`, `KATA_QSA_PREROUND=0` is the A arm). Bitwise parity:
+  `QsaBf16ProjectionRoundsActivationToBf16` now checks that rounded values match
+  `bf16_round` bitwise and that pre-rounded projection output is bitwise
+  identical to the in-kernel-rounding output. Deterministic 128-token full-logits
+  check (`KATA_QSA_PREROUND=0/1`, `KATA_DUMP`, 993280-byte `k_q4logits.bin`):
+  byte-identical, argmax 228 logit 11.80878. Scope: prefill only; decode still
+  rounds per projection. The `gpu_idx_x_bf16` allocation remains in both arms so
+  the A arm does not silently change footprint.
+- `sparse_attn_kernel<DType, IlpReductions>`: the ILP path computes all 8
+  tile dot products first, interleaves the eight 5-stage warp reductions
+  (one stage at a time across the 8 scores), then runs the existing
+  online-softmax/update loop sequentially. Dot order, scale, `expf` order and
+  V accumulation are unchanged, so output is bitwise-identical to the legacy
+  loop for all four KV dtypes (checked with `memcmp` in
+  `QsaSparseAttnMatchesCpuOverSelectedCells`).
+  `Config::qsa_sparse_legacy` (`KATA_QSA_SPARSE_LEGACY=1`) is the A arm.
+- `dequant_16_elems<Type>` handles paired 8-element IQ2_XXS groups sharing
+  the block header/grid metadata; the tiled gate_up kernel uses it when
+  `MoePrefillGateUpArgs::pair_dequant` is set (`Config::moe_pair_dequant`,
+  `KATA_MOE_PAIR_DEQUANT=0` is the A arm). Other types fall back to two
+  `dequant_8_elems` calls. Test
+  `HipKernels.MoeGateUpIq2XxsPairDequantMatchesLegacy` compares full gate_up
+  output bitwise (`memcmp`) for synthetic IQ2_XXS blocks: 0 differences.
+- Decode MoE typed GEMV: `gemv_typed_q8_rows_kernel<Type>` assigns one warp
+  per output row and iterates K blocks sequentially (`nb <= 8`; larger `nb`
+  falls back to the old kernel). Original per-block warp reduction was
+  bitwise-identical to the old kernel, but the later hot-path pass replaced
+  float dequant with integer VNNI dot (`iq_dot8_q8`) and added the 8-lane
+  grouped kernel for `nb >= 4`; reduction order now differs, so the parity
+  test checks 5e-4 relative instead of `memcmp` (see 2027-01-01 section).
+  Exposed through `MoeGpuLayerArgs::warp_rows` / `Config::moe_warp_rows`
+  (`KATA_MOE_WARP_ROWS=0` is the old one-block-per-warp A arm).
+- `gdn_chunk_coeffs_kernel<ReuseEg>`: computes `s_eg[t] = expf(s_g[t])`
+  once per chunk token after the log-decay prefix barrier and reuses it in
+  `bgek[c] = s_b[c] * s_eg[c] * k` (same left-to-right product order as the
+  recompute path). `Config::gdn_eg` (`KATA_GDN_EG=0` is the per-column-expf A
+  arm). `ChunkedGdnPrefillMatchesSerialRef` additionally compares complete
+  recurrence output and state bitwise (`memcmp`) between both arms: 0
+  differences. (`u_mat/w_mat` are internal static scratch and not separately
+  exposed by the backend API; the bitwise output/state gate covers the
+  recurrence, and the only kernel change is lifting an identical `expf`.)
+- `ModelMemoryProfile` (`src/model.cpp`) now includes the QSA persistent
+  pooled-key/tail slabs per QSA layer, the shared QSA prefill scratch
+  (`gpu_idx_k/q_raw/q/scores/ids` and the decode split scratch), and sizes
+  prefill fixed scratch with `max(n_ff, n_ff_exp)`. With this fix the 512K
+  placement print is **17422.8 MiB** (1-token load check); the earlier
+  16780.2 MiB line under-counted the QSA allocations by ~643 MiB.
+
+## 3. Measurements
+
+All runs: Qwen4-35B-A3B IQ3_XXS shard1 + Q6_K_XL PLE sidecar, `--kv-type int4`,
+`--ubatch 512`, `--gpu-fixed --gpu-kv --gpu-experts 0 --gpu-router`,
+`--profile --gen 0 --temp 0`. Prompt tokens are a deterministic 100..1099
+cycle from `out/toks{16k,128k,512k}.bin`.
+
+### 128K prefill (131072 tokens, n_ctx=131072, int4 KV)
+
+| run | prefill ms | tok/s | attn ms | moe ms | gdn ms | hc ms | ple ms | shexp ms |
+|---|---|---|---|---|---|---|---|---|
+| clean baseline (no instrumentation) | 74625 | 1756.4 | 29690 | 20268 | 14727 | 4605 | 670 | 2133 |
+| clean baseline rerun | 75072 | 1746.0 | 29871 | 20407 | 14844 | 4629 | 661 | 2141 |
+| legacy scores (same session) | 75129 | 1744.6 | 29901 | 20415 | 14869 | 4638 | 651 | 2141 |
+| warp4 scores | 72793 | 1800.6 | 27605 | 20413 | 14861 | 4633 | 651 | 2136 |
+| warp4 + BF16 pre-round | 71381 | 1836.2 | 26252 | 20391 | 14823 | 4622 | 640 | 2135 |
+| + ILP sparse attention (current default) | 70654 | 1855.1 | 25699 | 19927 | 14887 | 4725 | 689 | 2194 |
+
+- Same-session legacy → warp4 pair: attn −2296 ms (−7.7%), total prefill
+−2336 ms (−3.1%), +3.2% tok/s. 16K pinned (`SetProcessAffinityMask`
+
+Same-session legacy → warp4 pair: attn −2296 ms (−7.7%), total prefill
+−2336 ms (−3.1%), +3.2% tok/s. 16K pinned (`SetProcessAffinityMask`
+0x55555555) alternating legacy/warp4 ×3 showed attn 3019.8 → 2988.0 ms
+median (−1.05%, wins 3/3 pairs) and total prefill −0.25%; the gain grows with
+context because block-score work scales quadratically with position while
+sparse attention width is capped at 2051 cells. The total gain is below the
+~10% credibility bar: keep as an exploratory, exact-math optimization.
+
+### 128K attention sub-stage breakdown (instrumented legacy run)
+
+One instrumented run (synchronize per sub-stage, so absolute inflated):
+
+| sub-stage | ms | share of attn |
+|---|---|---|
+| qsa block scores | 9001 | 29.5% |
+| qsa sparse attention | 12856 | 42.1% |
+| qsa q projection + norm/rope | 3681 | 12.0% |
+| indexer k projection + append + KV write | 1125 | 3.7% |
+| qsa select top-k | 1009 | 3.3% |
+| output projection + gate mul | 830 | 2.7% |
+| dense flash attention (first chunks) | 587 | 1.9% |
+| other attention projections/norms | ~1466 | 4.8% |
+
+The same instrumented run produced `argmax=0 logit=-nan`; two clean 128K runs
+and the same-session legacy/warp4 runs produced valid logits (argmax 172,
+logit 22.18–22.80). The 2600-token prompt already has run-to-run logit
+nondeterminism before this experiment; the 128K NaN has not been reproduced
+or localized. Treat long-context nondeterminism as an open correctness risk.
+
+### Short int4-vs-fp16 KV sanity check (not a quality gate)
+
+- 512-token prompt, n_ctx=1024, `KATA_DUMP` full logits: both arms finite
+  (248320/248320 finite floats), same argmax 289; fp16 logit 12.50388 vs int4
+  12.39210, max |diff| 1.3234, mean |diff| 0.1869 over the full vocab vector.
+- 2200-token prompt, n_ctx=4096 (last chunk activates sparse attention):
+  fp16 argmax 300 logit 20.01834 vs int4 argmax 300 logit 19.27235, both
+  finite. This checks the path runs and keeps the argmax on one prompt; it is
+  not a parity gate (int4 KV is lossy).
+
+### 512K prefill (524288 tokens, n_ctx=524288, int4 KV, default warp4)
+
+Single unpinned run with the default warp4 score kernel (no legacy A/B at this
+length and no sub-stage instrumentation):
+
+| run | prefill ms | tok/s | attn ms | moe ms | gdn ms | hc ms | shexp ms | ple ms | placement |
+|---|---|---|---|---|---|---|---|---|---|
+| 512K | 704711 | 744.0 | 508220 | 87737 | 65971 | 19920 | 9242 | 2875 | 16780.2 MiB |
+
+`argmax=388 logit=30.20179`, 524288 tokens prefilled. Attention is 72% of total
+time. Comparing with 128K (same code default): attn grew 18.4x and total grew
+9.6x for 4x tokens; the linear stages grew 3.96–4.3x, so the super-linear part
+is entirely attention (block scores scale quadratically with position, and
+per-layer int4 KV at 512K is 134 MB, exceeding the 80 MiB Infinity Cache that
+held the 128K layer working set). The earlier ~1.4 min projection of the
+sparse-attention share was wrong; sparse attention + selection is the clear
+next target. 512K has no same-binary legacy A/B and no attention sub-stage
+breakdown, so its timing is not a validated result.
+
+### 16K pinned A/B for warp4 block scores
+
+Three alternating pairs at 16384 tokens, affinity 0x55555555, ub=512, int4 KV:
+
+| arm | attn ms (runs) | prefill ms (runs) |
+|---|---|---|
+| legacy | 2968.8 / 3019.8 / 3027.9 | 9461.0 / 9616.7 / 9558.5 |
+| warp4 | 2955.3 / 2988.0 / 3007.5 | 9487.2 / 9534.5 / 9621.9 |
+
+attn median 3019.8 → 2988.0 ms; total prefill median 9558.5 → 9534.5 ms.
+
+### 16K pinned A/B for QSA BF16 activation pre-round
+
+Three alternating pairs at 16384 tokens, affinity 0x55555555, ub=512, int4 KV:
+
+| arm | attn ms (runs) | prefill ms (runs) | tok/s (runs) |
+|---|---|---|---|
+| off (`KATA_QSA_PREROUND=0`) | 2914.8 / 2954.7 / 2984.3 | 9347.8 / 9511.7 / 9551.4 | 1752.7 / 1722.5 / 1715.3 |
+| on | 2778.4 / 2809.0 / 2831.8 | 9255.3 / 9355.1 / 9399.7 | 1770.2 / 1751.3 / 1743.0 |
+
+attn median 2954.7 → 2809.0 ms (−4.9%, on wins 3/3 pairs); prefill median
+9511.7 → 9355.1 ms (−1.65%); tok/s median 1722.5 → 1751.3 (+1.67%). The
+single 128K run with pre-round shows attn 26252 ms and prefill 71381 ms
+(1836.2 tok/s) versus 72793 ms warp4-only; both are finite runs only. The
+pre-round 128K number is exploratory, not a separate same-binary 128K A/B.
+A later single 128K run with ILP sparse attention (current default) gave
+70654 ms = 1855.1 tok/s, attn 25699 ms, argmax 172 logit 22.24443.
+
+### 16K pinned A/B for ILP sparse attention
+
+Three alternating pairs at 16384 tokens (KATA_QSA_SPARSE_LEGACY=1 vs ILP),
+affinity 0x55555555, ub=512, int4 KV:
+
+| arm | attn ms (runs) | prefill ms (runs) | tok/s (runs) |
+|---|---|---|---|
+| legacy | 2834.8 / 2845.6 / 2849.0 | 9338.4 / 9389.7 / 9397.2 | 1754.5 / 1744.9 / 1743.5 |
+| ILP | 2763.2 / 2796.6 / 2788.8 | 9291.9 / 9347.0 / 9339.7 | 1763.2 / 1754.2 / 1752.9 |
+
+attn median 2845.6 → 2788.8 ms (−2.0%, ILP wins 3/3 pairs); prefill median
+9397.2 → 9339.7 ms (−0.61%); tok/s median 1744.9 → 1754.2 (+0.53%). The
+128K single-run comparison is consistent (~−2.8% attn, exploratory). The
+sparse-attention share alone was not timed in this A/B (only total attn), so
+treat the end-to-end effect as sub-1%.
+
+### 16K pinned A/B for GDN shared-exp reuse
+
+Three alternating pairs at 16384 tokens (KATA_GDN_EG=0 vs on), affinity
+0x55555555, ub=512, int4 KV:
+
+| arm | gdn ms (runs) | prefill ms (runs) | tok/s (runs) |
+|---|---|---|---|
+| off | 1985.7 / 1996.1 / 2017.0 | 9173.3 / 9245.4 / 9279.6 | 1786.1 / 1772.1 / 1765.6 |
+| on | 1976.6 / 1990.7 / 2007.8 | 9173.0 / 9209.5 / 9298.3 | 1786.1 / 1779.0 / 1762.1 |
+
+gdn median 1996.1 → 1990.7 ms (−0.27%, on wins all 3 pairs by 5–9 ms);
+prefill median 9245.4 → 9209.5 ms (−0.39%, 2/3 pairs; pair-to-pair variance
+exceeds the gain). Output/state are bitwise-identical; default on, `KATA_GDN_EG=0`
+kept as the A arm.
+
+### Rejected: explicit float4 loads in 32-row GDN state update
+
+Loading `s_unew[t][0..31]` as eight float4 values and updating `s[0..31]`
+with explicit `fmaf` was bitwise-identical to the scalar-load loop for
+recurrence output and state, but lost all three pinned 16K alternating pairs:
+off gdn 1974.6 / 2002.6 / 2008.4 ms vs on 1992.8 / 2020.2 / 2013.4 ms
+(median 2002.6 → 2013.4 ms, +0.54%); prefill 9261.0 → 9301.8 ms (+0.44%).
+Likely register pressure/vector-pack overhead; reverted completely (config,
+backend parameter, kernel template, test arm).
+
+### Rejected: shared-pooled 8x8 QSA block score kernel
+
+A variant staging eight pooled blocks once in shared memory and assigning
+eight query tokens per block (one warp each) was bitwise-identical to legacy
+and warp4 (verified with the same `max_blocks=150, stride=160` parity block),
+but lost all three pinned 32K alternating pairs:
+warp4 attn 5362.0 / 5455.8 / 5457.1 ms vs shared 5453.2 / 5486.4 / 5517.6 ms
+(median 5455.8 → 5486.4 ms, +0.56%); prefill 18485.3 vs 18488.7 ms median.
+The extra shared staging/synchronization outweighed the pooled-load reuse.
+Reverted completely (config, dispatch, kernel, test path); only warp4 remains.
+
+### Decode and prefill hot-path pass (2027-01-01)
+
+Accepted after measurement:
+
+- **IQ lookup tables moved out of `__constant__`** (`include/kata/iq_tables.h`)
+  into cached global `__device__ const` arrays. Signed-decode-path
+  `kata_run --gen 8 --temp 0` went from ~50–56 tok/s (17.8 ms/token) to
+  94.5 tok/s (10.59 ms/token) on the same 512-token prompt.
+- **Dense Q5_K/IQ4_XS decode projections** now quantize the activation once
+  and call the existing VNNI pointer kernels instead of the generic
+  one-block-per-row f32 GEMV (`src/model.cpp: gpu_mm`). Event-timed GPU
+  decode profile: gdn 3.09→2.05 ms, attn 1.20→1.08 ms; generated tokens
+  differ from the previous f32-x path (q8_K activation quantization).
+- **IQ2/IQ3/IQ1 integer VNNI dot** in warp-row/block-row typed GEMV
+  (`iq_dot8_q8`): signed grid bytes via SWAR sign mask + `sdot4`, replacing
+  per-element float dequant. MoE sub-stage profile: gate/up ~39→30 µs/layer,
+  down ~24→21 µs/layer. Combined with a q6-style 8-lane-tile grouped kernel
+  for K-block counts ≥4 (gate/up nb=8), gate/up →23.6 µs/layer; down nb=2
+  keeps the 32-lane rows kernel. `MoeDecodeWarpRowsMatchesLegacy` now checks
+  5e-4 relative (reduction order differs), not `memcmp`.
+- **Sparse attention shared K/V bank swizzle** (`stride 264`, physical index
+  `d + (d>>5)`): 16K ub=2048 a_sparse 2002→1903 ms (−5.0%), ILP-vs-legacy
+  bitwise parity test still passes.
+- **MoE prefill 64-token tile** (dequantize weights once for two 32-token
+  WMMA halves) and qwen4 prefill chunk cap 512→2048 (memory accounting
+  updated): 16K ub=2048 MoE 2414→1275 ms (−47%), prefill 8108→7744 ms
+  (2021→2116 tok/s); default auto ubatch=1024 prefill 16K ~2082 tok/s.
+- **MoE prefill M=64 regression**: `MoePrefillWmmaGateUpDownMatchDoubleReference`
+  now gives one expert 70 routed tokens, so both gate/up and down kernels
+  execute `tok0=0` and `tok0=64`; gate/up/down match the double reference.
+  Short/ubatch stability checks on the available `(100+i%1000)` fixtures:
+  5, 522, 544 tokens are identical between auto (chunk 1024) and `ub=2048`;
+  16384 tokens keeps golden `argmax=484` in both arms (logits drift with
+  ubatch: 36.05 vs 36.71).
+- Final steady decode (512 prompt, gen 32, pinned): 8.58 ms/token =
+  **116.5 tok/s**, generated tokens still finite; no PPL gate available.
+
+Rejected after measurement and reverted:
+
+- 1-warp 8-head WMMA sparse attention (2x row padding): accuracy test passed,
+  but a_sparse 1902→2913 ms (1.53x slower) from low occupancy and shared
+  fragment traffic.
+- HC combine+next-RMSNorm fusion: removed 79 launches and hc_norm profile
+  0.45→0.05 ms, but total decode stayed 8.72 ms/token (cost moved into the
+  fused kernel / other stages); reverted to avoid extra API surface.
+- 256-thread GDN 32-row recurrence: g_del 1053→1027 ms (−2.5% on delta,
+  ~0.4% of prefill), within run noise and not a target-level win; reverted.
+- MoE decode variants: shared IQ table staging (layer total 62→69 µs),
+  4-rows-per-warp activation reuse (gate/up 23.6→40.8 µs), 2-rows-per-warp
+  (neutral 62 µs); all reverted.
+- Extending `gemv_q8_0_f32_rows1` threshold to rows≤2048: shexp stage flat
+  (~0.7 ms) and generation drifted; reverted.
+
+### Rejected: WMMA sparse prefill attention
+
+A WMMA variant processing 16-cell KV tiles with one padded query-head row per
+warp (one block per query token and KV head) passed the synthetic CPU sparse
+attention comparator, but on the real 16K model prefill it was 5.3x slower
+than the scalar ILP kernel (attn 2735.2 → 14398.5 ms) and produced a `-nan`
+logit. The 16x16x16 tile wasted 15/16 of the M dimension because a warp group
+has only 8 query heads, so tensor-core arithmetic advantage was lost. Reverted
+completely (config knob, backend arg, kernel, test path).
+
+### Rejected: WMMA QSA block scores
+
+A full-utilization WMMA block-score kernel (4 query tokens x 4 indexer heads =
+16 rows, 16 pooled blocks = 16 columns, K=128) passed shape handling but
+failed the existing accuracy gate against CPU: representative absolute errors
+0.003–0.012 on scores 17–45 (gate 2e-3). On the real 16K prefill it gave only
+attn 2744.6 → 2720.0 ms (single pair, within variance), while dumped logits
+drifted max 2.11 / mean 0.25 (argmax unchanged 484). The block-score stage is
+still small at 16K; at long context the quadratic growth is real, but the
+approximation cost in selection is not justified without a PPL gate. Reverted
+completely (config knob, backend arg, kernel, test path).
+
+### 16K pinned A/B for MoE IQ2_XXS paired gate_up dequant
+
+Three alternating pairs at 16384 tokens (KATA_MOE_PAIR_DEQUANT=0 vs on),
+affinity 0x55555555, ub=512, int4 KV:
+
+| arm | moe ms (runs) | prefill ms (runs) | tok/s (runs) |
+|---|---|---|---|
+| off | 2554.5 / 2581.7 / 2590.8 | 9270.8 / 9347.5 / 9377.1 | 1767.3 / 1752.8 / 1747.2 |
+| on | 2480.6 / 2500.7 / 2497.8 | 9216.1 / 9278.9 / 9266.2 | 1777.8 / 1765.7 / 1768.2 |
+
+moe median 2581.7 → 2497.8 ms (−3.25%, on wins 3/3 pairs); prefill median
+9347.5 → 9266.2 ms (−0.87%); tok/s median 1752.8 → 1768.2 (+0.88%). Gate_up
+outputs are bitwise unchanged. This was measured at 16K only; the 128K/512K
+runs predate it.
+
+### 512-context decode A/B for warp-row typed MoE GEMV
+
+Pinned alternating ×3, n_ctx=1024, prompt 512 tokens, `--gen 8 --temp 0`,
+int4 KV, ub=512 (`KATA_MOE_WARP_ROWS=0` off vs on):
+
+| arm | moe_gpu ms/token (runs) | decode ms/token (runs) | tok/s (runs) |
+|---|---|---|---|
+| off | 6.63 / 6.95 / 6.53 | 19.66 / 22.68 / 19.36 | 50.86 / 44.10 / 51.66 |
+| on | 4.81 / 4.93 / 4.95 | 17.79 / 17.80 / 18.06 | 56.20 / 56.17 / 55.37 |
+
+After switching to per-block warp reduction (bitwise-equal to legacy):
+moe_gpu median 6.63 → 4.93 ms/token (−25.6%, on wins all 3 pairs); decode
+median 19.66 → 17.80 ms/token (−9.5%); tok/s median 50.86 → 56.17 (+9.9%).
+Token ids and dumped final logits are byte-identical between arms. The 128K
+decode measurement (24.41 ms/token) predates this change.
+
+### 128K prefill + decode (131072 prompt tokens, n_ctx=131080, int4 KV)
+
+`--gen 8 --temp 0`, one run after the prefill:
+
+| quantity | result |
+|---|---|
+| prefill | 70519 ms = 1858.7 tok/s |
+| prefill argmax / logit | 126 / 10.31961 |
+| decode 8 tokens | 195.30 ms = 24.41 ms/token, 40.96 tok/s |
+| decode stage profile (last tokens) | moe_gpu 6.7–6.9 ms, gdn 4.4–4.6 ms, attn 4.1–4.2 ms, hc 3.5–4.2 ms, ple 2.5 ms, shexp 1.9–2.0 ms, lm 0.7 ms |
+
+Running with prompt length equal to `n_ctx` and `--gen 8` (131072/131072) lost
+the operation with no clean diagnostic; adding one context slot
+(`--n-ctx 131080`) completed and gave the numbers above. Decode is dominated by
+per-layer launch/FFN work (`moe_gpu` + launch-bound linear stages), not sparse
+attention.
+
+## 4. Traps and limits
+
+- Global QSA state is single-sequence; only contiguous GPU prefill/decode on
+  the same `ModelState` uses sparse attention.
+- QSA pooled keys (`n_ctx/4*128*4` per QSA layer), score/ids scratch
+  (`cap * max_blocks * 4` + `cap*2051*4`) and the decode split scratch are now
+  in `ModelMemoryProfile::scratch_bytes`; 512K placement prints 17422.8 MiB
+  under fixed GPU placement. Auto-placement at 512K was not re-run or treated
+  as validated.
+- The 128K NaN with instrumentation and long-context logit nondeterminism are
+  unresolved; cleaned 128K runs gave different logits (argmax 172, logit
+  22.18–22.80) and the 512K run gave finite `argmax=388 logit=30.20179`, but
+  that is "ran and was finite", not a correctness gate. Do not claim exact
+  128K/512K parity yet.
+- 512K was measured only with the default warp4 path and a single unpinned run;
+  the super-linear attention growth at 512K is not decomposed into block-score,
+  selection and sparse-gather shares.
+
+## 5. Next
+
+1. Decompose 512K attention cost (508 s total): block scores, selection scan
+   and sparse int4 gather; int4 KV per layer exceeds Infinity Cache at this
+   length. Sparse prefill split-K over selected cells (reusing decode's
+   partial-plus-reduce layout) is the first candidate; WMMA would waste M=8
+   and adds fp16 KV rounding risk.
+2. Sparse prefill attention (12.9 s at 128K; 42% of attn) is now the first
+   long-context target: scalar per-query dots over 2051 selected cells.
+   ILP dot reductions done (16K attn −2.0%, bitwise exact); split-K/WMMA not
+   attempted because the scalar/shuffle latency gain is small and WMMA adds
+   fp16 KV rounding risk.
+3. Done: QSA BF16 pre-round once per layer/chunk (16K attn −4.9%, prefill
+   −1.65%, exact bitwise projection parity).
+4. MoE (20.4 s) and GDN (14.9 s) remain the largest linear stages at 128K.
+5. Localize the 128K NaN / nondeterminism before claiming release equivalence;
+   add a same-prompt fp16-vs-int4 quality comparison beyond the finite/argmax
+   sanity check.
+
+## Addendum: dense int4/int8 flash attention and sparse/GDN pass (2027-01-01)
+
+Accepted:
+
+- **Int4/Int8 dense prefill flash attention**: the Qwen4 group8 flash kernel
+  was previously Fp16-only; int4/int8 fell through to the generic GQA kernel
+  with a barrier per key. `attn_prefill_flash_group8_kernel<DType>` now decodes
+  int4/int8 KV tiles. To avoid a second lossy quantization, Int4/Int8 use
+  float shared K/V tiles (16-key tiles, 32 KB) and float accumulation; only the
+  pre-existing Fp16 path rounds tiles to half. 2200-token prompt (ub=2048,
+  int4 KV): prefill 1509.9 → 902.8 ms (1457 → 2437 tok/s), attn
+  718.7 → ~150 ms; all-KV-dtype parity test passes. Argmax stays 300, logit
+  shifts only from summation order.
+- **Sparse prefill attention 4-cell FP32 kernel** (`sparse_attn_kernel
+  <DT, true, false>`): four selected cells per warp (8 lanes/cell, 32 dims/
+  lane), batched online softmax over four cells, default remains FP32.
+  16K ub=2048: prefill 7744 → 6461 ms (2116 → 2536 tok/s) across the combined
+  pass; attn at 16K profile ~2103 ms (of which sparse ~1700 ms before the
+  dense-attention fix). Opt-in `KATA_QSA_SPARSE_FP16=1` selects half2/fdot2
+  QK (`<DT,true,true>`) and measured 7035 → 6904 ms in a single pair; default
+  off pending PPL gate. Parity test compares 4-cell vs legacy at 1e-4 relative
+  (summation order differs).
+- **GDN out32 recurrence shared-memory reduction**: only the state tile stays
+  in shared (~50 → ~24 KB); W/q/k are read from global/L1. 16K prefill
+  7005 → 6810 ms in the first single pair (−2.8%); chunked GDN parity test
+  passes. Row-tile 16 was neutral (6659 vs 6713 ms) and removed; only 8/32
+  remain configurable.
+- **MoE prefill M=64 regression**: parity test now routes 70 tokens through
+  one expert, exercising both `tok0=0` and `tok0=64` second halves.
+- Final unpinned 2200-token prefill 903 ms = 2437 tok/s; 16K 6461 ms =
+  2536 tok/s, argmax 484. 512-context decode on this session measured
+  9.65–10.39 ms/token (96–104 tok/s; no decode change landed this pass).
+  228 tests, 206 passed, 22 skipped.
+
+Rejected and reverted:
+
+- **WMMA 16-cell sparse prefill attention** (8 heads padded to16 rows): real
+  16K int4 prefill attn 1702 → 2102 ms, prefill 6856 → 7256 ms; slower from
+  low occupancy/shared traffic and 16x16 tile waste. Deleted.
+- **Q8_0×Q8_0 integer decode GEMV** (HC down/up + shared-expert down/gate):
+  CPU oracle showed expected activation-quantization error, parity still
+  works, but pinned decode A/B was slower: default FP32-x 9.73/10.34 ms/token
+  vs integer 12.72/11.00 ms/token (extra per-call activation quantize launches
+  and 34-byte block loads outweighed sdot4). Gated and then removed.
+- **GDN 16-row tile (`KATA_GDN_TILE=16`)**: 16K prefill 6659 vs 6713 ms
+  (neutral), removed from config.
+- **WMMA GDN chunk recurrence prototype** (FP16 operands, FP32 accum): failed
+  the serial-reference parity test (output errors ~2e-3 to 5e-3), and on 16K
+  it was slower than the scalar out32 kernel (gdn 2212 vs 1695 ms; prefill
+  6581 vs 5960–6461 ms) from 48 KB shared residency / idle warps in steps 2-3.
+  Reverted and kernel deleted.
+- **Lane-elected sparse softmax** (lanes 0..4 evaluate the five exponentials
+  and shuffle them back): 16K prefill 6581 vs 6461 ms, neutral/slower from the
+  extra five shuffles; reverted.
+
+## Addendum 2: GDN qkt precompute + tile16, GPU argmax, GEMM backend check (2027-01-01)
+
+- **GDN intra-chunk QK precompute** (`gdn_chunk_qkt_kernel`): M[t,c] is
+  computed once per (v_head, chunk) into scratch instead of once per row tile;
+  out16/out32 read it back. 16K pinned alternating ×2 with
+  `KATA_GDN_TILE=16` vs 32: gdn 1548.6/1564.2 vs 1669.7/1691.8 ms (−7.5%),
+  prefill 5945.1/6019.0 vs 6035.4/6108.3 ms (−1.5%), tile16 wins both pairs.
+  `ChunkedGdnPrefillMatchesSerialRef` now covers tiles 8/16/32; default
+  changed to 16. This supersedes the earlier neutral RT16 note (that test
+  predated the qkt precompute).
+- **Qwen4 `--gpu-argmax`** now routes `forward_q4_gpu` through the existing
+  stage1/stage2 argmax kernels and downloads only 4 bytes; `kata_run` uses
+  `st.gpu_argmax_token` in greedy loops. 512-token prompt, gen32, pinned,
+  int4 KV: 8.56/8.60 → 8.32/8.27 ms/token (116.9/116.3 → 120.2/120.9 tok/s),
+  identical token sequence; opt-in flag, full logits remain for sampling/dump.
+- **GEMM backend verification**: Windows hipBLASLt DLL is `hipblaslt.dll` (not
+  `libhipblaslt.dll`); loader name fixed. With env enabled at 16K: custom
+  WMMA 6035 ms (default) vs hipBLASLt 10293 ms (1.7x slower, hc 1653 vs 601,
+  gdn 3819 vs 1670) vs rocBLAS 9648 ms; default stays custom WMMA.
+
+## Addendum 3: dense M128 tile, tiled GDN convolution, chunk-8 recurrence (2027-01-01)
+
+- **Dense WMMA M128 tile** (`gemm_typed_wmma_f32_m128_kernel`): for
+  `m >= 128 && cols >= 512 && rows >= 512`, each block computes 128 tokens ×
+  64 output rows with four C fragments/warp, halving weight dequant/load
+  repeats relative to the M64 kernel. 16K pinned alternating M64 vs M128
+  (before tiled conv): gdn 1535.8/1549.9 → 1448.3/1444.0 ms (−6.4%), attn
+  1849.0/1889.1 → 1829.1/1819.2 ms, prefill 5942.3/6006.0 → 5862.1/5836.9 ms
+  (−1.8%). Applying M128 to the 260-row HC down shape regressed HC
+  (588.6 → 627.6 ms), so `rows >= 512` keeps HC on M64. BF16/split-K/partial
+  tile parity test keeps its partial row tile (`rows=520`); new
+  `WmmaDenseM128QuantTypesMatchDequantReference` covers IQ4_XS, Q5_K, Q4_K,
+  Q8_0 against the CPU dequant reference.
+- **Tiled GDN convolution** (`gdn_conv_silu_tiled_kernel<TILE_M=128>`): the
+  old kernel ran one thread per channel serially over all `m` tokens (~16
+  blocks per chunk on Qwen4). Token tiles with 3-token overlap run parallel
+  blocks; the final 3-token history is written by a separate
+  `gdn_conv_hist_update_kernel` launched after the conv (no cross-block race
+  with tile 0 reading the old history). Qwen4 prefill now writes the conv
+  output into the drained packed-GDN buffer (`d_bcx`) so input/output are
+  distinct. 16K profiled GDN sub-stage: conv 179.9 → 69.1 ms; GDN stage
+  1497.5 → 1368.6 ms. New `GdnConvTiledMatchesSequentialReference` covers
+  `m = 2, 130, 257` with nonzero history and multi-tile boundaries.
+- **GDN chunk-8 with compile-time recurrence**: `CHUNK=8` with the qkt
+  precompute beats chunk16 (16K gdn ~1515 vs1552 ms; chunk4 regressed to
+  1753 ms) and removes one barrier per chunk by computing decay exponentials
+  directly and using `CHUNK`-stamped unrolled loops; chunked parity test
+  covers m=97 partial last chunk. Kept as the only chunked-path size.
+- **MoE prefill experiments**: M32 token tiles split counts>32 across two
+  blocks and reloaded/dequantized each expert's weights twice; MoE 1243 →
+  1558 ms, prefill 5701 → 6023 ms; reverted. K64 down screen and sparse
+  TILE8 were neutral/slower and reverted. Kept only skipping the unused
+  upper-32-token `sa+32` shared load when `tok0+32 >= cnt` (exact).
+- **Final measurements** (pinned, int4 KV, ub=2048): 16K prefill
+  5673.70/5646.91 ms = 2887.7/2901.4 tok/s, argmax 484 (was ~5945/6019 ms
+  before this pass); 2200 prefill 845.12/843.96 ms = 2603.2/2606.7 tok/s,
+  argmax 300 (was 903 ms / 2437 tok/s). 512-prompt gen32 decode unchanged:
+  8.55 ms/token (116.9 tok/s) default, 8.33 ms/token (120.1 tok/s) with
+  `--gpu-argmax`. Full suite 230 tests: 207 passed, 22 skipped;
+  `Placement.RejectsImpossiblePlacementsLoudly` was a known intermittent
+  failure and passed on isolated rerun. No local PPL corpus was available; no
+  lossy path changed (float shared K/V and FP32 sparse/conv remain default).
+
+## Addendum 4: same-session A/B, full-logit controls, expanded parity (2027-01-01)
+
+- **Formal aggregate A/B**: built a baseline binary from the same source with
+  M128, tiled conv, and CHUNK8 disabled (M64 + serial conv + CHUNK16), then
+  ran pinned alternating ABBA at 16K (int4 KV, ub=2048): baseline
+  5985.64/5984.21 ms (2737.2/2737.9 tok/s) vs final 5663.33/5688.08 ms
+  (2893.0/2880.4 tok/s), −5.16% average; profile gdn 1571.5/1560.9 →
+  1328.0/1332.0 ms, attn 1861.2/1879.1 → 1797.4/1815.0 ms, hc 593.4/583.4 →
+  583.3/580.7 ms, moe 1274.2/1280.8 → 1276.8/1280.2 ms; argmax 484 both.
+  Per-component screens remain as listed above (M128 alternating pair −1.8%,
+  conv sub-stage profile 180→69 ms, CHUNK8 single pair 1515 vs1552 ms).
+- **Full-logit controls**: repeated runs of each binary are bitwise identical
+  (M64 ×3, hash 99ee219d; M128 ×3, hash 78076225). Cross-binary 512-token
+  full-vector delta: max 1.175, mean 0.176, RMS 0.217, top-50 overlap 45/50,
+  same argmax 289; 2200-token delta max 1.765, mean 0.239, RMS 0.305,
+  top-50 overlap 45/50, same argmax 300. This magnitude is not a dense-kernel
+  parity oracle: Qwen4 MoE top-4 routing amplifies tiny summation-order
+  differences into different expert choices. Synthetic M128 parity was
+  extended to the actual attention K/V shape (rows=512, cols=2048, m=130,
+  uneven split-K chunks) and all dense types Q8_0/Q4_K/Q5_K/Q6_K/IQ3_XXS/
+  IQ4_XS/BF16 against CPU dequant; it passes. No PPL gate was run; argmax is
+  unchanged on both fixtures.
+- **Placement test flake**: `Placement.RejectsImpossiblePlacementsLoudly`
+  passes on the CPU build (`build/kata_tests.exe`, 230 tests: 176 passed,
+  GPU tests skipped) and on 10 isolated GPU reruns plus 5 consecutive full
+  GPU-suite runs; the single earlier failure did not reproduce and no
+  placement code changed.
+
+## Addendum 5: fused HC up+gate-mix prefill kernel (2027-01-01)
+
+- **Accepted: tiled fused HC up+gate-mix** (`hc_up_gate_mix_q8_0_wmma_batch_kernel`):
+  64 tokens x 64 output dims per block, K tiled in 64-wide chunks, four
+  pair-of-fragment accumulators hold the four stream gates until the sigmoid
+  weighted mix is written directly to `d_norm` (eliminates the m x 8192 gate
+  buffer write/read and the separate `hc_gate_mix_batch` launch). Model uses
+  it when `t_up==8 && hc_rank==256 && m>=64 && n_embd%64==0`; smaller tails
+  keep the generic WMMA up GEMM + gate mix. Added parity case at m=64 in
+  `Qwen4BatchKernelsMatchPerTokenDecode` (fused vs generic up+gate mix,
+  2e-3 relative). Pinned 16K ABBA with a same-source binary with the fused
+  call disabled: baseline 5656.68/5711.31 ms vs fused 5591.72/5661.08 ms
+  (−58 ms, −1.0% aggregate; hc 586.27/584.41 → 484.47/499.65 ms, −16%),
+  argmax 484 both.
+- **Rejected/reverted this pass**: hi/lo FP16 WMMA sparse attention (full
+  hi/lo shared 47 KB: attn 2848 ms; slim raw-int4 shared: attn 1870 ms;
+  shfl-broadcast + double buffer: attn 2408 ms; all slower than scalar
+  1807 ms, deleted), MoE M128 gate/up (moe 1283–1289 vs 1273–1280 ms with
+  down reverted; combined with M128 down 1317–1325 ms), prefill chunk 3072
+  (MoE 1207 vs 1281 but attn 1893 vs 1776, aggregate neutral) and 4096
+  (VRAM pressure slowed gdn/attn/moe), HC gate `exp2f` sigmoid (neutral).
+
+## Addendum 6: exact-int4 WMMA sparse attention (2027-01-01)
+
+- **Accepted: `sparse_attn_wmma_int4_kernel`** for the default Int4 sparse
+  prefill path (decode nq=1 split-K and other KV dtypes unchanged). 16-cell
+  tile on matrix cores; K/V int4 nibbles stay exact integers in FP16 (no lo
+  component, no per-value scale multiply); only Q and P are split hi+lo.
+  Per-32-dim K scale is applied to each of the 8 warp QK partials during the
+  softmax reduction; per-32-dim V scale is folded into the P fragment before
+  the two PV products. Shared memory is ~14 KB (raw int4 K/V + scales + P
+  float + 8 warp partials), preserving occupancy. This supersedes the
+  rejected hi+lo prototype (attn 1870 ms): 8 WMMA/warp/tile instead of 12
+  and no scale/split on K/V.
+- Pinned 16K ABBA against the previous committed binary (scalar Int4 sparse):
+  baseline 5654.21/5645.84 ms vs new 5242.75/5285.88 ms (−386 ms, −6.83%;
+  attn 1857.60/1858.01 → 1472.96/1487.49 ms, −20.3%), argmax 484 both.
+  2200 prefill: 832.03/824.35 ms = 2644.1/2668.8 tok/s, argmax 300
+  (previous ~844–845 ms); 512 gen32 decode unchanged (8.29–8.30 ms/token =
+  120.4–120.6 tok/s with `--gpu-argmax`; 8.54 ms/token = 117.1 default).
+  Existing CPU comparator passes for all KV dtypes; new
+  `QsaSparseAttnWmmaInt4TailWidthsMatchLegacy` checks Int4 widths 1..33 and
+  2033..2051 against the legacy kernel (1e-4 relative). The existing CPU
+  comparator now also enforces a dedicated 1e-5 relative (`1e-5*max(1,|ref|)`)
+  gate for Int4 WMMA against its dequantized double-precision reference;
+  2200 argmax 300 and 16K argmax 484 were verified on this path. Full suite
+  231 tests, 209 passed, 22 skipped.
+
+## Addendum 7: exact-int4 WMMA sparse is opt-in (policy correction, 2027-01-01)
+
+- Addendum 6 switched the default Int4 sparse dispatch to the FP16 hi+lo
+  WMMA kernel, violating the standing rule that result-changing FP32→FP16
+  sparse dispatch stays opt-in until the two-corpus PPL gate is run. Passing
+  the 1e-5 double-reference gate does not replace that policy gate.
+- Correction: default Int4 prefill dispatch is back on the scalar FP32 sparse
+  kernel. The WMMA kernel is opt-in via `KATA_QSA_SPARSE_WMMA=1` (read once
+  in `resolve_config`, described as `qsa_sparse=wmma_int4`, plumbed through
+  `QsaAttnArgs::wmma_int4_sparse`). The measured 16K gain (−386 ms / −6.83%,
+  5243/5286 vs 5654/5646 ms, attn 1858→1480 ms) remains available behind the
+  flag; parity tests explicitly enable it for the 1e-5 double-reference and
+  tail-width checks. Config test covers opt-in and `describe`.
+
+## Addendum 8: paired IQ dequant + sign-mask (2027-01-01)
+
+- **Accepted: paired `dequant_16_elems` for IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/
+  IQ3_S** plus sign-mask integer math (`iq_signed_grid`) replacing per-value
+  sign-select/multiply in `dequant_8_elems` and the paired paths. Adjacent
+  16 weights share block scale/qh/metadata lookups; weights are bitwise
+  identical to the unpaired legacy path. This targets the shipped model's
+  expert types (type21 30/41 down layers and 18/41 gate/up layers; remaining
+  routed types are 22/18/17/16).
+- Pinned 16K ABBA (same scalar sparse default; old vs new binary): total
+  5590.85/5569.02 vs 5519.30/5560.93 ms (−40 ms, −0.71%); MoE stage
+  1276.83/1285.98 vs 1223.16/1225.68 ms (−57 ms, −4.45%); argmax 484 all.
+- Generalized parity test `MoeGateUpIqPairDequantMatchesLegacy` now checks
+  pair-dequant vs single-group dequant bitwise across types 16/17/18/21/22;
+  existing WMMA MoE double-reference tests pass. Full suite 232 tests,
+  210 passed, 22 skipped.
+- **Rejected/reverted**: fused gate/up `wmma_step_32x64x32_gu` reusing the
+  A fragment cut shared loads but raised register pressure; MoE stage
+  1220.5 vs 1225.5 ms (neutral/slightly slower), so the two-call step stays.
+
+## Addendum 9: dequant parity coverage and claim narrowing (2027-01-01)
+
+- Correction to Addendum 8's wording: the pair-vs-unpaired bitwise test runs
+  against the *current* `dequant_8_elems`, not the pre-change implementation,
+  so "bitwise identical to legacy" is narrowed to paired-vs-unpaired within
+  the current binary. Correctness against raw blocks is now pinned separately.
+- Added `MoeDownIqDequantMatchesCpuReference`: random raw blocks for types
+  16/17/18/21/22 pass through `kata::dequantize_row` (CPU scalar reference)
+  and `moe_prefill_gemm` (down kernel); GPU output must agree within
+  `3e-3 * max(1, sum|w*x|)`, covering the changed `dequant_8_elems` and the
+  down consumer. Gate/up pair-vs-unpaired remains bitwise; existing
+  actual-shape Qwen4 and MoE double-reference tests pass.
+
+## Addendum 10: GDN packed-stride conv/delta without gathers (2027-01-01)
+
+- Removed all four `gather_rows` copies per Qwen4 GDN prefill layer
+  (`conv`, `z`, `beta`, `alpha`). `gdn_conv_silu` accepts `qkv_stride` and
+  writes dense conv output to `d_conv` while reading the packed
+  `[conv | z]` rows; `gdn_delta` accepts `z_stride` / `ab_stride` for packed z
+  and `[beta | alpha]`; `gdn_norm_gated_kernel` indexes padded z rows by token
+  stride. Decode and existing dense callers keep stride 0 defaults.
+- New `ChunkedGdnPackedStridesMatchDenseInputs` (m=257 crosses conv tiles and
+  chunk boundaries) checks packed vs dense conv/delta outputs and state
+  to 1e-6 relative.
+- Pinned 16K ABBA: GDN stage 1506.77/1559.39 -> 1398.41/1434.17 ms
+  (−117 ms, −7.6% of GDN); host runs were thermally noisy overall
+  (6325.89 vs 6624.88 ms in the clean pair), argmax 484 all runs. 2200:
+  GDN 218.19 -> 210.29 ms, total 950.78 -> 944.38 ms, argmax 300 both.
+  Full suite 234 tests, 212 passed, 22 skipped.
+- Profiling note (temporary, reverted): 16K GDN split was qkv+beta+gathers
+  ~585 ms, conv ~68 ms, delta ~551 ms (recurrence ~360, qkt ~53), out ~195 ms;
+  delta recurrence is the next GDN target. HC down+pack epilogue fusion was
+  not attempted (payload only m×260 floats, edits cannot move HC materially).
+
+## Addendum 11: packed-stride short-chunk coverage (2027-01-01)
+
+- Extended packed-vs-dense GDN coverage: main test now uses nonzero random
+  initial history and compares conv output and final history in addition to
+  delta output/state at m=257; new `ShortGdnPackedStridesMatchDenseInputs`
+  runs m=1,2,3 (non-tiled m=1, tiled hist_update m==2 / m>=3 branches) and
+  compares conv output, final history, delta output and state at 1e-6
+  relative. Full suite 235 tests, 213 passed, 22 skipped.
+- GGUF metadata check for decode accounting: Qwen4-35B-A3B has 41 blocks,
+  256 experts top-8, expert_ff 512, hidden 2048, GDN inner 4096, state 128,
+  group 16, dt_rank 32, full-attention interval 4. Decode bandwidth ceiling
+  estimates must use top-8/41 layers (not top-4/30); 19 ms/token profiler
+  numbers are sync-inflated and only useful for relative stage shares.
+
+## Addendum 12: rejected sparse/GDN ILP experiments and MTP verify blocker (2027-01-01)
+
+- **Rejected/reverted: aligned sparse shared tiles (pad 4 per 32-dim chunk,
+  float4 QK loads).** 16K pinned ABBA under heavy machine throttling:
+  attn stage 2746.54/2565.73 vs 2718.84/2579.40 ms (neutral, ~0.25%);
+  shared-memory bank throughput still bounds the kernel, and the larger
+  shared footprint buys nothing. Reverted to pad-1 layout.
+- **Rejected/reverted: multi-accumulator FP32 ILP.** GDN recurrence step1
+  4+4 accumulators regressed the 16K GDN stage in its clean isolated trial
+  (2391.0 avg vs 2414.9 ms, +1%); sparse QK 4 accumulators were also neutral
+  (attn 2291.3 vs 2311.9 ms avg, within noise). Both reverted; compiler
+  scheduling/shared-load pressure already hides the dependency chain.
+- **Measurement caveat:** during these trials the machine ran ~1.8–2x slower
+  overall (MoE ~4.1 s vs normal ~1.23 s; 10.3 s vs normal ~5.4 s), so only
+  same-session stage ABBA was used and absolute numbers are not comparable.
+ - **MTP verify blocker measured:** current `verify_drafts` calls
+  `prefill_gpu`, which reinitializes `hc_x` per chunk and has no rollback for
+  `gpu_gdn_state`, `gpu_hc_x`/HC state, or QSA KV/indexer state (existing
+  `speculative_step` snapshots only `gpu_conv_state`). Before any Qwen4 MTP
+  work, checkpoint/rollback for those states and per-row argmax verification
+  must be implemented and tested. Also 5-token prefill via the generic path
+  costs ~125 ms (tok5 profile: hc 42.5, gdn 19.6, moe 15.3 ms), so MTP
+  verification needs a dedicated small-m batched decode path, not
+  `prefill_gpu`.
+- **Decode accounting:** actual GGUF metadata is 41 blocks, 256 experts
+  top-8, hidden 2048, expert_ff 512, GDN inner 4096/state 128/group 16/
+  dt_rank 32, full-attention interval 4. Active-weight ceilings and MoE
+  streaming work must use top-8/41, not top-4/30. HC down+pack epilogue
+  fusion remains skipped: payload is only `m×260` floats.
+
+## Addendum 13: corrections to Addendum 12 (2027-01-01)
+
+- **HC rollback was stated incorrectly.** `gpu_hc_x` is per-token scratch:
+  `forward_q4_gpu` reinitializes it from the current token embedding, and
+  `prefill_q4_gpu` initializes each row from its embedding into per-chunk
+  `gpu_phc_x`. HC does not need speculative rollback and no HC snapshot code
+  should be added for it.
+- **Per-row argmax already exists.** `prefill_q4_gpu` supports
+  `all_argmax_out` and fills one argmax per row; it is not missing. The real
+  Qwen4 verify issue is that `verify_drafts` calls the generic LFM2-oriented
+  `prefill_gpu` instead of the Qwen4 batched graph, and only snapshots
+  `gpu_conv_state`. Persistent Qwen4 state needing checkpoint/restore is GDN
+  recurrent state plus QSA pooled/tail indexer state and position bookkeeping
+  (`qsa_next_pos`/owner); stale KV rows beyond a rolled-back `st.pos` are
+  ignored by future reads. Five-token generic prefill is still ~125 ms, so a
+  dedicated small-m verify path is required.
+- **Narrower ILP conclusions.** GDN step1 multi-accumulator was measured only
+  in the combined trial and regressed the GDN stage there (2391.0 vs
+  2414.9 ms avg); it was not isolated. Sparse QK multi-accumulator was neutral
+  in its isolated ABBA (attn 2291.3 vs 2311.9 ms avg), with a GDN stage drift
+  between arms of ~100 ms despite HEAD-equivalent GDN source, confirming the
+  run was machine-noisy. No claim is made that the compiler hides dependency
+  chains; no win is claimed from these trials.
+- **Sparse pad/vector A/B did not establish a win.** Attn averages were
+  2656.1 → 2649.1 ms (~0.3%) while total regressed ~117 ms under ~2x machine
+  slowdown; reverted rather than scaled by an assumed throttle factor.
+
+## Addendum 14: rejected HC M128, dense M256, and shexp fusion (2027-01-01)
+
+- **Rejected/reverted: fused HC up M128 tile (512 threads).** Pinned 16K
+  stage ABBA under the ~2x-slow machine: HC stage 664.5 avg (base) vs 665.6
+  avg (M128) ms — neutral. 512-thread block needs 27.6 KB shared and one
+  block/CU, cancelling the halved weight dequant; M64 path restored.
+- **Rejected/reverted: dense WMMA M256 tile (512 threads, 46 KB shared).**
+  Stage ABBA: GDN 2341.8 vs 2351.3 ms avg, attn 2294.1 vs 2300.6 ms avg;
+  total did not improve (base clean pair 10219 avg vs M256 10391 avg).
+  Occupancy/shared footprint cancels the halved weight dequant; M128 kept.
+- **Rejected/reverted: decode shared-expert down+add fusion.** The all-GPU
+  path could call `launch_shexp_compute(true)` to skip `add_sigmoid_scaled`,
+  but 512/gen32 ABBA was neutral (9.675 vs 9.69 ms/token) and a 256-token
+  run produced different greedy token streams: `shexp_down_add_q8_0` uses a
+  different reduction/GEMV layout from generic down+add. Matching performance
+  does not justify changed greedy output; reverted.
+- **MTP path prerequisite (corrected):** Qwen4 verify should drive
+  `prefill_q4_gpu` (already supports per-row `all_argmax_out`) with
+  checkpoint/restore of persistent GDN recurrent state and QSA pooled/tail
+  plus `qsa_next_pos` bookkeeping; HC needs no rollback. Generic small-m
+  prefill is ~125 ms for 5 tokens, so verification needs a dedicated small-m
+  batched path before MTP can be a decode win.
+
+## Addendum 15: narrowing Addendum 14 claims (2027-01-01)
+
+- **HC up M128:** the measurement only shows a neutral 16K HC stage
+  (base 664.5 avg vs M128 665.6 avg ms). No profiler evidence establishes
+  one block/CU or that occupancy cancelled the weight-dequant reduction;
+  those causal explanations are withdrawn. The tile was reverted because it
+  showed no gain.
+- **Dense M256:** the measurement only shows GDN 2341.8 vs 2351.3 ms avg,
+  attn 2294.1 vs 2300.6 ms avg, and total 10219 vs 10391 ms avg in the clean
+  pair (no improvement/regression). The occupancy/shared-footprint explanation
+  is withdrawn; the change was reverted for lack of a measured win.
+- **shexp down+add fusion:** 512/gen32 ABBA was neutral (9.675 vs 9.69
+  ms/token), and one 256-token baseline-vs-new comparison produced different
+  greedy token streams. The divergence was not localized and the baseline was
+  not repeated to confirm determinism, so attributing it to the
+  `shexp_down_add_q8_0` reduction layout is unproven. Recorded facts: neutral
+  timing plus observed different streams; fusion reverted.
+- **Verification after reverts:** clean HEAD rebuilt sequentially and full
+  suite rerun: 235 tests, 213 passed, 22 skipped.
+
+## Addendum 16: accepted two-head-per-warp scalar sparse attention (2027-01-01)
+
+- **Change:** default FP32 sparse attention (`sparse_attn_2h_kernel`) packs two
+  query heads per warp (4 warps / 128 threads per KV head) so each shared K/V
+  load feeds both heads; source operation order per head is kept. Opt-in
+  `fp16_qk`, `legacy_prefill`, and WMMA Int4 paths keep their old kernels.
+- **Correctness:** existing CPU parity test passes for all four KV dtypes
+  (<=1e-4 vs legacy, <=6e-3 vs CPU). Direct same-run comparison of the new
+  kernel against the old one-head ILP kernel is **1e-6 relative parity, not
+  bitwise**: measured max absolute delta is 1.1175870895385742e-08 for all
+  four KV dtypes (Fp32/Fp16/Int8/Int4, recorded as gtest XML properties);
+  compiler scheduling changes FP32 rounding slightly. Tail-width test now also
+  checks the scalar default kernel at widths 1..33 and 2033..2051. Full suite:
+  235 tests, 213 passed, 22 skipped.
+- **Full-model dump check:** `--dump` on 2200 tokens is nondeterministic even
+  baseline-vs-baseline in fresh processes (all 248320 logits differ, max
+  |diff| 2.03), so full-logit bit-identity is not a usable oracle on this
+  setup; argmax stays 300 for both arms. Do not describe the two-head kernel
+  as lossless or bit-identical; it is FP32 with 1e-6 relative kernel parity.
+- **Pinned 16K stage ABBA** (machine ~2x slow, three alternating pairs):
+  attn base 2456.89 / 2328.33 / 2221.58 ms (avg 2335.6) vs two-head
+  2175.47 / 1885.50 / 1893.89 ms (avg 1985.0) = -350.6 ms (-15.0% attn).
+  All runs argmax 484. Other stages and totals were noisy between arms, so
+  only the repeated attn-stage reduction is claimed.
+
+## Addendum 17: fused decode HC combine+RMS and shared-expert epilogues (2027-01-01)
+
+- **HC combine + next-mix RMSNorm:** new `hc_combine_rms` writes the updated
+  HC streams and the normalized next-mix `xn` in one 4-block launch, removing
+  one `rms_norm` launch per HC mix (80 launches/token). PLE injection clears
+  `hc_norm_ready` so the PLE-touched layer recomputes its norm. Parity against
+  old `hc_combine` + `rms_norm` within 1e-5.
+- **Shared expert:** `shexp_gate_up_silu_q8_0` computes paired gate/up Q8_0
+  rows and applies `silu(gate)*up` in one launch (grid `(n_ff+3)/4` = 128
+  blocks for n_ff=512; a first 64-block two-pair layout was slower and was
+  corrected); `shexp_down_add_moe_q8_0` fuses routed-expert weighted
+  sum with shared down + sigmoid add when `moe_gpu_layer` skips its
+  weighted-sum launch. Parity tests: gate/up fused vs GEMV+silu_mul <=1e-5,
+  fused down vs two-pass sequence <=5e-4 relative; both pass.
+- **Pinned decode A/B** (512-token prompt, gen64, `--gpu-argmax`, alternating
+  pairs): base 9.59/9.43 ms/token (avg 9.51) vs fused 9.18/9.23 ms/token
+  (avg 9.205) = -0.305 ms/token (-3.2%). This bundles all three decode
+  fusions; per-fusion contributions were not isolated.
+- **Verification:** full suite 235 tests, 213 passed, 22 skipped.
+
+## Addendum 18: rejected HC paired-row and compact-int8-shared sparse trials; top-2 fusion test (2027-01-01)
+
+- **Rejected/reverted: HC down two-rows-per-block sharing x loads.** Same math
+  and wave order as the one-row kernel, but pinned gen64 decode was neutral
+  (base 9.48/9.85 ms/token vs pair 9.60/9.70, avg 9.665 vs 9.65) — the
+  halved x L2 traffic did not compensate for halved block count/occupancy.
+- **Rejected/reverted: compact int8 int4 shared KV sparse kernel.** Storing
+  K/V nibbles as int8 plus per-32 scales did not win: 16K attn runs
+  2231.30/2168.74 ms vs baseline 2267.99/1772.27 ms; even the best new run
+  was slower than the clean baseline, and totals were neutral/slower
+  (10117/10170 vs 10555/9635 ms). Register/shared savings did not translate
+  to occupancy or shared-bandwidth gains; branch closed.
+- **Strengthened test for fused shexp down + routed sum:** prior test used
+  top-1 with weight 1.0; extended to top-2 with unequal softmax weights and
+  `d_gu=4*n_ff`, `d_down=2*n_embd`, `d_aq_down=2*(n_ff/256)`, comparing
+  `moe_gpu_layer(skip_weighted_sum)` + `shexp_down_add_moe_q8_0(count=2)`
+  against the old weighted-sum + shexp-down sequence. Passes; full suite
+  rerun after reverts: 235 tests, 213 passed, 22 skipped.
+
+## Addendum 19: exact tiled BF16 QSA projection; rejected recurrence/shared trials (2027-01-01)
+
+- **Accepted: tiled exact-order BF16 QSA projection.** Prefill's
+  `qsa_bf16_proj` was a per-token warp GEMV rereading the whole BF16 weight
+  matrix for every token (16K sub-profile: idx_k proj 93.6 ms + idx_q proj
+  289.5 ms, norm/rope only 6.3 ms, append 5.1 ms). New
+  `bf16_proj_tiled_kernel<PreRounded,T=8,R=4>` loads 8 token rows of BF16 x
+  once into shared memory (32 KB) and each warp reuses them across 4 output
+  rows, preserving the naive per-output accumulation and warp reduction order.
+  Bitwise test vs naive at m=2048, rows 128 and 512: 0 differing floats.
+  A WMMA BF16 fast path was also tried first but measured max abs delta
+  4.88e-4 / 7.32e-4 and max rel 1.99e-4 / 2.17e-4 (rows 128/512), so it was
+  not adopted; the exact tiled kernel is default and lossless.
+- **Pinned 16K ABBA** (base 7894cda vs tiled): total 5266.75/5261.07 →
+  4977.66/4977.57 ms (−286.3 ms, −5.44%), attn 1487.31/1487.90 →
+  1197.36/1197.59 ms (−290.1 ms, −19.5%), prefill 3112 → 3291 tok/s.
+  Argmax 484 all runs. 2200 ABBA: total 768.3/767.4 → 762.3/740.1 ms
+  (argmax 300 all; smaller gain because chunk 1 has no QSA index projections).
+- **Rejected/reverted: GDN recurrence shared W/q cache.** Loading W and q
+  token rows into padded shared arrays per chunk regressed: 16K sub-profile
+  delta 564.46 → 681.40 ms, GDN 1360.8 → 1457.1 ms. Reverted; the cause was
+  not isolated.
+- **Rejected/reverted: sparse attention 4-head-per-warp** (attn 1838/1744 vs
+  two-head 1517/1470 ms) and **float4 shared-load Int4 two-head**
+  (attn 1492/1500 vs 1479/1483 ms, neutral/slower). Reverted.
+- **Verification:** full suite after final revert/build: 235 tests, 213
+  passed, 22 skipped.
+
+## Addendum 20: isolated GDN recurrence step-1 ILP4 rejected (2027-01-01)
+
+- **Rejected/reverted: four-accumulator GDN recurrence step-1 dot chains.**
+  Splitting the 4-lane float4 nested FMA chain into 8 independent accumulators
+  (dw0..3, dq0..3) passed `ChunkedGdnPrefillMatchesSerialRef`, but pinned 16K
+  ABBA was neutral: GDN 1252.80/1248.15 avg 1250.5 (base) vs
+  1210.18/1278.50 avg 1244.3 (ILP4), with three of four runs under a
+  severe machine throttle (moe ~3990 ms vs 1262 in the clean run). No stage
+  win was established; original nested-FMA order restored to keep exact
+  recurrence summation order.
+- **Current clean 16K prefill (tiled BF16 QSA path):** one unthrottled run
+  measured total 4889.43 ms = 3351 tok/s, argmax 484; GDN 1278.5, attn 1188.6,
+  hc 508.5, moe 1262.4, shexp 163.2. Target 4k prefill still needs ~0.8 s.
+
+## Addendum 21: GDN qkt shared shrink + vectorized MoE scatter; rejected GDN trials (2027-01-01)
+
+- **GDN qkt kernel templated to CHUNK=8 shared size.** The qkt kernel always
+  ran with CHUNK=8 but allocated/initialized 16 rows (`sQ/sK[16][132]`,
+  16.9 KB, loading 2048 entries). Templating on the actual chunk size halves
+  shared memory and load loop; parity test passes. 16K ABBA: GDN
+  1287.67/1287.90 → 1275.76/1272.81 ms (avg ~−13.5 ms).
+- **Vectorized MoE scatter-add.** `moe_scatter_add_vec4_kernel` processes four
+  columns per thread with float4 source/destination loads when cols%4==0;
+  same k-order accumulation. New `MoeScatterAddVec4MatchesReference` test
+  (m=17, nu=8, cols=516, masked slots) passes. MoE stage 1267.79/1271.98 →
+  1265.68/1263.68 ms. Total 16K ABBA 4876.92/4893.13 → 4870.49/4859.50 ms
+  (~−20 ms), argmax 484 all runs.
+- **Rejected/reverted: GDN recurrence 4-lane token cooperation.** Mapping
+  lanes to 32-dim slices reduced unique W/q bytes but made global loads
+  strided: GDN 1270.10/1288.26 → 1988.04/2059.34 ms; reverted.
+- **Rejected/reverted: serial thread-0 GDN triangular inversion.** Replacing
+  the 7 per-row barriers in `gdn_chunk_coeffs_kernel` with one serial thread
+  was slightly slower (GDN 1272.95 → 1286.10 ms avg); reverted.
+- **Verification:** build + targeted parity + full suite (236 tests) after
+  final edits.
+
+## Addendum 22: correction to Addendum 21 — qkt/scatter trials neutral and reverted (2027-01-01)
+
+- **Addendum 21 overclaimed a perf win.** The qkt8 + vec4-scatter run measured
+  total 4876.92/4893.13 → 4870.49/4859.50 ms in different binaries with
+  profile synchronization; the 20 ms delta is below run-to-run noise and no
+  same-binary switch or unprofiled median was collected. Both code changes
+  and the scatter test are reverted; recorded as **neutral / unproven**, not
+  a perf result.
+- **GDN delta sub-breakdown (sync-instrumented `KATA_GDN_SUB` profile, one
+  throttled 16K run; includes sync overhead):** l2=52.2, coeff=103.8,
+  qkt=49.9, recurrence=355.7, norm=55.1 ms. This motivated recurrence work,
+  not another sparse micro-tile.
+- **Rejected/reverted GDN recurrence 4-lane token cooperation:** GDN
+  1270.10/1288.26 → 1988.04/2059.34 ms. Reverted. The explanation that
+  strided/uncoalesced W/q transactions caused the regression is a hypothesis,
+  not proven by a counter measurement.
+- **Rejected/reverted GDN serial thread-0 triangular inversion:** GDN
+  1272.95 → 1286.10 ms avg. Reverted.
+- **Verification after reverts:** rebuild + full suite (235 tests).
+
+## Addendum 23: fused decode MoE router+quant; rejected GDN 8x4 mapping (2027-01-01)
+
+- **Accepted: fused E=256 MoE router GEMV + q8_K activation quantisation.**
+  `moe_router_quant_e256_kernel` runs router blocks `[0,n_expert)` and quant
+  blocks `[n_expert, n_expert+n_embd/256)` in one 256-thread launch, copying
+  the exact arithmetic and shared reductions of the two replaced kernels.
+  Config arm `KATA_MOE_ROUTER_FUSE=0` (resolved once in `resolve_config`,
+  described, config test added); parity test `MoeRouterQuantFuseMatchesSeparate`
+  compares fused vs separate on n_exp=66 and passes 1e-6 relative.
+  Same-binary pinned unprofiled decode gen256 (512 prompt, --gpu-argmax):
+  arm off 8.34/8.34/8.35 ms/token (median 8.34), arm on
+  8.28/8.30/8.34 (median 8.30), ~0.48% smaller; recorded as a small win with
+  the median separation, not a large claim.
+- **Rejected/reverted: GDN 8-row x 4-token warp mapping for recurrence step1**
+  (advisory proposal): parity passes, 16K ABBA GDN 1281.59/1295.80 →
+  1439.83/1446.04 ms, total 4857/4887 → 5008/5028 ms. Reverted.
+- **Verification:** full suite after final edits (237 tests).
+
+## Addendum 24: MoE router fusion bitwise parity; warm small-m PLE measurement (2027-01-01)
+
+- **MoE router fusion test strengthened to bitwise equality.** Both arms
+  (`fuse_router_quant=false/true`) now compare final MoE outputs with memcmp on
+  n_exp=66; all outputs are bitwise identical. Same-binary pinned gen256
+  measurement from Addendum 23 remains the perf datum.
+- **PLE small-m cost resolved: not a persistent blocker.** The earlier 61 ms
+  PLE on 5-token prefill was cold first-touch/page-cache cost. Warm in-process
+  runs with `--ubatch 5` (5 vs 10 tokens, subtracting chunk 1):
+  tok5 total 105.42/112.16 ms with `ple=0.97/1.19 ms`; two 5-token chunks
+  total 188.50 ms with `ple=1.87 ms` (warm second chunk ~0.9 ms). PLE per token
+  is ~0.2 ms, matching decode.
+- **Warm m=5 prefill is still 110–112 ms** (hc 32–34, gdn 19–21, moe 13.6–14.9,
+  shexp 8.6–9.1, attn 5.9–6.1 ms), versus ~5×8.34=41.7 ms for five serial
+  decode tokens. A dedicated small-m WMMA verify path (not generic prefill) is
+  still required before speculative/MTP verification can win.
+- **Verification:** full suite after test edit (237 tests).
+
+## Addendum 25: correction to Addendum 24 PLE wording (2027-01-01)
+
+- Addendum 24 attributed the earlier 61 ms PLE measurement to cold
+  first-touch/page-cache, but the tok5/tok10 runs were separate fresh
+  processes and did not isolate page cache or first-touch. Recorded fact
+  only: in the current runs PLE is ~0.9–1.9 ms for 5 tokens and is not a
+  persistent blocker; the cause of the earlier 61 ms measurement is not
+  established.
+
+## Addendum 26: 64-bit qs loads in IQ4_XS decode GEMV (2027-01-01)
+
+- `iq4_xs_block_dot_q8` now loads each 16-byte qs group with two 64-bit
+  loads instead of 16 byte loads and keeps the same table lookup / sdot4 /
+  accumulation order. Extended `TypedQuantDequantAndGemvMatchCpu` with a
+  direct `gemv_iq4_xs_q8_K_ptrs` check against dequant×q8 reference (passes).
+- Pinned unprofiled gen256 decode (512 prompt, --gpu-argmax), alternating
+  pairs across 2 sessions: base 8.39/8.34/8.35/8.36 ms/token vs IQ4-vec
+  8.30/8.30/8.31/8.33 ms/token (medians 8.355 → 8.305, ~0.6%). Recorded as
+  a small local win; target 200 tok/s still requires structural changes.
+- **Verification:** full suite after final edit (237 tests).
+
+## Addendum 27: HIP-event decode stage breakdown; rejected q8 quantize rewrites (2027-01-01)
+
+- Temporary HIP-event instrumentation (no profiler syncs; 512 prompt, gen9,
+  --gpu-argmax) measured true per-token stage times: ple 0.21, hc 1.12,
+  attn 1.18, gdn 2.28, moe_gpu 1.95–2.19, shexp 1.02, lm 0.65 ms
+  (sum ≈8.3 ms/token). GDN sub-times: qkv 1.10, beta 0.06, decode_step 0.45,
+  out 0.56, combine_rms 0.11 ms. qkv/out dense GEMV is the largest GDN item;
+  instrumentation was removed before commit.
+- **Rejected/reverted: q8_K quantize kernel rewrites.** Both a one-warp-per-
+  block kernel (grid nb, block32) and a 256-thread two-barrier warp-partial
+  kernel preserved parity but were slower in gen256 decode: base 8.30/8.31 vs
+  8.34/8.37 (warp) and 8.34/8.37 (two-barrier). Old 8-barrier kernel kept.
+- **IQ4_XS 64-bit qs load win (Addendum 26)** addresses qkv/out GEMV directly:
+  alternating gen256 medians 8.355 → 8.305 ms/token across two sessions.
+
+## Addendum 28: correction to Addendum 26/27 IQ4_XS perf wording (2027-01-01)
+
+- The IQ4_XS 64-bit qs-load result is reclassified from "win" to an
+  **observed ~0.6% difference**: units were different binaries and only four
+  gen256 samples per arm across two sessions; it was not isolated with a
+  same-binary switch and is not established beyond noise. Corrected wording:
+  base timings are 8.39/8.34/8.35/8.36 ms/token; IQ4_XS-vec timings are
+  8.30/8.30/8.31/8.33 ms/token. Arithmetic parity against the dequant×q8
+  reference is tested separately.
+- The earlier IQ4_XS reference-test failure was a test bug (`w_deq` held only
+  the last row); dequantizing the row inside the loop fixed it and the new
+  kernel passes the direct ptr-kernel reference test.
+- Tracked worktree audit: no temporary event profiler, no q8 warp/two-barrier
+  kernel, no GDN lane/8x4 experiments remain.
+# kata
+
+LLM inference engine for weak and memory-limited hardware. C++20, no external
+runtime dependencies.
+
+## Status
+
+Hybrid CPU/HIP (RDNA3 `gfx1100`) inference for `lfm2moe` (attention + shortconv),
+`qwen35` (Gated DeltaNet + periodic Gated Full Attention), and `qwen4exp` (4-stream
+Hyper-Connections, PLE, GDN, 256-expert MoE), with heatmap-based
+hybrid placement (per-stage CPU vs VRAM residency), BPE tokenizer loaded from the
+GGUF, an OpenAI-compatible HTTP/SSE server, and optional rocBLAS/hipBLASLt loaded
+at runtime (`KATA_USE_ROCBLAS` / `KATA_USE_HIPBLASLT`).
+
+## Build
+
+Windows/ROCm committed trees use **MinGW Makefiles**:
+
+    cmake -S . -B build -G "MinGW Makefiles"          # CPU: KATA_HIP=OFF
+    cmake --build build --target kata_tests kata_run bench_gemv
+    ./build/kata_tests
+
+HIP tree: `cmake -S . -B build-hip -G "MinGW Makefiles" -DKATA_HIP=ON -DKATA_HIP_ARCH=gfx1100`.
+
+HIP runtime lookup: `hip_backend.cpp` resolves `amdhip64_7.dll`, `rocblas.dll` and
+`hipblaslt.dll` via env override -> bare DLL name -> `$ROCM_PATH`/`$HIP_PATH` -> the
+executable's own directory. On this machine the HIP binaries only start from
+`C:\Program Files\AMD\ROCm\6.4\bin\`; launched from `build-hip\` the runtime reports
+`mem e=1 free=0.00GB` and no device is found. Copy `kata_run.exe` / `kata_tests.exe`
+into that bin directory (or set `ROCM_PATH` / `HIP_PATH`, `KATA_ROCBLAS_PATH`,
+`KATA_HIPBLASLT_PATH`) rather than editing the loader.
+
+## Run
+
+    ./build/kata_run <model.gguf> <tok,tok,...> [--n-ctx N] [--gen N]
+    ./build/kata_run <model.gguf> --serve [--host 127.0.0.1] [--port 8080]   # HTTP/SSE
+
+Measured numbers are only comparable under the protocol in
+docs/experiments/EXP-0106.md: idle machine, `--vram-mb 19000`, `--temp 0`, `--gen 64`,
+discard the first 8 tokens (cold expert pages), median of 7, stage times recorded.
+Background desktop load moves `moe_cpu` from 3.5 to 22 ms/token, i.e. it halves the
+reported decode rate without any code change.
+
+## Layout
+
+    include/kata/   public headers: types, quant, cpu, backend, device, placement, model
+    src/            implementation (src/hip/ = RDNA3 kernels)
+    bench/          benchmark harnesses
+    tests/          gtest suites
+    docs/           experiment log, research, architecture
+
+## Rules
+
+Every change: one task, built, tested, measured, documented. See
+docs/experiments/EXPERIMENT_LOG.md.
+# Qwen4-35B-A3B on 3x Tesla V100 (q4_lite)
+
+Qwen4-35B-A3B is the first public model on the `qwen4exp` architecture at the `q4_lite` shape.  The engine has the
+shape (`-DSTRATA_GEOMETRY=q4_lite`); the published GGUF needs three conversions first.  This page is the recipe that
+ran on 3x V100-PCIE-16GB (GPUs 1-3, 48 GiB total), CUDA 12.6, engine 0.1.73.
+
+## 0. One engine (release 0.2.32; AMD release 0.2.34)
+
+Owner decisions 2026-12-14 (NVIDIA, Intel Arc, Mac) and 2026-12-16 (AMD): every Qwen4-35B-A3B case runs on the main `strata` engine, and `strata-q4-lite` is in no package.
+
+| Backend | Compact / Balanced / Ultra (`.strata`) | UD and GSQ-RCO GGUF builds |
+|---|---|---|
+| NVIDIA (CUDA) | main `strata`, always: the dense half is converted once at install, the routed experts run in place from the `.strata` file (the ones that do not fit the card stay in host RAM and run on the CPU pool). No rule about the card, the RAM, the file (v2 or v3), pictures or several requests at once. | `strata` |
+| AMD (HIP) | main `strata`, always (0.2.34): every card class, one request or several (the main route's `--batch N`; the default stays one request, as strata-q4-lite's was). Loop on the AMD main route comes with its own gate. 0.2.33 moved only the gated classes (gfx12, gfx11 + gfx1151, gfx103) and kept strata-q4-lite for any other card, several requests and `STRATA_QWEN4_ON_MAIN=0`. | `strata` |
+| Intel Arc (SYCL) | main `strata`, always, with pictures read by the package's CPU `strata-vision` (capability word `strata_vision`; an older 0.1.79 / 0.1.80 package has no reader: pictures off until the engine is updated) and no Loop. The tiers are listed after the UD builds, which stay the recommendation. | `strata` |
+| Mac (Metal) | `strata` through the converted GGUF (unchanged) | `strata` |
+
+- The switch in code is `qwen4_family.Q4LITE_BACKENDS = ()`; in packaging it is `package_engine.Q4LITE_PACKAGE_BACKENDS = ()` (a q4_lite package that contains `strata-q4-lite` is refused), and no build script builds it. A hip q4_lite package needs `MIN_RUNTIME` (0.1.84): an older Control keeps its older package.
+- A saved run config that still names `strata-q4-lite` moves to the main engine by itself (first Load in the app, `strata models move-to-main`, `strata update`, or the server start itself: serve/qwen4_kind.move_before_start); nothing is downloaded for the move, and a start never runs strata-q4-lite (a move that cannot happen ends the start with one line).
+  An installed engine older than the main route (no `strata_on_main` word) holds the move back and the Models page says "needs a newer engine".
+- The default number of requests at once on NVIDIA is the fitted one (`qwen4_family.parallel_for`: the q4-lite rule's number for the card and context, at most 8, the batch window); on AMD it is one (`MAIN_PARALLEL_DEFAULT_ONE`). The person can ask for more (`--batch N`, see "Several requests at once on the main route" below). The rule's inputs are q4-lite's and are used as they are: the conservative side for the main route.
+- `STRATA_QWEN4_ON_MAIN` is retired (0.2.34): no code reads it.
+
+## 1. Build
+
+```sh
+cmake -S engine -B build-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF \
+      -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=70 \
+      -DSTRATA_GEOMETRY=q4_lite
+cmake --build build-q4lite --target strata -j 10
+```
+
+## 2. The trunk view and the pack
+
+The published file is `block_count` 41 (40 trunk + the in-file MTP block `blk.40`) and uses llama.cpp's merged
+tensors.  Write the 40-block trunk view, then pack it:
+
+```sh
+python terminal/tools/qwen4_split_gguf.py \
+    --gguf Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+    --out  qwen4-35b-a3b-trunk40.gguf
+
+python terminal/tools/iq_pack.py \
+    --gguf qwen4-35b-a3b-trunk40.gguf --out pack-trunk40 --compat-bf16
+```
+
+`qwen4_split_gguf.py` cuts `block_count`, `nextn_predict_layers`, `compress_ratios` and `recurrent_layers` to the
+trunk and splits `attn_qkv_gate` / `ssm_beta_alpha` / `hc_*_down_inject` along the output dimension in llama.cpp's
+order.  A quantized row is self-contained, so the parts are byte-exact slices of the source - Q8_0/Q5_K/Q4_K/IQ4_XS
+bytes are not re-quantized.  The PLE/engram table (`per_layer_token_embd.weight`, 11.5 GB, IQ4_NL) stays in the
+original shard 2 and is read with `--ple-gguf`.
+
+## 3. Run
+
+```JSON
+{
+ "exe": "build-q4lite/strata",
+ "args": ["--pack", "pack-trunk40",
+          "--native", "qwen4-35b-a3b-trunk40.gguf",
+          "--native-dense-gguf", "qwen4-35b-a3b-trunk40.gguf",
+          "--ple-gguf", "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+          "--expert-profile", "expert-profile.bin",
+          "--expert-cache", "auto", "--prefill", "4096",
+          "--max-context", "32768", "--kv", "fp16",
+          "--spec", "2", "--vram-reserve-mib", "512"],
+ "gpu": [1, 2, 3], "layer_split": "auto",
+ "env": {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "STRATA_NO_ARENA_THP": "1"}
+}
+```
+
+`--native-dense-gguf` must name the trunk view: with only `--native` the engine adds the `--ple-gguf` file to the
+dense list as well, and every tensor it holds twice is refused as a duplicate.  `--ple-gguf` is **shard 2** (the
+file that holds `per_layer_token_embd.weight`), not shard 1.
+
+The expert profile is a uniform 40 x 256 ranking (the pack's table; `tools/make_profile.py --no-base --n-layer 40 --n-expert 256`).
+
+## 4. Measured
+
+3x V100-PCIE-16GB, layer split 12/14/14 (0-11, 12-25, 26-39), `--kv fp16`, `--prefill 4096`, Q4_K_M.
+`tools/strata_bench.py`, 2 runs, thinking off:
+
+| Test | Result |
+| --- | --- |
+| chat decode (100 tokens) | 100.6-104.3 tok/s, first token 0.30-0.42 s |
+| 4K prompt | 2,550-2,626 tok/s, first token 1.55-1.60 s |
+| 16K prompt | 4,490-4,756 tok/s, first token 3.41-3.61 s |
+| agent turn decode | 98.8 tok/s median, cache hit 70.7% |
+
+Native context (`--max-context 1048576 --kv int8 --kv-resident 20480`): 1,048,576 cells live; a 1,035,830-token
+prompt answered its needle correctly after reading 560,694 new tokens at 2,883 tok/s (475,136 reused), 110 tok/s
+decode.  480,822-token prompt: 4,583 tok/s, 87 s.  94,518-token prompt: 6,327 tok/s, 15 s.  Pinned K/V for the full
+context is 3.09 GiB.
+
+Raw report: [2026-12-03-qwen4-35b-a3b-3x-v100](bench-results/2026-12-03-qwen4-35b-a3b-3x-v100/README.md).
+
+## 5. Not yet
+
+- **MTP drafting.** The published `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` sidecar is a 41-block `qwen4exp` file whose
+  block uses `nextn.hc_head_down/up/norm`; the current runtime (`core/mtp.cpp`) is Flash-Next's `fc_*` layout.  The
+  engine runs without it (`--spec 2` still gives lookup drafting; 2-5 drafts/check accepted on the probes above).
+- **KV formats.** `--kv fp16|int8|fp8|k8v4|q4_0`. Only the 10 full-attention layers have a cache (2 KV heads x 256), so the cache is small: per token 20,480 B in fp16,
+  10,560 B in int8 and fp8 (one fp16 scale per 64 values), 8,160 B in k8v4 (int8 K, rotated 4-bit V), 5,760 B in q4_0; at 32K tokens 0.62 / 0.32 / 0.32 / 0.25 / 0.18 GiB, at 256K 5.0 / 2.6 / 2.6 / 2.0 / 1.4 GiB.
+  fp8 is E4M3 with the int8 pool layout (CUDA, builds with the q4_lite geometry). Measured on UD-Q4_K_XL (RTX A6000, 36 probes, KL against the fp16-KV run of the same engine):
+  int8 0.0070, fp8 0.0080, k8v4 0.0101, q4_0 0.0113; the needle at 4K and 32K is found in every format; int8 prompt processing is the fastest (3,604 against 2,841 tok/s at 32K), decode is the same within noise.
+  The recommended default for this path is int8.
+
+## 6. Multi-GPU and parallel slots (all measured)
+
+Every run is `--kv int8`, thinking off, GPUs 1-3 (GPU 0 stays on the production NAMD job), stock `strata_bench.py`
+suite unless marked "concurrency" (8 simultaneous 128-token requests through `/v1/chat/completions`).
+
+### Default suite, one request at a time (c=1), 256K context
+
+| Cards | chat decode | 4K prompt | 16K prompt | agent decode |
+| --- | ---: | ---: | ---: | ---: |
+| 2x V100 | 101.7 tok/s (TTFT 0.28 s) | 2,548 tok/s (1.61 s) | 4,083 tok/s (3.98 s) | 96.7 tok/s |
+| 1x V100 | 77.8 tok/s | 2,498 tok/s | 2,606 tok/s | 81.0 tok/s |
+
+Raw reports: [2x V100](bench-results/2026-12-03-qwen4-35b-a3b-2x-v100/README.md),
+[1x V100](bench-results/2026-12-03-qwen4-35b-a3b-1x-v100/README.md).
+
+### Parallel streams (3x V100)
+
+| Config | Total KV | Per stream | Aggregate decode | Per stream |
+| --- | ---: | ---: | ---: | ---: |
+| 4 slots, 256K total | 262,144 | 65,536 | 166.6 tok/s | 47-72 tok/s |
+| 8 slots, 256K total (mini) | 262,144 | 32,768 | 205.0 tok/s | 28-50 tok/s |
+| 8 slots, 1M total | 1,048,576 | 131,072 | 200.2 tok/s | 24-51 tok/s |
+
+The 8-slot 1M run keeps the K/V in 1.29 GiB of pinned RAM per slot (10.3 GiB total), the expert arena in
+RAM, and lands at 10.2 / 11.5 / 13.1 GiB of the three cards' 16 GiB.  Two cards at the same 256K/8 slots:
+218.5 tok/s aggregate, 13.9 / 14.5 GiB used.
+
+### Several requests at once on the main route (`--batch N`, NVIDIA)
+
+A tier that runs on the main `strata` engine (v3 Compact and Balanced where they do not fit the card, installed v2 files on NVIDIA) takes several chats at once with the engine's batch slots (`"parallel": N`, the Terminal's
+`--parallel N`, the app's Concurrent requests; the server writes `--batch N`, up to 8 slots). The MTP drafter runs while one chat is active; with several, every chat decodes one token a step (`--batch-mtp` is opt-in and did not help
+when every expert is in VRAM). Pictures work in any chat; the reader runs beside the slots. The slots' K/V is mapped on demand (the engine's default for `.strata` tiers since 0.1.80): before, every slot reserved the whole context
+(1.55 GiB at 128K) and 4 chats on a 24 GB card ran at 17 tok/s each.
+
+Measured 2026-12-14, RTX 4090 24 GB, Linux, v3 Compact, through the real server (`serve/server.py --engine strata`), greedy, thinking off, 200 tokens, N chats started together, prompts of about 1K and 8K tokens, three
+repetitions after a warm-up one, medians. Aggregate tok/s includes reading the prompts; per-chat decode tok/s at the 1K prompt. The card held to 16 and 12 GB by a VRAM ballast.
+
+| card | N | main, aggregate 1K / 8K | main, per chat | strata-q4-lite `--parallel N`, aggregate 1K / 8K | q4-lite, per chat |
+|---|---|---|---|---|---|
+| 24 GB | 2 | 182 / 89 | 117 | 170 / 84 | 105 |
+| 24 GB | 3 | 218 / 94 | 96 | 214 / 98 | 88 |
+| 24 GB | 4 | 239 / 95 | 80 | 245 / 103 | 79 |
+| 16 GB | 2 | 145 / 76 | 95 | 120 / 46 | 80 |
+| 16 GB | 3 | 163 / 62 | 73 | 123 / 40 | 58 |
+| 16 GB | 4 | 181 / 82 | 64 | 120 / 36 | 45 |
+| 12 GB | 2 | 106 / 63 | 71 | 51 / 15 | 40 |
+| 12 GB | 3 | 117 / 66 | 54 | 56 / 16 | 28 |
+| 12 GB | 4 | 122 / 66 | 42 | 43 / 13 | 15 |
+
+Answers: with the whole experts in VRAM, three of four chats equal their solo answers under greedy decoding (the engine's `tools/batch_test.py`, 200 tokens, 4 slots and 2 slots); the fourth flips at token 7 in the batch window, also with
+the old static slots at 2 slots. Where the experts do not fit the card, CPU and GPU round misses differently and a chat's tokens can differ from run to run.
+
+## 7. 2M total KV across 8 streams (optimization pass)
+
+Target: 8 slots x 262,144 cells = 2,097,152 total, int8 KV, KV pinned in RAM, prefill strong, decode good for
+several users.  Config: `strata-qwen4-35b-a3b-2m-8s.json` (8 slots, `--kv int8 --kv-resident 20480
+--prefill 2048 --no-prefill-borrow --vram-reserve-mib 256`, `STRATA_BATCH_DECODE_SHARE=2.0`, GPUs 1-3).
+
+`--expert-cache auto` fits **all 10,240 profiled pairs** (3,072 + 3,584 + 3,584 slots, 5.31 / 6.34 / 7.11 GiB), so
+no expert misses are left to buy with VRAM; the free 2.4-4.5 GiB per card is prompt-path headroom.  Cards sit at
+11.5 / 12.8 / 13.6 GiB of 16.
+
+### Long decode (512 new tokens each)
+
+| Streams | Aggregate | Per stream |
+| ---: | ---: | ---: |
+| 4 | 145-181 tok/s | 62-75 tok/s (one outlier at 42) |
+| 8 | 224-250 tok/s | 35-58 tok/s |
+
+c=4 is the per-stream sweet spot (62-75 tok/s, the 50-60 target at 256K context); c=8 trades per-stream for
+aggregate throughput.
+
+### One reader + writers (45K-token prompt while 3 streams decode)
+
+The reader runs at ~5,900 tok/s (7.5 s for 44.6K tokens) and the writers fall to 9-33 tok/s during it (aggregate
+28-65 across runs).  This is compute contention, not expert-cache thrash: every expert is resident.  Tried and
+measured, none fixed it: `--batch-groups 2` (worse solo), `--prefill 8192` (same prompt speed, worse solo),
+`STRATA_BATCH_DECODE_SHARE=2.0` + `--no-prefill-borrow` (no gain here).  Interleaving decode inside a prefill
+chunk is the next engine change, not a flag.
+
+## 8. Production profile for 8 concurrent users
+
+`strata-qwen4-35b-a3b-2m-8s.json`: 8 slots x 262,144 (2M total), `--kv int8 --kv-resident 65536`,
+`--prefill 2048`, `--no-prefill-borrow`, `STRATA_BATCH_DECODE_SHARE=2.0`, `--vram-reserve-mib 256`, GPUs 1-3.
+All 10,240 expert pairs resident; cards at 11.8 / 13.1 / 15.1 GiB of 16.
+
+| Workload (512-token decodes) | Aggregate | Per stream |
+| ---: | ---: | ---: |
+| 4 streams | 136-176 tok/s | 51-81 tok/s |
+| 8 streams | 232-266 tok/s | 38-54 tok/s |
+
+### The known limit: one reader beside writers
+
+A 45K-token prompt read beside 3 decoding streams still slows the writers to 9-33 tok/s (reader ~5,900-6,000
+tok/s).  Not a cache problem: every expert is resident.  Measured and rejected: `--batch-groups 2` (solo decode
+-25%), `--batch-groups 1` (reader 2,061 tok/s, writers 4.5), `--prefill 512`/8192, decode-share 4.0,
+`STRATA_BATCH_YIELD_CHUNKS=1`, and a server-side decode-aware BYIELD (the pipelined read, which is what
+`--batch-groups > 1` uses, never yields by design; the non-pipelined path is ~3x slower end to end).
+
+The fix is engine-level continuous batching: split a prefill piece into sub-pieces and run a decode window
+between them *inside the pipeline*, with a token budget per step (the SGLang/vLLM chunked-prefill model), not a
+timer outside it.  No engine change for this is shipped here; the measurements above are the baseline for it.
+
+## 9. MTP draft layer (the published sidecar)
+
+The published `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` is a full `blk.40` + `nextn.*` block, not Flash-Next's `fc_*`
+layout.  `tools/mtp_qwen4_rt.py` converts it into a drafter runtime without engine changes:
+
+- `nextn.eh_proj` `[2N, N]` is split into `fc_embedding` (columns 0..N-1, applied to `enorm(e)`) and `fc_hidden`
+  (columns N..2N-1, per hc stream): `eh_proj·[e;h] = E·e + H·h`, which is what the runtime already computes.
+- `hc_attn_*` / `hc_ffn_*` become `attn_hyper_connection.*` / `mlp_hyper_connection.*`; the sidecar's fused
+  `down_inject` `[hc_dim, hc_lr+hc]` is split into the down matrix and the 4-row inject.
+- `nextn.hc_head_*` becomes `hyper_connection_mixer.*`; `ffn_*_shexp` becomes `mlp.shared_expert.*`; the 256 Q8_0
+  gate/up/down experts are sliced into the native `[gate | up | down]` blob (0.86 GB).
+
+Run: `python terminal/tools/mtp_qwen4_rt.py --gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --out mtp/rt`, then
+`--mtp mtp/rt --spec 4`.  The drafter is 1.96 GB of VRAM; with `STRATA_MTP_STAGE0=1` it sits on the first card.
+
+Measured (standard suite, c=1, 256K ctx, int8; MTP vs no MTP):
+
+| Cards | chat decode | agent decode | 4K prompt | 16K prompt |
+| --- | ---: | ---: | ---: | ---: |
+| 2x V100 | 116.8 vs 101.7 tok/s (+15%) | 122.6 vs 96.7 (+27%) | 2,443 vs 2,548 | 3,794 vs 4,083 |
+| 1x V100 | 82.7 vs 77.8 (+6%) | 102.5 vs 81.0 (+27%) | 2,406 vs 2,498 | 2,527 vs 2,606 |
+
+Draft acceptance is 40.3% at `--spec 4` (129 drafts, 52 accepted in the smoke request).  Decode-heavy work wins;
+long prompts pay a few percent for the verify windows.
+
+Raw reports: [2x MTP](bench-results/2026-12-03-qwen4-35b-a3b-2x-v100-mtp/README.md),
+[1x MTP](bench-results/2026-12-03-qwen4-35b-a3b-1x-v100-mtp/README.md).
+
+### Explicit standalone MTP sidecars, manual BF16 fetch, and Dec 7 (`1207`) notes
+
+- **Explicit standalone MTP sidecar between releases.**  To test or pin an updated or custom MTP checkpoint between Strata releases without editing pins, pass `--mtp-sidecar PATH` to `terminal/setup.py` or set `STRATA_QWEN4_MTP_SIDECAR=PATH` (a `--gguf-file mtp=PATH` is not a sidecar: the app passes the files its folder scan recognised that way).  Precedence is `--mtp off` > `--mtp-sidecar` > `STRATA_QWEN4_MTP_SIDECAR` > pinned default.  Supported inputs: a standalone `.gguf` sidecar (packed into `<prepared>/mtp-rt-sidecar` via `tools/qwen4_mtp_rt.py --experts native`), a standalone `.safetensors` MTP checkpoint (packed via `--experts q8_0`), an already-packed runtime folder containing `dense.bin` (used directly without modifying it), or a `.strata` MTP sidecar for `.strata` / Mac Metal builds.  Setup records `qwen4_mtp_sidecar` in the run config so automatic `strata drafting refresh` / `--refresh-draft-layer` never overwrites an explicit sidecar.
+- **Manual BF16 MTP fetch, Unsloth `252c8a4e` pins, and in-place shard 1 graft.**  To pull only the 31 BF16 `mtp.*` tensors (`1,717,249,536 B`) from Qwen4-35B-A3B by HTTP range requests, pass `--family qwen4-35b-a3b` (or `--family qwen4`) to `terminal/tools/mtp_fetch.py`: `python terminal/tools/mtp_fetch.py fetch --family qwen4-35b-a3b --out <dir>` (omitting `--family`/`--repo` defaults to `Qwen/Qwen3.8-Flash-Next`).  Strata pins Unsloth's `252c8a4e` (`1207`) shard 1s and standalone MTP sidecar while continuing to accept earlier `85a51187` (`1204`) files without re-downloading, because `blk.0..39`, `output`, `token_embd`, all three PLE shard 2 files, and `mmproj-BF16.gguf` are byte-identical across both revisions.  For external tools that read `blk.40.*` inside an Unsloth shard 1 GGUF directly, Unsloth's `MTP/graft_mtp.py` patches only `blk.40.*` in place and verifies cleanly afterward; when pointing `strata launch --model-path` at a local Qwen4-35B-A3B GGUF, pass `--family qwen4-35b-a3b --model <QUANT>` alongside it.
+- **Docker Compose note.**  When adding or changing a drafter mount (such as `/mtp`) in Docker Compose, recreate the container with `docker compose up -d` instead of `docker compose restart`: `restart` reuses the existing container and its original mounts.
+- **Dec 7 (`1207`) `q4_0` packing & `--spec` note (RTX 5090 paired A/B, `UD-Q4_K_XL`, `--kv int8`, `--spec-min-p 0.5`).**  Packing `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` with `tools/qwen4_mtp_rt.py --experts q4_0` shrinks the MTP runtime from `923.4 MB` to `520.7 MB` (`-402.7 MB` VRAM, freeing space for `+193` resident experts on `UD-Q4_K_XL`, `+236` on `UD-IQ4_XS`, or `+291` on `UD-IQ3_XXS`) while running `+2.0%` faster at `T=0` (`848.7` vs `831.5 tok/s`, equal/higher acceptance `87.3%` vs `87.0%`).  Strata keeps `qwen4_fit.MTP_SPEC_DEFAULT = 3` globally because 12-24 GB cards can regress prose or code at `--spec 4`; on high-bandwidth 32 GB+ cards such as RTX 5090, `--spec 4` with `--spec-min-p 0.5` gained `+7.3%` at `T=0` (`777.0 -> 833.9 tok/s`, 6/6 workloads) and `+7.1%` at `T=0.6` (`693.6 -> 742.9 tok/s`).
+
+## 10. Vision (picture reader) on the CPU, resident in RAM
+
+Qwen4-35B-A3B ships `mmproj-BF16.gguf` (0.9 GB, `qwen3vl_merger`).  The reader that works with this model is the
+0.2.25 own-tower `strata-vision` (no llama.cpp inside); the 0.1.59 `strata-vision` binary fails on the file's
+`qwen4` tokenizer ("unknown pre-tokenizer type").  Build it from the source tree:
+
+```sh
+cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=OFF
+cmake --build build-vision --target strata-vision -j 8
+```
+
+Run it on the CPU and keep it resident (no VRAM, no unload between pictures):
+
+```json
+"vision": {
+  "exe": "build-vision/bin/strata-vision",
+  "mmproj": "mmproj-BF16.gguf",
+  "model": "qwen4-35b-a3b-trunk40.gguf",
+  "gpu": false, "max_tokens": 300, "threads": 28
+}
+```
+
+The server adds `--vision` to the engine's arguments when the section is present.  Verified with a four-quadrant
+image: "Top-left: Red / Top-right: Green / Bottom-left: Blue / Bottom-right: Yellow", 1.0 s for encode + answer,
+reader at 916 MB RSS, `images: true` in `/health`.
+
+### Concurrent read + decode (`STRATA_PIPED_CONCURRENT=1`)
+
+The engine's reader-thread path (`generate.cpp:21161`, documented in BATCHING.md) decodes while a prompt is being
+read.  It was not on in the earlier runs; with it on:
+
+| Mixed workload | Writers before | Writers now | Reader now |
+| --- | ---: | ---: | ---: |
+| 3 writers + one 45K read | 9-33 tok/s | **29-47 tok/s** | 4,442 tok/s (was 5,900) |
+| 7 writers + one 45K read | 7-14 tok/s | **22-38 tok/s** | 4,260 tok/s (was 5,900) |
+
+Solo throughput does not regress; the 8-stream 512-token decode reaches **277.7 tok/s aggregate** (best measured),
+4 streams 132 tok/s at 53-72 per stream.  The trade is the reader: it reads about 25% slower while the slots
+decode.  This is the zero-engine-change answer to "one user reading must not stop the others"; the offline
+chunked-prefill work (a decode window between chunks) is only needed if the remaining gap matters.
+
+## 11. Mixed-workload matrix, split balance, and DFlash2
+
+All on the 2M/8-stream config (8 x 256K, int8, KV pinned, MTP, vision, `STRATA_PIPED_CONCURRENT=1`).  Writers
+decode a forced 600-token counting prompt (no early EOS); readers send a unique ~45K-token prompt.
+
+| Writers + readers | Writer tok/s each | Reader prompt tok/s |
+| --- | ---: | ---: |
+| 8 + 0 | **51.7-54.1** (407-412 aggregate steady; 317 on the first run after a restart) | - |
+| 7 + 1 | 34.2-37.0 | 3,166 |
+| 6 + 2 | 32.4-32.8 | 4,156 / 4,405 |
+| 5 + 3 | 34.0-34.4 | 4,210 / 4,446 / 5,188 |
+| 4 + 4 | 41.0-41.5 | 4,133-5,201 |
+
+The 8-writer run is the target: **52-54 tok/s per stream at 256K context** (407-412 tok/s aggregate; warm runs).  Readers cost the writers throughput
+(they share the cards), but with `STRATA_PIPED_CONCURRENT=1` no writer falls below ~32 tok/s.
+
+**Split balance.** `--layer-split 12,28` (16 layers on CUDA1, 12 on the head card CUDA2) measured 389.9 tok/s
+aggregate, 50.4-53.9 per stream - slightly *worse* than the automatic split's steady 407-412.  `--batch-mtp` is
+refused on a layer split ("the pipelined groups run no slot drafts") and measured 315.7.  Both stay off.
+
+**DFlash2.** The `RadixArk/Qwen4-35B-A3B-Dflash2` checkpoint (395M, 5 GQA layers, taps `[19,23,27,31,35]`, width 8,
+Apache-2.0) packs with `tools/dflash2_pack.py`: 81 tensors, 405.4 MB (`--q4_0`) or 222.7 MB (`--q4_0 --q4_0-selector`),
+taps carried in the pack and read by `df2.tap_layers()`.  Section 13 covers the opt-in NVIDIA support on both `strata`
+(GGUF) and `strata-q4-lite` (`.strata`), the server keys, and the block-input tap; the numbers above on V100 (`sm_70`)
+are raw decode without slot drafting.
+
+## 12. 16 x 128K profile (more users, same aggregate KV)
+
+16 slots x 131,072 = 2,097,152 cells total, `--kv int8 --kv-resident 20480`, 16K answer cap, vision off.
+The win over the first 16-slot attempt is the **split and the prefill chunk**, not new engine code:
+
+- split **12,28** (CUDA1 layers 12-27, CUDA2 28-39 + head) instead of auto: every stage's expert cache now
+  holds all of its pairs (4,096 / 3,072), 16 writers **477.4 tok/s aggregate, 30.6-33.4 per stream** (auto was
+  435.9 / 28-30; `--batch-groups 4` was 413.0; prefill 4096 was 425.0; prefill 8192 + kv-resident 65536 was 162.3).
+- prefill 2048 stays the best chunk at this slot count.
+
+**Prefill (unique 32K prompts, 8 concurrent):** 5,464-5,817 tok/s per stream, **5,238 tok/s overall**.
+**16 streams x ~45.7K-token prompts (64K-context profile):** **5,214 tok/s aggregate prefill**, then **39.4-46.4
+tok/s decode per stream (one 88.3 outlier) = 751 tok/s aggregate decode** for 128-token answers.
+A fixed prompt sent from 8 streams returns byte-identical answers (conversation-cache hits make its measured
+prefill number meaningless, so only the equality is reported).
+
+### 16-slot mix matrix (128K slots, split 12,28, prefill 2048)
+
+Writers force 600-token decodes; readers send unique ~45K prompts. Per-stream figures are each request's own engine
+timings.
+
+| Writers + readers | Writer tok/s each | Reader tok/s each |
+| --- | ---: | ---: |
+| 16 + 0 | 30.6-33.4 | - |
+| 15 + 1 | 28.9-33.6 | 4,051 |
+| 14 + 2 | 23.5-34.5 | 3,849-3,994 |
+| 8 + 8 | **35.1-35.9** | 5,180-6,120 |
+| 4 + 12 | **78.2-80.1** | 5,852-6,296 |
+
+The even mix is the best writer experience: eight readers prefilling serially while eight slots decode costs the
+writers nothing (35+ tok/s each, above the all-decode 30.6-33.4), and every reader still reads at 5.2-6.1K tok/s.
+Fewer writers buy much faster per-stream decode (4+12: 78-80 tok/s). This is the profile to optimize for.
+
+## 13. DFlash2 through the server: opt-in NVIDIA drafting, config-chosen packs, and the Qwen4 tap
+
+**Built-in opt-in support on NVIDIA (`sm_75+`).**  MTP remains the `Auto` default for Qwen4-35B-A3B everywhere; on
+NVIDIA GPUs (`sm_75+`, Turing through Blackwell and DGX Spark `sm_121`) users can opt into **DFlash2** in the app's
+Drafting menu (`"drafting": "dflash2"` in the run config, or `strata drafting fetch` / `strata launch --drafting dflash2`).
+Control pins `RadixArk/Qwen4-35B-A3B-Dflash2` at revision `e2d573467f835d61d460885e34eb2b0fdd52f187` (Apache-2.0),
+verifies the SHA-256 of `config.json` and `model.safetensors`, packs `qwen4-35b-a3b-dflash2.q4_0.pack` (405.4 MB, 81
+tensors) and converts its selector codebooks locally to `qwen4-35b-a3b-dflash2.q4_0-selq4.pack` (222.7 MB) with a `.ok`
+marker under `<data_dir>/dflash2/` (separate from Flash-Next's pack files so both families coexist in one data folder).
+
+Both NVIDIA Qwen4 engine programs run the pack natively when DFlash2 is selected (and remain byte-identical to `0.1.76`
+when DFlash2 is not selected):
+
+- **`strata` (GGUF builds: Unsloth `UD-*` and ISTA-DASLab `GSQ-RCO-*`):** `Dflash2Drafter::load` (`engine/src/core/dflash2.cpp`)
+  and the CUDA DFlash2 kernels (`engine/src/kernels/cuda/dflash2.cu`) support the Qwen4 geometry (`NH=16, NKV=2, HD=128,
+  hidden=2048`, 512-wide GEMM tiles, `sm_75+`), defaulting to `--spec 6 --draft-conf 0.35` (measured best across `sm_120`,
+  `sm_89`, and 12 GB `sm_86`), including per-slot drafting under `--batch N` and narrower-window retry when a wide verify
+  window runs out of VRAM.
+- **`strata-q4-lite` (`.strata` builds: `Compact`, `Balanced`, `Ultra`):** `Q4Dflash2` (`engine/src/q4lite/q4_dflash2_bw.cu`)
+  reports `dflash2=1` in `strata-q4-lite --features` on CUDA, runs on `sm_75+` without `STRATA_NV_Q4`, defaults to
+  `--spec 5 --draft-conf 0.5`, streams tokens after every draft/verify round (`--serve`), honours `STOP` per round, drafts
+  both greedy and sampled chat requests, sizes the VRAM reserve before expert placement, and falls back cleanly to MTP (or
+  plain decode) with one log line if the pack is missing/damaged or if `--parallel > 1` is explicitly requested.
+
+On a 32 GB Intel Arc Pro B70, Control uses `strata-q4-lite` by default for Compact, Balanced and Ultra. For new setups on Intel Arc, Control selects the main SYCL engine automatically only if the tier exceeds VRAM, **Read pictures** is off, there is enough system RAM and the package supports `strata_on_main`.
+
+To use the main SYCL engine on the B70, turn off **Read pictures**, set **Concurrent requests** to 1 and set `STRATA_QWEN4_ON_MAIN=1` before starting Control.
+On Battlemage, select DFlash2 with an explicit pack and draft vocabulary in the run config. Leave the width unset to use six positions and confidence 0.35.
+
+AMD (`hip`), Mac (`metal`), and pre-Turing NVIDIA (`sm_70` V100) are not offered Qwen4 DFlash2 in the
+UI and fall back cleanly to MTP if a config requests it.
+
+**Custom config-chosen packs.**  The server also takes a run config's own drafter (`strata_control/drafting.py`):
+`"drafting": "dflash2"` with either `"draft_model": "<path>"` or
+`"dflash2": {"pack": "<path>", "family": "qwen4", "tap": "block-input"}`.  Naming the pack lifts the
+Qwen3.8-Flash-Next family gate for that config only; `pack_ready()` checks the exact file (a whole DF2P v1 pack:
+magic, version, an index whose tensors lie inside the file, and its own size + SHA-256 kept in a `.ok` marker
+beside it - there is no repository pin to compare a locally made pack with), and nothing is fetched or converted
+for it.  The pinned Flash-Next flow is byte-identical when none of the keys is present.  `"tap": "block-input"`
+adds the engine's `--draft-tap block-input`.
+
+**The tap in the engine.**  A pinned Flash-Next pack reads each target layer's completed
+output, averaged over the hyper-connection streams (`df2_tap_gr`).  The Qwen4/RadixArk checkpoint (and SGLang's
+DFLASH taps) was trained on the *next* layer's input instead: after the hyper-connection mix and per-stream
+GemmaRMSNorm, immediately before attention, shape [tokens, 2048] - vLLM captures it at `layer + 1`
+(`aux_hidden_state_layers`, qwen4_dflash2_taps.diff).  Both `strata` (`core/tap_plan.hpp`) and `strata-q4-lite`
+(`q4_dflash2_bw.cu`) support `--draft-tap output|block-input`: Flash-Next keeps `output`, and Qwen4 DFlash2 uses
+`block-input` (capturing the post-HC-mix block input of layer `target + 1`).  The Metal engine refuses the flag
+(its window writes output taps only).
+
+**The vLLM Qwen4 notes that do not apply to Strata:** the draft K/V is already a fixed ring (`kRing` 2064 slots per
+layer, ~84 MB total, independent of the context; the "1520 MiB of draft head and buffers" in the old log is the
+248320-row draft head, not K/V), so there is no full-sequence allocation to cap; the ring is the drafter's own and
+has no attention-page divisibility constraint; and the selector reads exactly the rows it computed (`ndraft_`), so
+there are no unfilled gathers to clamp.  The one measured opportunity left is QSA index sharing: Strata builds the
+top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the anchor's blocks for the draft rows
+(a speed/accuracy trade-off to measure, not a correctness fix).  Per-slot DFlash2 drafts on a layer split still
+need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
+slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
+
+## 14. ISTA-DAS GSQ-RCO files (IQ2_S, IQ3_XXS, IQ3_S, Q2_K_XL)
+
+[ISTA-DASLab's](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) GSQ-RCO GGUFs of Qwen4-35B-A3B (Apache-2.0, IST Austria) are
+ordinary GGUFs that give every tensor its own type: GSQ quantizes each tensor, RCO picks the type per tensor under a size budget.  The files
+are made with GSQ ([arXiv:2604.18556](https://arxiv.org/abs/2604.18556)) and RCO ([arXiv:2605.00649](https://arxiv.org/abs/2605.00649)); the
+model card asks users to cite both.  Strata offers all four sizes on NVIDIA (CUDA), AMD (HIP) and Intel Arc (SYCL). IQ2_S, IQ3_XXS and IQ3_S are hardware-checked on NVIDIA and AMD; Q2_K_XL has been
+hardware-run by a user on CUDA (RTX 5070 Ti, Blackwell sm_120, engine 0.1.79) - its routed types are covered by the same source files as the IQ1_S gate/up and IQ2 downs - with no AMD run yet:
+
+| File | bpw | Size | Routed gate/up types (40 layers) | Routed down types (40 layers) |
+| --- | ---: | ---: | --- | --- |
+| `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf` | 2.75 | 13.39 GB | IQ1_S 3, IQ1_M 3, IQ2_XXS 15, IQ2_XS 9, IQ2_S 3, IQ3_S 7 | IQ2_XXS 3, IQ2_XS 10, IQ2_S 9, IQ3_XXS 2, IQ3_S 16 |
+| `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | 3.25 | 15.54 GB | IQ1_M 1, IQ2_XXS 5, IQ2_XS 4, IQ2_S 9, IQ3_XXS 3, IQ3_S 18 | IQ2_XXS 1, IQ2_XS 1, IQ2_S 4, IQ3_XXS 4, IQ3_S 30 |
+| `Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf` | 3.50 | 16.61 GB | IQ1_M 1, IQ2_XXS 2, IQ2_XS 1, IQ2_S 2, IQ3_XXS 7, IQ3_S 27 | IQ2_S 1, IQ3_XXS 2, IQ3_S 37 |
+| `Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf` | 3.00 | 14.46 GB | IQ1_S 1, IQ2_XXS 9, IQ2_XS 8, IQ2_S 11, IQ3_S 10, IQ3_XXS 1, Q4_K 1 | IQ3_S 24, IQ2_XXS 3, IQ2_S 6, IQ3_XXS 3, IQ1_S 1, IQ2_XS 3, Q4_K 1 |
+
+Gate and up always share a type in a layer.  The attention and shared-expert tensors are IQ4_XS / Q4_K / Q5_K / Q6_K / Q8_0, the token embedding is
+BF16.  The file's "second shard" is the n-gram table, which the model card stores once in `ngram/` (BF16 40.96 GB or Q8_0 21.76 GB); the Q8_0
+table is the same file Control already uses as the PLE table of the Q6/Q8 quants, so it is passed with `--ple-gguf` like the other GGUF builds.
+
+**What the engine needs.**  The IQ2_XXS / IQ2_XS / IQ2_S down experts (`STRATA_D_FMTS`, #7896 and community #8051's tests) and the IQ1_S gate/up
+kernels (#8365) are in the shared CUDA/HIP source, so one source serves both vendors; the parity tests at the files' shape (n_embd 2048, expert
+FF 512, every gate/up x down pair of the two files) are `native_expert_parity_q4ista_*`, `native_grouped_parity`, `iq_multi_parity`,
+`native_expert_down_ref_test`.  Nothing about Metal or SYCL: their kernel lists lack these types, so Control does not offer the builds there.
+An engine without IQ1_S expert kernels can still read the IQ2_S file if `qwen4_split_gguf.py --iq1s-as-iq1m` writes the six IQ1_S tensors as
+IQ1_M with the same values (opt-in, #8498; the shipped engine needs no flag).
+
+**Preparing them** is the steps of section 2: the trunk view (`qwen4_split_gguf.py`, the MTP block `blk.40` is left out), `iq_pack.py --compat-bf16`,
+the uniform 40 x 256 expert profile.  Control does this at install for the builds `GSQ-RCO-IQ2_S`, `GSQ-RCO-IQ3_XXS` and `GSQ-RCO-IQ3_S` (and the abliterated versions below).
+
+**The draft layer is in the file.**  `blk.40` (Q4_K matrices, F32 norms, 0.49 GB) is the MTP block of the base model and is the same in all three files.
+Control packs it with `python terminal/tools/qwen4_mtp_rt.py --gguf <file> --out mtp-rt-blk40 --experts native` and copies `terminal/data/draft_vocab.bin`
+beside it: no sidecar download, about 0.5 GB on disk and 545 to 576 MiB of VRAM.  The start line is `--mtp mtp-rt-blk40 --spec 3 --spec-min-p 0.5`.
+
+**Measured** (R9700 32 GB, gfx1201, all 10,240 experts in VRAM, `--kv fp16`, `--spec 3`; community report
+[bench-results/2026-12-06-community-r9700-qwen4-35b-a3b-ista-gsq-rco](bench-results/2026-12-06-community-r9700-qwen4-35b-a3b-ista-gsq-rco/README.md),
+rik150188 / AI Run Lab, #8499; median short-chat decode, tok/s, with the drafter from the file; the card also drove a desktop):
+
+| File | No MTP | MTP, `--spec 3` | Engine VRAM, no MTP / MTP |
+| --- | ---: | ---: | --- |
+| IQ2_S | 85.9 | 128.9 | 13,170 / 13,892 MiB |
+| IQ3_XXS | 84.6 | 120.5 | 15,170 / 15,932 MiB |
+
+The text at temperature 0 was byte-identical with and without MTP in every start of that report.  We repeated it on an idle R9700 with the files and
+Control's own run config (`--kv int8`, 32K context, drafter packed from `blk.40`; one start per row, so read the numbers as a check, not a benchmark):
+
+| File | Variant | code / prose decode | 951-token prompt, decode | 15,675-token prompt, decode | Drafts accepted |
+| --- | --- | --- | --- | --- | ---: |
+| IQ2_S | no MTP (lookup drafts only) | 92.1 / 87.5 | 112.6 | 95.1 | 61% |
+| IQ2_S | `--spec 3` (Control's default) | 153.7 / 130.4 | 149.6 | 126.5 | 81% |
+| IQ3_XXS | no MTP | 88.6 / 85.3 | 112.0 | 91.1 | 57% |
+| IQ3_XXS | `--spec 3` | 148.8 / 126.8 | 145.0 | 124.9 | 79% |
+
+Every variant (no MTP, `--spec 2`, 3, 4 on IQ2_S; no MTP and 3 on IQ3_XXS) returned the same text on all 8 requests.  `--spec` on IQ2_S: 2 was
+clearly slower (code / prose 146.5 / 124.8, 951-token prompt 145.9), 3 and 4 were level (153.7 / 130.4 and 154.1 / 127.3; prompt decode 149.6 / 126.5
+against 153.2 / 124.8).  Section 9 above says `--spec 4` (measured on V100 with the 1.96 GB sidecar); Control's default for a Qwen4 GGUF with MTP is
+`--spec 3`, which #8499 found best of 2, 3 and 4 on one R9700.  Both numbers stand as measured; the default is unchanged.
+
+**IQ3_S and the switches tuned on Flash-Next's IQ3_S** (2026-12-07; R9700 gfx1201 and RTX 5090 sm_120, Control's run config, `--spec 3`, one start per row unless "pairs").
+`GSQ-RCO-IQ3_S` (3.50 bpw, 16.61 GB, gate/up IQ3_S 27 of 40 layers, down IQ3_S 37) runs on both cards with the same kernels as the other two; its
+types are a subset of what the 35 parity pairs already cover.  Decode tok/s, code / prose / 951-token prompt / 15,968-token prompt:
+
+| Card | File | No MTP | `--spec 3` | `--spec 3` + `STRATA_SPEC_COST=1` (pairs) |
+| --- | --- | --- | --- | --- |
+| R9700 | IQ3_S | 85.4 / 83.2 / 110.3 / 91.5 | 145.9 / 127.4 / 143.4 / 119.7 | 146.3 / 129.7 / 150.0 / 121.4 (5 pairs: +0.5 / +2.4 / +4.9 / +1.6 %, every pair up) |
+| R9700 | IQ2_S | 92.1 / 87.5 / 112.6 / 95.1 | 153.8 / 130.3 / 150.5 / 125.3 | 157.5 / 135.1 / 154.2 / 124.2 (3 pairs: +2.4 / +3.7 / +2.5 / -0.9 %) |
+| R9700 | IQ3_XXS | 88.6 / 85.3 / 112.0 / 91.1 | 148.8 / 126.7 / 144.3 / 128.9 | 147.6 / 132.2 / 142.0 / 127.8 (5 pairs: -0.8 / +4.3 / -1.6 / -0.9 %: mixed) |
+| 5090 | IQ3_S | 308.6 / 302.1 / 403.8 / 352.4 | 504.4 / 433.6 / 528.1 / 495.1 | 514.4 / 439.5 / 564.3 / 502.6 (5 pairs: +2.1 / +1.5 / +3.8 / +2.7 %) |
+| 5090 | IQ2_S | 337.9 / 322.2 / 417.7 / 397.5 | 540.9 / 437.6 / 590.3 / 511.4 | 552.4 / 453.2 / 586.5 / 543.2 (3 pairs: +3.3 / +3.6 / +2.2 / +6.2 %) |
+| 5090 | IQ3_XXS | 310.6 / 304.8 / 416.9 / 363.7 | 520.9 / 449.7 / 563.2 / 508.1 | 515.4 / 448.5 / 582.3 / 533.4 (5 pairs: -0.3 / +0.4 / -0.6 / +2.4 %: mixed) |
+
+The text was identical with and without MTP on all 8 requests for all three files on both cards.  Which of Flash-Next's IQ3_S switches does the Qwen4 build already have, and
+which are worth turning on for these files:
+
+- The NVIDIA tables (sm_86 / 89 / 120) were tuned on IQ3_S and apply to the q4_lite build as they are: turning two of them off on the 5090 costs -4% to -9% (`STRATA_EXP_MODE=0`) and
+  -9% to -10% (`STRATA_SIDE_MIXER=0`) decode on IQ3_S.
+- Switches screened on top of the defaults (IQ3_S, text identical, one start each against two base starts that agreed within 0.5%) that gave nothing: on the R9700 `STRATA_EXP_MODE=8`,
+  `STRATA_GU_SWIGLU`, `STRATA_HC_UPMIX`, `STRATA_EXPERT_V2`, `STRATA_PF_FUSED`, `STRATA_QFUSE`, `STRATA_Q80_ROWS1`, `STRATA_B6_MMVQ_ROWS`, `STRATA_GR_UP75`, `STRATA_QSA_ROWS`
+  (and `STRATA_LFUSE` -3%, `STRATA_SIDE_MIXER=2` -63%, `STRATA_ATTN_DAILY` slower prompt reading); on the 5090 `STRATA_GU_SWIGLU`, `STRATA_GR_UP75`, `STRATA_ATTN_DAILY`,
+  `STRATA_QSA_ROWS`, `STRATA_B6_MMVQ_ROWS`, `STRATA_PF_FUSED`.
+- `STRATA_SPEC_COST=1` (the cost-aware MTP window, Flash-Next's +4.7% on GB10) is the one that pays: it only changes which drafts are tried, every draft is still verified, and the
+  text was identical in all 10 starts of each pair run.  Control writes it into the run config of `GSQ-RCO-IQ2_S` and `GSQ-RCO-IQ3_S` only (IQ3_XXS measured mixed on both cards; the UD
+  builds and the `.strata` builds are untouched).
+- `--prefill 8192` (Control uses 4096): 15,968-token prompt reading 3,116 -> 4,184 tok/s on the R9700 and +8% on the 5090, but on the 5090 the answer to the long prompt changed
+  (a different chunking rounds differently), so it stays an opt-in and Control keeps 4096.  `--prefill 2048` is slower and also changed the long answer; `--kv fp16` changed several
+  answers and is slower to read prompts than int8.
+- Not taken from open PRs, see the lane notes: #8517 (SWAR sign decode and sub-16 / sub-8 kernels: int-0176 already carries the sub-16 kernels and it touches every build's default
+  kernels), #7353 (HIP wave32 decode: 10 conflicts, default HIP path), #8518 / #8473 / #8401 (CUDA prefill kernels: conflicts, or already in as `iq_down_format`).
+
+### Abliterated (uncensored) versions by SC117
+
+[SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF) (Apache-2.0) is
+ISTA-DASLab's IQ3_XXS and IQ2_S with fewer refusals. Only 78 tensors in layers 8 to 33 are changed. Every other tensor, the draft layer `blk.40`
+included, is byte-identical to ISTA's file, and the files are the same size. So Strata prepares and runs them exactly like the ISTA builds above.
+
+| Build | File | Size |
+| --- | --- | ---: |
+| `GSQ-RCO-IQ3_XXS-abliterated` | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf` | 15.54 GB |
+| `GSQ-RCO-IQ2_S-abliterated` | `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf` | 13.39 GB |
+
+The second file (the PLE table) and the picture reader are the same Unsloth files the ISTA builds use. The app lists them as
+"GSQ-RCO-IQ3_XXS uncensored (SC117 GGUF)" and "GSQ-RCO-IQ2_S uncensored (SC117 GGUF)". Pick one by name; Strata never
+recommends it by itself:
+
+```sh
+strata launch --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS-abliterated
+```
+
+**Measured** by a community tester, not by us (issue #9237, RTX 4080 SUPER, IQ3_XXS, set up as a custom build): refusals on 24 gray-area
+prompts went from 14 to 1 with thinking off, a 45-task quality check scored 135/135 like ISTA's file, and the speed was the same.
+
+## 15. EXACT by default on a Strix Halo and an RX 7900 (the .strata builds)
+
+The Compact, Balanced and Ultra builds (strata-q4-lite, HIP, engine 0.1.76 or newer) start with the engine's EXACT form on two cards. The Control sets the switches in the engine's environment at every start; the engine itself stays opt-in for a bare command line.
+
+| Card | What the start sets |
+|---|---|
+| Ryzen AI Max (Radeon 8060S, gfx1151, 40 CUs / 20 WGPs, integrated; an 8050S or 8040S is not matched) | `STRATA_HALO_Q4=1` and `STRATA_HALO_Q4_EXACT=1` |
+| Radeon RX 7900 XT / XTX / GRE (discrete gfx1100) | `STRATA_RDNA23=1` and `STRATA_RDNA23_EXACT=1` (the engine's own card guard then takes the RX 7900 XT it was measured on and runs every other card as before) |
+| RX 7800 / 7700 / 7600 (gfx1101 / gfx1102), RX 6000, RX 9000, NVIDIA, Apple, Intel, a PC with a mixed set of Radeons | nothing |
+
+EXACT gives the same greedy answers and golden top-1 / KL inside the band as the engine without it. Measured on the Strix Halo against the released 0.1.75.1 engine (Compact, Balanced, Ultra, 3 interleaved pairs): decode +15 to +16 %, MTP (`--spec 2`) +19 to +21 %, prompt +9 to +11 %, answers and logits byte-identical, 11 GB less RAM at the start. `--spec 4` to `8` is new with the switch and its MTP output is not guaranteed identical to plain decode. The FAST form (lossy parts: prompt x2) stays an opt-in: `STRATA_HALO_Q4=1` without `STRATA_HALO_Q4_EXACT`.
+
+Turning it off: put `STRATA_HALO_Q4=0` (Strix Halo) or `STRATA_RDNA23=0` (RX 7900) in the run config's `env` section or in the environment of the Control. A value of your own for either name of a pair, whatever it is, is kept and the Control adds nothing to that pair. The GGUF builds (Unsloth UD, GSQ-RCO) get no default.
+## 16. AtomicChat Uncensored v6 (CUDA, opt-in)
+
+Choose a build explicitly, for example `strata launch --family qwen4-35b-a3b --model AD-Uncensored-IQ3_S`.
+The first file comes from [AtomicChat](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/c2fc3f679f1b67e461fb304a25985f73804dfbf5).
+Strata uses its existing Unsloth word tables. IQ2_XXS, IQ2_XS and IQ3_S use IQ4_NL, IQ4_XS, Q4_K_M and Q5_K_M use Q5_1, and Q6_K and Q8_0 use Q8_0.
+The table differs from the original second file for the first five builds, so generated text can differ. The default recommendation stays the same.
+## 17. Optional four-column projection on Strix Halo (HIP, GGUF)
+
+For a `q4_lite` build with `-DSTRATA_HALO_Q4_BUILD=ON`, set `STRATA_HALO_Q4=1` and
+`STRATA_HALO_Q4_INJECT_EXACT=1` in the engine environment to try a narrower kernel during prefill.
+This second switch defaults to off, independently of `STRATA_HALO_Q4_EXACT`. Unset it or use `0` to return to the usual path.
+
+The kernel follows the three-way reduction order observed with rocBLAS `5.5.0.cd957402` on the integrated
+40-CU Radeon 8060S. Every visible device must be a Strix Halo, even in builds that also include Strix Point (gfx1150).
+The kernel only handles a separate BF16 hyper-connection injection with 8,192 inputs, four outputs,
+1–4,096 rows and row stride 8,192 or 8,256. Other library versions, fused projections and supported hipBLASLt
+selections keep their existing paths.
+
+Mode `1` compares all four FP32 outputs per row with the library on first use and whenever the row count or stride
+changes. Mode `2` repeats that check on every eligible call and is for diagnosis. Look for `halo_inject_check`
+in stderr. A bit mismatch disables the kernel for that GEMM instance and reruns the current projection through
+the library. A successful shape check covers only the inputs checked. Both modes leave decoding alone.
+
+For SYCL GGUF tuning, see [Qwen4-35B-A3B GGUF on Battlemage](INTEL.md#qwen4-35b-a3b-gguf-on-battlemage).
