@@ -8718,8 +8718,6 @@ __global__ void moe_prefill_gate_up_typed_kernel(
                     }
                 }
                 __syncthreads();
-                // Wave 2/3 compute token rows 16..31; when the routed count
-                // ends inside the low half those WMMA tiles are all-zero.
                 if (!skip_empty_tokens || wave < 2 || tok0 + 16 < cnt) {
                     wmma_step_32x64x32(sa, sbg, cg0, cg1, wave, lane);
                     wmma_step_32x64x32(sa, sbu, cu0, cu1, wave, lane);
@@ -10992,6 +10990,126 @@ __global__ void hc_down_silu_q8_0_batch_kernel(size_t m, size_t n_down, size_t n
 
 // ponytail: per-activation-row weight re-reads (m independent GEMVs); upgrade
 // to shared-weight GEMM tiling when m is large.
+// Tiled HC fused up+gate-mix for prefill: each block owns 64 tokens x 64
+// output dims. K loops in 64-wide chunks; each activation chunk is staged once
+// and reused across the four streams, while four pair-of-fragment accumulators
+// hold the gate tiles until the four-stream sigmoid mix is written directly
+// (no m x 8192 gate buffer round trip).
+__global__ void hc_up_gate_mix_q8_0_wmma_batch_kernel(
+        size_t m, size_t n_embd, size_t n_streams, size_t lo_stride,
+        float * __restrict__ out, const void * __restrict__ w_q8_0,
+        const float * __restrict__ lo, const float * __restrict__ xn, float scale) {
+    constexpr int TILE_M = 64;
+    constexpr int TILE_N = 64;
+    const size_t ntiles = (n_embd + TILE_N - 1) / TILE_N;
+    const size_t mtiles = (m + TILE_M - 1) / TILE_M;
+    const size_t bid = blockIdx.x;
+    if (bid >= mtiles * ntiles) return;
+    const size_t mt = bid / ntiles;
+    const size_t nt = bid - mt * ntiles;
+    const size_t tok0 = mt * TILE_M;
+    const size_t d0 = nt * TILE_N;
+    if (tok0 >= m || d0 >= n_embd) return;
+    __shared__ __align__(16) _Float16 sa[TILE_M][72];
+    __shared__ __align__(16) _Float16 sb[TILE_N][72];
+    const int tid = threadIdx.x;   // 256 = 8 warps: 2 M16 x 4 N16
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int mbase = (wave >> 2) * 32;
+    const int n_tile = (wave & 3) * 16;
+    const int arow = tid >> 2;      // 0..63
+    const int ag = tid & 3;         // 16 dims per K64 chunk
+    const size_t row_bytes = (256 / 32) * sizeof(kata::block_q8_0);
+    const int wr = tid >> 2;        // 0..63
+    const int wq = tid & 3;
+    wmma_fp32x8 cs00 = {0, 0, 0, 0, 0, 0, 0, 0}, cs01 = cs00;
+    wmma_fp32x8 cs10 = cs00, cs11 = cs00;
+    wmma_fp32x8 cs20 = cs00, cs21 = cs00;
+    wmma_fp32x8 cs30 = cs00, cs31 = cs00;
+    const int a_row0 = mbase + (lane & 15);
+    const int a_row1 = a_row0 + 16;
+    const int b_row = n_tile + (lane & 15);
+    for (int kc = 0; kc < 4; ++kc) {
+        {
+            const size_t tok = tok0 + arow;
+            _Float16 * dst = &sa[arow][ag * 16];
+            if (tok < m) {
+                const float * src = lo + tok * lo_stride + kc * 64 + ag * 16;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float4 v = *reinterpret_cast<const float4 *>(src + j * 4);
+                    dst[j * 4 + 0] = static_cast<_Float16>(v.x);
+                    dst[j * 4 + 1] = static_cast<_Float16>(v.y);
+                    dst[j * 4 + 2] = static_cast<_Float16>(v.z);
+                    dst[j * 4 + 3] = static_cast<_Float16>(v.w);
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) dst[i] = static_cast<_Float16>(0.0f);
+            }
+        }
+        for (int h = 0; h < 4; ++h) {
+            const uint8_t * wbase = static_cast<const uint8_t *>(w_q8_0) +
+                                    (static_cast<size_t>(h) * n_embd + d0 + wr) * row_bytes;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int gin = wq * 2 + j;
+                float w8[8];
+                dequant_8_elems<8>(wbase, kc * 8 + gin, w8);
+                _Float16 * d = &sb[wr][gin * 8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) d[i] = static_cast<_Float16>(w8[i]);
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                wmma_fp16x16 af0, af1, bf;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    af0[i] = sa[a_row0][sub * 16 + i];
+                    af1[i] = sa[a_row1][sub * 16 + i];
+                    bf[i] = sb[b_row][sub * 16 + i];
+                }
+                if (h == 0) {
+                    cs00 = wmma_f16_16x16x16(af0, bf, cs00);
+                    cs01 = wmma_f16_16x16x16(af1, bf, cs01);
+                } else if (h == 1) {
+                    cs10 = wmma_f16_16x16x16(af0, bf, cs10);
+                    cs11 = wmma_f16_16x16x16(af1, bf, cs11);
+                } else if (h == 2) {
+                    cs20 = wmma_f16_16x16x16(af0, bf, cs20);
+                    cs21 = wmma_f16_16x16x16(af1, bf, cs21);
+                } else {
+                    cs30 = wmma_f16_16x16x16(af0, bf, cs30);
+                    cs31 = wmma_f16_16x16x16(af1, bf, cs31);
+                }
+            }
+            __syncthreads();
+        }
+    }
+    const size_t dim = d0 + n_tile + (lane & 15);
+    if (dim >= n_embd) return;
+    #pragma unroll
+    for (int mh = 0; mh < 2; ++mh) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const size_t tok = tok0 + mbase + mh * 16 + 2 * i + (lane >> 4);
+            if (tok < m) {
+                float s = 0.0f;
+                const float g0 = mh == 0 ? cs00[i] : cs01[i];
+                const float g1 = mh == 0 ? cs10[i] : cs11[i];
+                const float g2 = mh == 0 ? cs20[i] : cs21[i];
+                const float g3 = mh == 0 ? cs30[i] : cs31[i];
+                s += xn[(tok * 4 + 0) * n_embd + dim] / (1.0f + expf(-g0));
+                s += xn[(tok * 4 + 1) * n_embd + dim] / (1.0f + expf(-g1));
+                s += xn[(tok * 4 + 2) * n_embd + dim] / (1.0f + expf(-g2));
+                s += xn[(tok * 4 + 3) * n_embd + dim] / (1.0f + expf(-g3));
+                out[tok * n_embd + dim] = s * scale;
+            }
+        }
+    }
+}
+
 __global__ void hc_up_gate_mix_q8_0_batch_kernel(size_t m, size_t n_embd, size_t n_streams,
                                                  size_t nb, size_t lo_stride,
                                                  float * __restrict__ out,
@@ -11304,6 +11422,15 @@ void hc_up_gate_mix_q8_0_batch(hipStream_t stream, const void * w_q8_0,
                                            size_t m, size_t n_embd, size_t n_streams,
                                            size_t cols, size_t lo_stride, float scale) {
     if (m == 0 || n_embd == 0 || n_streams == 0 || cols == 0) return;
+    if (m >= 64 && n_streams == 4 && cols == 256 && (n_embd % 64) == 0) {
+        const size_t ntiles = (n_embd + 63) / 64;
+        const size_t mtiles = (m + 63) / 64;
+        hipLaunchKernelGGL(hc_up_gate_mix_q8_0_wmma_batch_kernel,
+                           dim3(static_cast<unsigned int>(mtiles * ntiles)),
+                           dim3(256), 0, stream, m, n_embd, n_streams, lo_stride, out,
+                           w_q8_0, lo, xn, scale);
+        return;
+    }
     const size_t nb = cols / 32;
     const size_t d_blocks = (n_embd + 3) / 4;
     hipLaunchKernelGGL(hc_up_gate_mix_q8_0_batch_kernel,

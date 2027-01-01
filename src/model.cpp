@@ -3087,9 +3087,14 @@ struct Model::Impl {
                     gpu->hc_silu_scale(d_hc_lo, m * hc_rank, hc_scale);
                     up_in = d_hc_lo;
                 }
-                gpu_gemm_f32(*gpu, t_up, m, hc_dim, hc_rank, d_gate, w_up.data(), up_in, dw_f16);
-                gpu->hc_gate_mix_batch(d_hc_xn, d_gate, d_out, m, n_embd,
-                                       kata::HC_STREAMS, hc_scale);
+                if (t_up == 8 && hc_rank == 256 && m >= 64 && (n_embd % 64) == 0) {
+                    gpu->hc_up_gate_mix_q8_0_batch(w_up.data(), up_in, d_hc_xn, d_out, m, n_embd,
+                                                   kata::HC_STREAMS, hc_rank, hc_rank, hc_scale);
+                } else {
+                    gpu_gemm_f32(*gpu, t_up, m, hc_dim, hc_rank, d_gate, w_up.data(), up_in, dw_f16);
+                    gpu->hc_gate_mix_batch(d_hc_xn, d_gate, d_out, m, n_embd,
+                                           kata::HC_STREAMS, hc_scale);
+                }
                 padd(pt_hc, thh);
             };
             auto hc_inject = [&](bool want_inject) -> const float * {

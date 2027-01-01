@@ -1483,6 +1483,36 @@ TEST(HipKernels, Qwen4BatchKernelsMatchPerTokenDecode) {
         expect_near(got, want, 1e-5f, "hc_up_gate_mix_batch");
     }
 
+    // Tiled fused HC prefill path (m >= 64) must match generic WMMA up GEMM
+    // followed by the separate gate-mix epilogue.
+    {
+        const size_t mt = 64, n_embd = 2048, n_streams = 4, cols = 256;
+        auto dw = q8_weights(n_streams * n_embd, cols);
+        std::vector<float> lo(mt * cols), xn(mt * n_streams * n_embd);
+        randv(lo); randv(xn);
+        auto dlo = buf_of(lo.size()), dxn = buf_of(xn.size());
+        auto dfus = buf_of(mt * n_embd), dgate = buf_of(mt * n_streams * n_embd);
+        auto dref = buf_of(mt * n_embd);
+        dlo.upload(lo.data(), dlo.bytes());
+        dxn.upload(xn.data(), dxn.bytes());
+        const float scale = 0.25f;
+        gpu->hc_up_gate_mix_q8_0_batch(dw.data(), static_cast<const float *>(dlo.data()),
+                                       static_cast<const float *>(dxn.data()),
+                                       static_cast<float *>(dfus.data()), mt, n_embd, n_streams,
+                                       cols, cols, scale);
+        gpu->gemm_typed_f32(8, {mt, n_streams * n_embd, cols,
+                                static_cast<float *>(dgate.data()), dw.data(),
+                                static_cast<const void *>(dlo.data()), nullptr});
+        gpu->hc_gate_mix_batch(static_cast<const float *>(dxn.data()),
+                               static_cast<const float *>(dgate.data()),
+                               static_cast<float *>(dref.data()), mt, n_embd, n_streams, scale);
+        gpu->synchronize();
+        std::vector<float> got(mt * n_embd), want(mt * n_embd);
+        dfus.download(got.data(), got.size() * sizeof(float));
+        dref.download(want.data(), want.size() * sizeof(float));
+        expect_near(got, want, 2e-3f, "hc_up_gate_mix_tiled");
+    }
+
     // shexp_down_add_q8_0_batch: dst must gain sigmoid(d_logit[t]) * W x_t.
     {
         const size_t rows = 2048, cols = 2048;
