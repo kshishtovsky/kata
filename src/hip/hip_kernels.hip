@@ -6361,6 +6361,79 @@ __global__ void bf16_proj_kernel(const float * __restrict__ x,
     if (lane == 0) out[static_cast<size_t>(t) * rows + o] = acc;
 }
 
+// Tiled exact-order BF16 projection: each block computes 8 output rows for
+// up to T tokens, loading x once into shared memory and reusing each BF16
+// weight across T tokens. Per-output accumulation and warp reduction order
+// are identical to bf16_proj_kernel, so outputs are bitwise identical.
+template <bool PreRounded, int T, int R>
+__global__ void bf16_proj_tiled_kernel(const float * __restrict__ x,
+                                       const uint16_t * __restrict__ w,
+                                       float * __restrict__ out, int m, int rows, int cols) {
+    extern __shared__ uint16_t sx[];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 8 + warp) * R;
+    const int t0 = blockIdx.y * T;
+    const int tid = threadIdx.x;
+    for (int t = 0; t < T; ++t) {
+        const int tok = t0 + t;
+        uint16_t * dst = sx + t * cols;
+        if (tok < m) {
+            const float * src = x + static_cast<size_t>(tok) * cols;
+            for (int i = tid; i < cols; i += blockDim.x) {
+                const float xv = PreRounded ? src[i] : bf16_round(src[i]);
+                uint32_t bits;
+                __builtin_memcpy(&bits, &xv, 4);
+                dst[i] = static_cast<uint16_t>(bits >> 16);
+            }
+        } else {
+            for (int i = tid; i < cols; i += blockDim.x) dst[i] = 0;
+        }
+    }
+    __syncthreads();
+    if (row0 >= rows) return;
+    float acc[R][T];
+    const uint16_t * wr[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        wr[r] = w + static_cast<size_t>((row0 + r < rows) ? (row0 + r) : (rows - 1)) * cols;
+        #pragma unroll
+        for (int t = 0; t < T; ++t) acc[r][t] = 0.0f;
+    }
+    for (int i = lane; i < cols; i += 32) {
+        float xv[T];
+        #pragma unroll
+        for (int t = 0; t < T; ++t)
+            xv[t] = __uint_as_float(static_cast<uint32_t>(sx[t * cols + i]) << 16);
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float wv = __uint_as_float(static_cast<uint32_t>(wr[r][i]) << 16);
+            #pragma unroll
+            for (int t = 0; t < T; ++t) acc[r][t] += xv[t] * wv;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r)
+            #pragma unroll
+            for (int t = 0; t < T; ++t)
+                acc[r][t] += __shfl_down_sync(0xffffffffull, acc[r][t], off, 32);
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (row0 + r >= rows) continue;
+            #pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const int tok = t0 + t;
+                if (tok < m)
+                    out[static_cast<size_t>(tok) * rows + row0 + r] = acc[r][t];
+            }
+        }
+    }
+}
+
 // Per-head RMSNorm + partial NeoX rope for the indexer query projection.
 __global__ void norm_rope_q_kernel(const float * __restrict__ raw_q,
                                    const float * __restrict__ w_norm,
@@ -7428,6 +7501,31 @@ void qsa_bf16_round(hipStream_t stream, const kata::QsaBf16RoundArgs & a) {
 
 void qsa_bf16_proj(hipStream_t stream, const kata::QsaBf16ProjArgs & a) {
     if (a.m == 0 || a.rows == 0 || a.cols == 0) return;
+    // Prefill batches reuse each BF16 weight row across 8 tokens in shared
+    // memory; per-output arithmetic stays bitwise identical to the naive
+    // per-token kernel.
+    constexpr int kTileTokens = 8;
+    constexpr int kRowsPerWarp = 4;
+    const size_t smem = static_cast<size_t>(kTileTokens) * a.cols * sizeof(uint16_t);
+    if (a.m >= 64 && smem <= 48 * 1024) {
+        const dim3 grid(static_cast<unsigned int>((a.rows + 8 * kRowsPerWarp - 1) /
+                                                  (8 * kRowsPerWarp)),
+                        static_cast<unsigned int>((a.m + kTileTokens - 1) / kTileTokens));
+        if (a.x_pre_rounded) {
+            hipLaunchKernelGGL((qsa::bf16_proj_tiled_kernel<true, kTileTokens, kRowsPerWarp>), grid,
+                               dim3(256), smem, stream, a.x,
+                               static_cast<const uint16_t *>(a.w), a.out,
+                               static_cast<int>(a.m), static_cast<int>(a.rows),
+                               static_cast<int>(a.cols));
+        } else {
+            hipLaunchKernelGGL((qsa::bf16_proj_tiled_kernel<false, kTileTokens, kRowsPerWarp>), grid,
+                               dim3(256), smem, stream, a.x,
+                               static_cast<const uint16_t *>(a.w), a.out,
+                               static_cast<int>(a.m), static_cast<int>(a.rows),
+                               static_cast<int>(a.cols));
+        }
+        return;
+    }
     if (a.x_pre_rounded) {
         hipLaunchKernelGGL((qsa::bf16_proj_kernel<true>),
                            dim3(static_cast<unsigned int>((a.rows + 7) / 8),

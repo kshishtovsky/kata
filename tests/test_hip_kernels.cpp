@@ -2675,6 +2675,79 @@ TEST(HipKernels, QsaBf16ProjectionRoundsActivationToBf16) {
         EXPECT_EQ(std::memcmp(&got[i], &got2[i], sizeof(float)), 0)
             << "pre-rounded proj mismatch i=" << i;
     }
+
+    // Batched prefill path (m >= 64) uses WMMA when activations are pre-rounded.
+    {
+        const size_t mb = 64;
+        std::vector<float> xb(mb * cols);
+        for (float & v : xb) v = dist(rng);
+        std::vector<float> want(mb * rows, 0.0f);
+        for (size_t t = 0; t < mb; ++t)
+            for (size_t o = 0; o < rows; ++o) {
+                double acc = 0.0;
+                for (size_t i = 0; i < cols; ++i)
+                    acc += static_cast<double>(qsa_ref::f32_from_bf16_bits(w[o * cols + i])) *
+                           static_cast<double>(qsa_ref::bf16_round(xb[t * cols + i]));
+                want[t * rows + o] = static_cast<float>(acc);
+            }
+        auto dxb = gpu->alloc_buffer(xb.size() * sizeof(float));
+        auto dxbr = gpu->alloc_buffer(xb.size() * sizeof(float));
+        auto doutb = gpu->alloc_buffer(want.size() * sizeof(float));
+        dxb.upload(xb.data(), xb.size() * sizeof(float));
+        gpu->qsa_bf16_round({static_cast<const float *>(dxb.data()),
+                             static_cast<float *>(dxbr.data()), xb.size()});
+        gpu->qsa_bf16_proj({static_cast<const float *>(dxbr.data()), dw.data(),
+                            static_cast<float *>(doutb.data()), mb, rows, cols, true});
+        gpu->synchronize();
+        std::vector<float> gotb(want.size());
+        doutb.download(gotb.data(), gotb.size() * sizeof(float));
+        for (size_t i = 0; i < gotb.size(); ++i)
+            EXPECT_NEAR(gotb[i], want[i], std::max(2e-3f, 2e-5f * std::abs(want[i])))
+                << "batched bf16 proj idx=" << i;
+    }
+
+    // Compare naive per-token projection against the WMMA fast path on the
+    // real prefill batch shape (m=2048) for rows=128 and rows=512.
+    for (size_t rows : {size_t(128), size_t(512)}) {
+        const size_t mb = 2048;
+        std::vector<uint16_t> wb(rows * cols);
+        for (size_t i = 0; i < wb.size(); ++i) {
+            const float v = dist(rng);
+            uint32_t bits;
+            std::memcpy(&bits, &v, 4);
+            bits = (bits + ((bits >> 16) & 1u) + 0x7fffu) & 0xffff0000u;
+            wb[i] = static_cast<uint16_t>(bits >> 16);
+        }
+        std::vector<float> xb(mb * cols);
+        for (float & v : xb) v = dist(rng);
+        auto dwb = gpu->alloc_buffer(wb.size() * sizeof(uint16_t));
+        auto dxb = gpu->alloc_buffer(xb.size() * sizeof(float));
+        auto dxbr = gpu->alloc_buffer(xb.size() * sizeof(float));
+        auto dnaive = gpu->alloc_buffer(mb * rows * sizeof(float));
+        auto dwmma = gpu->alloc_buffer(mb * rows * sizeof(float));
+        dwb.upload(wb.data(), wb.size() * sizeof(uint16_t));
+        dxb.upload(xb.data(), xb.size() * sizeof(float));
+        gpu->qsa_bf16_round({static_cast<const float *>(dxb.data()),
+                             static_cast<float *>(dxbr.data()), xb.size()});
+        gpu->qsa_bf16_proj({static_cast<const float *>(dxbr.data()), dwb.data(),
+                            static_cast<float *>(dnaive.data()), mb, rows, cols, false});
+        gpu->qsa_bf16_proj({static_cast<const float *>(dxbr.data()), dwb.data(),
+                            static_cast<float *>(dwmma.data()), mb, rows, cols, true});
+        gpu->synchronize();
+        std::vector<float> na(mb * rows), wm(mb * rows);
+        dnaive.download(na.data(), na.size() * sizeof(float));
+        dwmma.download(wm.data(), wm.size() * sizeof(float));
+        size_t diffs = 0;
+        double max_abs = 0.0;
+        for (size_t i = 0; i < na.size(); ++i) {
+            if (std::memcmp(&wm[i], &na[i], sizeof(float)) != 0) {
+                ++diffs;
+                max_abs = std::max(max_abs, std::fabs(static_cast<double>(wm[i]) - na[i]));
+            }
+        }
+        EXPECT_EQ(diffs, 0u) << "rows=" << rows << " max_abs=" << max_abs;
+        RecordProperty("tiled_naive_bit_diffs_rows" + std::to_string(rows), diffs);
+    }
 }
 
 TEST(HipKernels, RopeTableHighPositionUsesExactRow) {
