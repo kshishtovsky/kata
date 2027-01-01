@@ -9338,10 +9338,13 @@ __global__ void moe_prefill_gate_up_typed_kernel(
         const uint32_t * __restrict__ d_tok,
         const uint32_t * __restrict__ d_offsets,
         const uint32_t * __restrict__ d_counts, int skip_empty_tokens, int pair_dequant) {
-    __shared__ _Float16 sa[64][40];
-    __shared__ _Float16 sbg[64][40];
-    __shared__ _Float16 sbu[64][40];
-    const int tid = threadIdx.x;   // 0..127
+    (void)pair_dequant;
+    // 256 threads, 64-row x 64-token tile, K=64 per barrier/image: same
+    // layout family as dense M128 WMMA, half the fragments/thread.
+    __shared__ _Float16 sa[64][72];
+    __shared__ _Float16 sbg[64][72];
+    __shared__ _Float16 sbu[64][72];
+    const int tid = threadIdx.x;   // 0..255, 8 warps
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const uint32_t e = blockIdx.z;
@@ -9349,8 +9352,8 @@ __global__ void moe_prefill_gate_up_typed_kernel(
     if (cnt <= 0) return;
     const int row0 = static_cast<int>(blockIdx.x) * 64;
     if (row0 >= rows) return;
-    const int r = tid >> 1;
-    const int half = tid & 1;
+    const int r = tid >> 2;
+    const int q = tid & 3;
     const bool valid_r = (row0 + r < rows);
     const size_t roff = static_cast<size_t>(row0 + (valid_r ? r : 0));
     const uint8_t * wg = static_cast<const uint8_t *>(gate_ptrs[e]) + roff * nb * mb_bytes;
@@ -9359,61 +9362,68 @@ __global__ void moe_prefill_gate_up_typed_kernel(
     for (int tok0 = static_cast<int>(blockIdx.y) * 64; tok0 < cnt;
          tok0 += static_cast<int>(gridDim.y) * 64) {
         wmma_fp32x8 cg0 = {0, 0, 0, 0, 0, 0, 0, 0}, cg1 = cg0, cu0 = cg0, cu1 = cg0;
-        wmma_fp32x8 cg0b = cg0, cg1b = cg0, cu0b = cg0, cu1b = cg0;
-        for (int bb = 0; bb < nb; ++bb) {
-            for (int s = 0; s < 8; ++s) {
-                wmma_load_a_f32(sa, x_all, d_tok, off, tok0, cnt, cols,
-                                bb * 256 + s * 32, tid);
-                if (tok0 + 32 < cnt)
-                    wmma_load_a_f32(sa + 32, x_all, d_tok, off, tok0 + 32, cnt, cols,
-                                    bb * 256 + s * 32, tid);
-                if (valid_r) {
-                    if (pair_dequant) {
-                        float wg16[16], wu16[16];
-                        dequant_16_elems<Type>(wg + static_cast<size_t>(bb) * mb_bytes,
-                                               s * 4 + half * 2, wg16);
-                        dequant_16_elems<Type>(wu + static_cast<size_t>(bb) * mb_bytes,
-                                               s * 4 + half * 2, wu16);
-                        #pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            sbg[r][half * 16 + i] = static_cast<_Float16>(wg16[i]);
-                            sbg[r][half * 16 + 8 + i] = static_cast<_Float16>(wg16[8 + i]);
-                            sbu[r][half * 16 + i] = static_cast<_Float16>(wu16[i]);
-                            sbu[r][half * 16 + 8 + i] = static_cast<_Float16>(wu16[8 + i]);
-                        }
-                    } else {
-                        float w0[8], w1[8];
-                        dequant_8_elems<Type>(wg + static_cast<size_t>(bb) * mb_bytes,
-                                              s * 4 + half * 2, w0);
-                        dequant_8_elems<Type>(wg + static_cast<size_t>(bb) * mb_bytes,
-                                              s * 4 + half * 2 + 1, w1);
-                        #pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            sbg[r][half * 16 + i] = static_cast<_Float16>(w0[i]);
-                            sbg[r][half * 16 + 8 + i] = static_cast<_Float16>(w1[i]);
-                        }
-                        dequant_8_elems<Type>(wu + static_cast<size_t>(bb) * mb_bytes,
-                                              s * 4 + half * 2, w0);
-                        dequant_8_elems<Type>(wu + static_cast<size_t>(bb) * mb_bytes,
-                                              s * 4 + half * 2 + 1, w1);
-                        #pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            sbu[r][half * 16 + i] = static_cast<_Float16>(w0[i]);
-                            sbu[r][half * 16 + 8 + i] = static_cast<_Float16>(w1[i]);
-                        }
+        const int total_steps = nb * 4;
+        for (int step = 0; step < total_steps; ++step) {
+            const int bb = step >> 2;
+            const int kc = step & 3;
+            const int kbase = bb * 256 + kc * 64;
+            // A: 64 tokens x 64 K, 256 threads x 16 floats
+            const int at = tok0 + r;
+            {
+                _Float16 * d = &sa[r][q * 16];
+                if (at < cnt) {
+                    const size_t src = static_cast<size_t>(d_tok[off + at]);
+                    const float * xp = x_all + src * cols + kbase + q * 16;
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const float4 v = *reinterpret_cast<const float4 *>(xp + u * 4);
+                        d[u * 4 + 0] = static_cast<_Float16>(v.x);
+                        d[u * 4 + 1] = static_cast<_Float16>(v.y);
+                        d[u * 4 + 2] = static_cast<_Float16>(v.z);
+                        d[u * 4 + 3] = static_cast<_Float16>(v.w);
                     }
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 16; ++i) d[i] = static_cast<_Float16>(0.0f);
                 }
-                __syncthreads();
-                if (!skip_empty_tokens || wave < 2 || tok0 + 16 < cnt) {
-                    wmma_step_32x64x32(sa, sbg, cg0, cg1, wave, lane);
-                    wmma_step_32x64x32(sa, sbu, cu0, cu1, wave, lane);
-                }
-                if (tok0 + 32 < cnt && (!skip_empty_tokens || wave < 2 || tok0 + 48 < cnt)) {
-                    wmma_step_32x64x32(sa + 32, sbg, cg0b, cg1b, wave, lane);
-                    wmma_step_32x64x32(sa + 32, sbu, cu0b, cu1b, wave, lane);
-                }
-                __syncthreads();
             }
+            if (valid_r) {
+                float wg16[16], wu16[16];
+                dequant_16_elems<Type>(wg + static_cast<size_t>(bb) * mb_bytes,
+                                       kc * 8 + q * 2, wg16);
+                dequant_16_elems<Type>(wu + static_cast<size_t>(bb) * mb_bytes,
+                                       kc * 8 + q * 2, wu16);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    sbg[r][q * 16 + i] = static_cast<_Float16>(wg16[i]);
+                    sbu[r][q * 16 + i] = static_cast<_Float16>(wu16[i]);
+                }
+            }
+            __syncthreads();
+            const int m_tile = (wave >> 1) * 16;
+            const int n_tile = (wave & 1) * 32;
+            if (!skip_empty_tokens || tok0 + m_tile < cnt) {
+                const int a_row = m_tile + (lane & 15);
+                const int b_row0 = n_tile + (lane & 15);
+                const int b_row1 = b_row0 + 16;
+                #pragma unroll
+                for (int kk = 0; kk < 64; kk += 16) {
+                    wmma_fp16x16 af, bg0, bg1, bu0, bu1;
+                    #pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        af[i] = sa[a_row][kk + i];
+                        bg0[i] = sbg[b_row0][kk + i];
+                        bg1[i] = sbg[b_row1][kk + i];
+                        bu0[i] = sbu[b_row0][kk + i];
+                        bu1[i] = sbu[b_row1][kk + i];
+                    }
+                    cg0 = wmma_f16_16x16x16(af, bg0, cg0);
+                    cg1 = wmma_f16_16x16x16(af, bg1, cg1);
+                    cu0 = wmma_f16_16x16x16(af, bu0, cu0);
+                    cu1 = wmma_f16_16x16x16(af, bu1, cu1);
+                }
+            }
+            __syncthreads();
         }
         const int m_tile = (wave >> 1) * 16;
         const int n_tile = (wave & 1) * 32;
@@ -9432,19 +9442,6 @@ __global__ void moe_prefill_gate_up_typed_kernel(
                     const float g = cg1[i];
                     out_all[(off + m_out) * rows + n_out1] =
                         (g / (1.0f + expf(-g))) * cu1[i];
-                }
-            }
-            const int m_outb = tok0 + 32 + m_tile + 2 * i + (lane >> 4);
-            if (m_outb < cnt) {
-                if (n_out0 < rows) {
-                    const float g = cg0b[i];
-                    out_all[(off + m_outb) * rows + n_out0] =
-                        (g / (1.0f + expf(-g))) * cu0b[i];
-                }
-                if (n_out1 < rows) {
-                    const float g = cg1b[i];
-                    out_all[(off + m_outb) * rows + n_out1] =
-                        (g / (1.0f + expf(-g))) * cu1b[i];
                 }
             }
         }
@@ -9640,7 +9637,7 @@ static void launch_moe_gate_up_tiled(hipStream_t stream,
     hipLaunchKernelGGL((moe_prefill_gate_up_typed_kernel<Type>),
                        dim3(static_cast<unsigned int>((a.rows + 63) / 64), gy,
                             static_cast<unsigned int>(a.n_expert)),
-                       dim3(128), 0, stream,
+                       dim3(256), 0, stream,
                        static_cast<int>(a.rows), nb, static_cast<int>(a.cols), mb,
                        a.gate_ptrs, a.up_ptrs,
                        static_cast<const float *>(a.x_all),
