@@ -11907,15 +11907,27 @@ __global__ void hc_combine_batch_kernel(const float * __restrict__ block_out,
                                         const float * __restrict__ inject,
                                         float * __restrict__ hc_x_inout, size_t m,
                                         size_t n_embd, size_t n_streams, float scale) {
-    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t tok_stride = n_streams * n_embd;
-    if (idx >= m * tok_stride) return;
-    const size_t tok = idx / tok_stride;
-    const size_t rem = idx - tok * tok_stride;
-    const size_t h = rem / n_embd;
-    const size_t d = rem - h * n_embd;
-    const float w = 2.0f / (1.0f + expf(-inject[tok * n_streams + h] * scale));
-    hc_x_inout[idx] += w * block_out[tok * n_embd + d];
+    const size_t d = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tok = blockIdx.y;
+    if (tok >= m) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ float sw[8];
+    if (n_streams <= 8) {
+        if (tid < static_cast<int>(n_streams))
+            sw[tid] = 2.0f / (1.0f + expf(-inject[tok * n_streams + tid] * scale));
+        __syncthreads();
+        if (d >= n_embd) return;
+        const float bo = block_out[tok * n_embd + d];
+        for (size_t h = 0; h < n_streams; ++h)
+            hc_x_inout[(tok * n_streams + h) * n_embd + d] += sw[h] * bo;
+        return;
+    }
+    if (d >= n_embd) return;
+    const float bo = block_out[tok * n_embd + d];
+    for (size_t h = 0; h < n_streams; ++h) {
+        const float w = 2.0f / (1.0f + expf(-inject[tok * n_streams + h] * scale));
+        hc_x_inout[(tok * n_streams + h) * n_embd + d] += w * bo;
+    }
 }
 
 // Projection and inject rows are separate token-major matrices so the fixed
@@ -12385,9 +12397,9 @@ void hc_combine_batch(hipStream_t stream, const float * block_out,
                                   const float * inject, float * hc_x_inout, size_t m,
                                   size_t n_embd, size_t n_streams, float scale) {
     if (m == 0 || n_embd == 0 || n_streams == 0) return;
-    const size_t total = m * n_streams * n_embd;
+    const unsigned int blocks = static_cast<unsigned int>((n_embd + 255) / 256);
     hipLaunchKernelGGL(hc_combine_batch_kernel,
-                       dim3(static_cast<unsigned int>((total + 255) / 256)), dim3(256), 0, stream,
+                       dim3(blocks, static_cast<unsigned int>(m)), dim3(256), 0, stream,
                        block_out, inject, hc_x_inout, m, n_embd, n_streams, scale);
 }
 

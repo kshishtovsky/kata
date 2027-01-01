@@ -2456,6 +2456,41 @@ TEST(HipKernels, MoeScatterAddFloat4MatchesScalarBitwise) {
     EXPECT_EQ(std::memcmp(ov.data(), os.data(), ov.size() * sizeof(float)), 0);
 }
 
+TEST(HipKernels, HcCombineBatchTailWidthMatchesCpu) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const size_t m = 5, n_embd = 300;
+    const float scale = 0.25f;
+    for (const size_t n_streams : {size_t{4}, size_t{9}}) {
+        std::vector<float> block(m * n_embd), inject(m * n_streams), x(m * n_streams * n_embd);
+        for (size_t i = 0; i < block.size(); ++i) block[i] = 0.1f * static_cast<float>((i * 7) % 11) - 0.5f;
+        for (size_t i = 0; i < inject.size(); ++i) inject[i] = 0.2f * static_cast<float>((i * 5) % 9) - 0.8f;
+        for (size_t i = 0; i < x.size(); ++i) x[i] = 0.05f * static_cast<float>((i * 3) % 13) - 0.3f;
+        const std::vector<float> x_ref = x;
+        auto db = gpu->alloc_buffer(block.size() * sizeof(float));
+        auto di = gpu->alloc_buffer(inject.size() * sizeof(float));
+        auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
+        db.upload(block.data(), db.bytes());
+        di.upload(inject.data(), di.bytes());
+        dx.upload(x.data(), dx.bytes());
+        gpu->hc_combine_batch(static_cast<const float *>(db.data()),
+                              static_cast<const float *>(di.data()),
+                              static_cast<float *>(dx.data()), m, n_embd, n_streams, scale);
+        gpu->synchronize();
+        std::vector<float> got(x.size());
+        dx.download(got.data(), got.size() * sizeof(float));
+        for (size_t t = 0; t < m; ++t)
+            for (size_t h = 0; h < n_streams; ++h) {
+                const float w = 2.0f / (1.0f + std::exp(-inject[t * n_streams + h] * scale));
+                for (size_t d = 0; d < n_embd; ++d) {
+                    const size_t i = (t * n_streams + h) * n_embd + d;
+                    EXPECT_NEAR(got[i], x_ref[i] + w * block[t * n_embd + d], 1e-5f)
+                        << "n_streams=" << n_streams << " i=" << i;
+                }
+            }
+    }
+}
+
 // MoE prefill WMMA gate/up and down kernels: counts <= 16, 17..32 and > 32
 // (multi-tile tok loop), a zero-count expert, partial row tiles, and routed-pair
 // token mapping. Operands are exact f16/bf16 values, so the f32 accumulator
