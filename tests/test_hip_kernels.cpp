@@ -3048,6 +3048,27 @@ TEST(HipKernels, QsaSparseAttnMatchesCpuOverSelectedCells) {
         gpu->synchronize();
         std::vector<float> got(q.size());
         dout.download(got.data(), got.size() * sizeof(float));
+        auto dilp = gpu->alloc_buffer(q.size() * sizeof(float));
+        gpu->qsa_sparse_attn({static_cast<const float *>(dq.data()),
+                              static_cast<const int32_t *>(dids.data()),
+                              dk.data(), dv.data(), static_cast<float *>(dilp.data()),
+                              nq, pos0, static_cast<size_t>(ids_stride), n_ctx,
+                              n_heads, n_kv_heads, head_dim, scale, dtype,
+                              quantized ? dks.data() : nullptr,
+                              quantized ? dvs.data() : nullptr,
+                              nullptr, false, false, false, true});
+        gpu->synchronize();
+        std::vector<float> got_ilp(q.size());
+        dilp.download(got_ilp.data(), got_ilp.size() * sizeof(float));
+        double max_ilp_diff = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double diff = std::fabs(static_cast<double>(got[i]) - got_ilp[i]);
+            max_ilp_diff = std::max(max_ilp_diff, diff);
+            EXPECT_LE(diff, 1e-6 * std::max(1.0, std::fabs(static_cast<double>(got_ilp[i]))))
+                << "mode=" << mode << " two-head vs one-head ILP differs at " << i;
+        }
+        RecordProperty("max_two_head_ilp_diff", max_ilp_diff);
+        if (::testing::Test::HasFailure()) return;
         // The 4-cell batched softmax changes float summation order relative to
         // the legacy per-cell online loop; require close numerical agreement.
         auto dlegacy = gpu->alloc_buffer(q.size() * sizeof(float));
@@ -3165,6 +3186,7 @@ TEST(HipKernels, QsaSparseAttnWmmaInt4TailWidthsMatchLegacy) {
         auto dids = gpu->alloc_buffer(ids.size() * sizeof(int32_t));
         auto dout = gpu->alloc_buffer(q.size() * sizeof(float));
         auto dleg = gpu->alloc_buffer(q.size() * sizeof(float));
+        auto dscalar = gpu->alloc_buffer(q.size() * sizeof(float));
         dq.upload(q.data(), dq.bytes());
         dids.upload(ids.data(), dids.bytes());
         const kata::QsaAttnArgs base{static_cast<const float *>(dq.data()),
@@ -3181,13 +3203,20 @@ TEST(HipKernels, QsaSparseAttnWmmaInt4TailWidthsMatchLegacy) {
         a.wmma_int4_sparse = false;
         a.legacy_prefill = true;
         gpu->qsa_sparse_attn(a);
+        a.out = static_cast<float *>(dscalar.data());
+        a.legacy_prefill = false;
+        gpu->qsa_sparse_attn(a);
         gpu->synchronize();
-        std::vector<float> got(q.size()), want(q.size());
+        std::vector<float> got(q.size()), want(q.size()), got_scalar(q.size());
         dout.download(got.data(), got.size() * sizeof(float));
         dleg.download(want.data(), want.size() * sizeof(float));
-        for (size_t i = 0; i < got.size(); ++i)
+        dscalar.download(got_scalar.data(), got_scalar.size() * sizeof(float));
+        for (size_t i = 0; i < got.size(); ++i) {
             EXPECT_NEAR(got[i], want[i], 1e-4f * std::max(1.0f, std::fabs(want[i])))
                 << "pos0=" << cs.pos0 << " nq=" << cs.nq << " idx=" << i;
+            EXPECT_NEAR(got_scalar[i], want[i], 1e-4f * std::max(1.0f, std::fabs(want[i])))
+                << "scalar pos0=" << cs.pos0 << " nq=" << cs.nq << " idx=" << i;
+        }
         if (::testing::Test::HasFailure()) return;
     }
 }

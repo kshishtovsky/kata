@@ -254,6 +254,9 @@ struct QsaAttnArgs {
     bool legacy_prefill = false;
     bool fp16_qk = false;
     bool wmma_int4_sparse = false;
+    // Reference one-head scalar ILP kernel for parity tests of the default
+    // two-head-per-warp sparse kernel.
+    bool ilp_prefill = false;
 };
 
 // Batched shortconv over `m` tokens, updating `hist` [d_conv * nc] in place.
