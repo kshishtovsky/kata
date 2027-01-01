@@ -3579,8 +3579,10 @@ TEST(HipKernels, MoeDecodeWarpRowsMatchesLegacy) {
         EXPECT_NEAR(o1[i], o0[i], 5e-4f * std::max(1.0f, std::fabs(o0[i]))) << "i=" << i;
     }
 
-    // Fused shexp down + routed weighted sum must match the two-pass sequence.
+    // Fused shexp down + routed weighted sum must match the two-pass sequence
+    // for the production top-2 shape with unequal expert weights.
     {
+        const size_t n_used = 2;
         const size_t shexp_rows = n_embd, shexp_cols = n_ff, snb = shexp_cols / 32;
         const size_t srows = shexp_rows * snb;
         std::vector<kata::block_q8_0> sw(srows);
@@ -3599,30 +3601,45 @@ TEST(HipKernels, MoeDecodeWarpRowsMatchesLegacy) {
         auto ddl = gpu->alloc_buffer(sizeof(float));
         dsx.upload(sx.data(), sx.size() * sizeof(float));
         ddl.upload(sdlog.data(), sizeof(float));
+        auto d_gu2 = gpu->alloc_buffer(2 * n_used * n_ff * sizeof(float));
+        auto d_down2 = gpu->alloc_buffer(n_used * n_embd * sizeof(float));
+        auto d_aq_down2 = gpu->alloc_buffer(n_used * (n_ff / 256) * sizeof(kata::block_q8_K));
         auto d_old = gpu->alloc_buffer(n_embd * sizeof(float));
         auto d_fused = gpu->alloc_buffer(n_embd * sizeof(float));
-        d_old.upload(o0.data(), o0.size() * sizeof(float));
+        auto d_skip_out = gpu->alloc_buffer(n_embd * sizeof(float));
+        auto d_scratch_old = gpu->alloc_buffer(4096);
+        auto d_scratch2 = gpu->alloc_buffer(4096);
+        gpu->moe_gpu_layer({
+            n_exp, n_used, n_embd, n_ff, 16, 16, 21, false, true,
+            static_cast<const float *>(d_gate.data()), nullptr,
+            static_cast<const void * const *>(g_slab.ptrs.data()),
+            static_cast<const void * const *>(u_slab.ptrs.data()),
+            static_cast<const void * const *>(d_slab.ptrs.data()),
+            static_cast<const float *>(d_in.data()),
+            static_cast<float *>(d_old.data()),
+            d_aq.data(), static_cast<float *>(d_gu2.data()),
+            static_cast<float *>(d_down2.data()), d_aq_down2.data(),
+            d_scratch_old.data(), 0.0f, false, false
+        });
         gpu->shexp_down_add_q8_0(n_embd, n_ff, static_cast<float *>(d_old.data()),
                                  dsw.data(), static_cast<const float *>(dsx.data()),
                                  static_cast<const float *>(ddl.data()));
-        auto d_skip_out = gpu->alloc_buffer(n_embd * sizeof(float));
-        auto d_scratch2 = gpu->alloc_buffer(4096);
         gpu->moe_gpu_layer({
-            n_exp, 1, n_embd, n_ff, 16, 16, 21, false, true,
+            n_exp, n_used, n_embd, n_ff, 16, 16, 21, false, true,
             static_cast<const float *>(d_gate.data()), nullptr,
             static_cast<const void * const *>(g_slab.ptrs.data()),
             static_cast<const void * const *>(u_slab.ptrs.data()),
             static_cast<const void * const *>(d_slab.ptrs.data()),
             static_cast<const float *>(d_in.data()),
             static_cast<float *>(d_skip_out.data()),
-            d_aq.data(), static_cast<float *>(d_gu.data()),
-            static_cast<float *>(d_down.data()), d_aq_down.data(),
+            d_aq.data(), static_cast<float *>(d_gu2.data()),
+            static_cast<float *>(d_down2.data()), d_aq_down2.data(),
             d_scratch2.data(), 0.0f, false, true
         });
         gpu->shexp_down_add_moe_q8_0(n_embd, n_ff, static_cast<float *>(d_fused.data()),
                                      dsw.data(), static_cast<const float *>(dsx.data()),
                                      static_cast<const float *>(ddl.data()),
-                                     d_scratch2.data(), 1);
+                                     d_scratch2.data(), n_used);
         gpu->synchronize();
         std::vector<float> oldv(n_embd), newv(n_embd);
         d_old.download(oldv.data(), oldv.size() * sizeof(float));
