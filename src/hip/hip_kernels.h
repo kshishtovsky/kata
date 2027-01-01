@@ -79,6 +79,20 @@ void dequant_q4_K_f16(hipStream_t stream, const void * w, void * out_f16, size_t
 void dequant_q6_K_f16(hipStream_t stream, const void * w, void * out_f16, size_t rows, size_t cols);
 void gemv_typed_f32(hipStream_t stream, uint32_t ggml_type, size_t rows, size_t cols,
                     float * out, const void * w, const float * x);
+bool gemm_tiled_f32_pub(hipStream_t stream, uint32_t type, size_t m, size_t rows, size_t cols,
+                        float * out, const void * w, const float * x);
+bool gemm_wmma_f32_pub(hipStream_t stream, uint32_t type, size_t m, size_t rows, size_t cols,
+                       float * out, const void * w, const float * x);
+// Dequant-fallback IQ types against q8_K activations, pointer-array forms.
+// `dev_ptrs` reads the pointer arrays from device memory (MoeDeviceScratch);
+// `batch` takes up to 16 host-resident pointer triples by value.
+struct GemvPtrBatch16;
+bool gemv_typed_q8_K_ptrs(hipStream_t stream, uint32_t ggml_type,
+                          const void * const * w_ptrs, const void * const * x_ptrs,
+                          float * const * out_ptrs, int rows, int nb, int nslab,
+                          bool warp_rows = false);
+bool gemv_typed_q8_K_batch16(hipStream_t stream, uint32_t ggml_type, int rows, int nb,
+                             int nslab, const GemvPtrBatch16 & batch);
 void dequant_typed_f16(hipStream_t stream, uint32_t ggml_type, const void * w,
                        void * out_f16, size_t rows, size_t cols);
 void dequant_typed_f32(hipStream_t stream, uint32_t ggml_type, const void * w,
@@ -89,6 +103,18 @@ void split_qkv_rows(hipStream_t stream, const float * qkv, float * q, float * k,
                     size_t m, size_t qw, size_t kw);
 void split_q_gate_rows(hipStream_t stream, const float * qg, float * q, float * gate,
                        size_t m, size_t n_heads, size_t head_dim);
+void hc_rms_norm_batch(hipStream_t stream, const float * x, const float * w, float * out,
+                       size_t rows, size_t cols, size_t n_streams, float eps);
+void hc_pack_silu_inject(hipStream_t stream, const float * src, float * dst, size_t m,
+                         size_t n_down, size_t n_silu, float scale);
+void shexp_add_sigmoid_rows(hipStream_t stream, float * dst, const float * src,
+                            const float * d_logit, size_t m, size_t cols);
+void ple_tail_batch(hipStream_t stream, const kata::PleTailArgs & a);
+void gather_conv_rows(hipStream_t stream, const float * src, float * dst, size_t m,
+                      size_t conv_dim, size_t src_stride);
+void split_qgatekv_rows(hipStream_t stream, const float * qgkv, float * q, float * gate,
+                        float * k, float * v, size_t m, size_t n_heads, size_t n_kv_heads,
+                        size_t head_dim);
 void rms_norm_heads(hipStream_t stream, const float * x, const float * w, float * out,
                     size_t n_vecs, size_t head_dim, float eps);
 void rope_partial_neox(hipStream_t stream, float * x, size_t m, size_t n_heads, size_t head_dim,
@@ -100,7 +126,7 @@ void gdn_delta(hipStream_t stream, const float * qkv_conv, const float * alpha, 
                const float * dt_bias, const float * ssm_a, const float * z,
                const float * ssm_norm, float * state, float * out,
                size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim, float eps,
-               bool sigmoid_z = false);
+               bool sigmoid_z = false, size_t tile_rows = 8, bool reuse_eg = true);
 void hc_silu_scale(hipStream_t stream, float * lo, size_t n_lo, float scale);
 void hc_gate_mix(hipStream_t stream, const float * xn, const float * gate,
                  float * out, size_t n_embd, size_t n_streams, float scale);
@@ -121,10 +147,24 @@ void gdn_decode_step(hipStream_t stream, const float * qkv, float * conv_hist,
                      float eps, bool sigmoid_z);
 void shexp_down_add_q8_0(hipStream_t stream, size_t rows, size_t cols, float * dst,
                          const void * w_q8_0, const float * x, const float * d_logit);
+void hc_gate_mix_batch(hipStream_t stream, const float * xn, const float * gate,
+                       float * out, size_t m, size_t n_embd, size_t n_streams, float scale);
+void hc_combine_batch(hipStream_t stream, const float * block_out, const float * inject,
+                      float * hc_x_inout, size_t m, size_t n_embd, size_t n_streams, float scale);
+void hc_down_silu_q8_0_batch(hipStream_t stream, const void * w_q8_0, const float * x,
+                             float * out, size_t m, size_t n_down, size_t n_silu,
+                             size_t cols, float scale);
+void hc_up_gate_mix_q8_0_batch(hipStream_t stream, const void * w_q8_0, const float * lo,
+                               const float * xn, float * out, size_t m, size_t n_embd,
+                               size_t n_streams, size_t cols, size_t lo_stride, float scale);
+void shexp_down_add_q8_0_batch(hipStream_t stream, const void * w_q8_0, const float * x,
+                               const float * d_logit, float * dst, size_t m,
+                               size_t rows, size_t cols);
 void attn_qkv_prep_decode(hipStream_t stream, const float * dqkv, float * dq, float * dgate,
                           float * dk_inout, const float * q_norm, const float * k_norm,
                           size_t n_head, size_t n_head_kv, size_t head_dim, size_t rotary_dim,
-                          size_t pos, float theta_base, float eps);
+                          size_t pos, float theta_base, float eps,
+                          const float * cos_tab = nullptr, const float * sin_tab = nullptr);
 void silu_mul_strided(hipStream_t stream, const float * gu, float * out, size_t m, size_t n_ff);
 void moe_prefill_route(hipStream_t stream, const kata::MoePrefillRouteArgs & a);
 void moe_prefill_gemm(hipStream_t stream, const kata::MoePrefillGemmArgs & a);
@@ -140,6 +180,14 @@ void moe_scatter_add(hipStream_t stream, const float * src_down, float * dst,
 void rope_batch(hipStream_t stream, const kata::RopeBatchArgs & a);
 void write_kv_batch(hipStream_t stream, const kata::WriteKvBatchArgs & a);
 void attn_prefill(hipStream_t stream, const kata::AttnPrefillArgs & a);
+void qsa_bf16_proj(hipStream_t stream, const kata::QsaBf16ProjArgs & a);
+void qsa_bf16_round(hipStream_t stream, const kata::QsaBf16RoundArgs & a);
+void rope_partial_neox_table(hipStream_t stream, const kata::RopePartialNeoxTableArgs & a);
+void qsa_norm_rope_q(hipStream_t stream, const kata::QsaNormRopeArgs & a);
+void qsa_append_keys(hipStream_t stream, const kata::QsaAppendKeysArgs & a);
+void qsa_block_scores(hipStream_t stream, const kata::QsaScoreArgs & a);
+void qsa_select_topk(hipStream_t stream, const kata::QsaSelectArgs & a);
+void qsa_sparse_attn(hipStream_t stream, const kata::QsaAttnArgs & a);
 void shortconv_prefill(hipStream_t stream, const kata::ShortconvPrefillArgs & a);
 
 struct GemvPtrBatch16 {

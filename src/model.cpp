@@ -12,6 +12,12 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #endif
@@ -82,6 +88,11 @@ struct Layer {
     const void * ple_norm_key = nullptr, * ple_norm_query = nullptr, * ple_norm_conv = nullptr;
     const void * ple_conv1d = nullptr;
     uint32_t t_ple_key = 0, t_ple_value = 0, t_ple_conv1d = 0;
+    // qwen4exp QSA indexer (full-attention layers only)
+    const void * idx_q_proj = nullptr, * idx_k_proj = nullptr;
+    const void * idx_q_norm = nullptr, * idx_k_norm = nullptr;
+    uint32_t t_idx_q_proj = 0, t_idx_k_proj = 0;
+    bool has_idx = false;
 };
 
 // Dispatches on the gguf type, so the forward pass never assumes a format.
@@ -227,6 +238,7 @@ struct Model::Impl {
 
 
     GgufFile file;
+    GgufFile ple_file;   // external per_layer_token_embd source when --ple-gguf is given
     size_t n_ctx = 0;
     size_t n_embd = 0, n_vocab = 0, n_layer = 0;
     size_t n_head = 0, n_head_kv = 0, head_dim = 0, rotary_dim = 0;
@@ -311,7 +323,7 @@ struct Model::Impl {
     // Prefill works on a chunk of tokens at a time; every buffer below is
     // [ubatch][width] and reused across chunks.
     size_t ubatch = 1;
-    std::vector<float> px, pprev, pnorm, pffn, pffn2, pffn_out;
+    std::vector<float> px, pprev, pnorm, pffn, pffn2, pffn_out, phc_x;
     std::vector<float> pq, pk, pv, pattn, pbcx, pexpacc;
     // RoPE tables for one prefill chunk; depend on position only, so they are
     // shared by all 10 attention layers instead of rebuilt per row per layer.
@@ -357,6 +369,9 @@ struct Model::Impl {
         uint32_t t_shexp_g = 0, t_shexp_u = 0, t_shexp_d = 0;
         uint32_t tg = 0, tu = 0, td = 0;
         uint32_t t_ge = 0, t_ue = 0, t_de = 0;
+        // QSA indexer + per-layer key state
+        DeviceBuffer idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm, idx_pooled, idx_tail;
+        bool has_idx = false;
     };
     uint32_t gpu_t_tok_embd = 0;
     uint32_t gpu_t_hc_out_down = 0, gpu_t_hc_out_up = 0;
@@ -377,12 +392,31 @@ struct Model::Impl {
     DeviceBuffer gpu_conv_snap, gpu_conv_ring;
     size_t gpu_conv_ring_cap = 0;
     bool all_moe_on_gpu = false;
+    DeviceBuffer gpu_phc_x, gpu_phc_xn, gpu_phc_lo, gpu_phc_gate, gpu_phc_pack;
+    std::vector<DeviceBuffer> gpu_ple_key, gpu_ple_value;
+    std::vector<DeviceBuffer> gpu_ple_norm_key, gpu_ple_norm_query, gpu_ple_norm_conv,
+                              gpu_ple_conv1d;
+    std::vector<uint32_t> ple_t_key, ple_t_value;
+    DeviceBuffer gpu_ple_emb, gpu_ple_key_out, gpu_ple_val_out;
+    DeviceBuffer gpu_ple_hist, gpu_ple_x1, gpu_ple_gate1;
+    DeviceBuffer gpu_pple_emb, gpu_pple_key, gpu_pple_val, gpu_pple_x, gpu_pple_gate;
+    std::vector<float> pple_emb, pple_key, pple_val;
+    DeviceBuffer gpu_pgdn_conv, gpu_pwqkv, gpu_pshexp_logit, gpu_pshexp_out;
     size_t gpu_prefill_cap = 0;
     DeviceBuffer gpu_px, gpu_pnorm, gpu_pq, gpu_pk, gpu_pv, gpu_pattn;
     DeviceBuffer gpu_pbcx, gpu_pspr, gpu_pffn_g, gpu_pffn_u, gpu_pffn_out, gpu_paq;
     DeviceBuffer gpu_pmoe_logits, gpu_pmoe_tok, gpu_pmoe_pair_idx, gpu_pmoe_pair_w;
     DeviceBuffer gpu_pmoe_offsets, gpu_pmoe_counts, gpu_pmoe_head, gpu_pw_f16;
+    DeviceBuffer gpu_pmoe_active;
     DeviceBuffer gpu_pmoe_aq_in, gpu_pmoe_g, gpu_pmoe_u, gpu_pmoe_aq_d, gpu_pmoe_down;
+        DeviceBuffer gpu_idx_k, gpu_idx_q_raw, gpu_idx_q, gpu_idx_scores, gpu_idx_ids;
+        DeviceBuffer gpu_idx_x_bf16;
+    DeviceBuffer gpu_qsa_attn_scratch;
+    DeviceBuffer gpu_rope_tab_cos, gpu_rope_tab_sin;
+    size_t n_qsa_layers = 0;
+    bool qsa_state_ok = false;
+    const ModelState * qsa_owner = nullptr;
+    size_t qsa_next_pos = 0;
     ThreadPool pool;
     std::string dump_dir;
     // Per-phase wall clock, printed only when profile is set.
@@ -426,6 +460,7 @@ struct Model::Impl {
         std::fwrite(v, sizeof(float), n, f);
         std::fclose(f);
     }
+
 
     void alloc() {
         const size_t kv = n_head_kv * head_dim;
@@ -537,6 +572,7 @@ struct Model::Impl {
         if (is_qwen4exp) {
             const size_t hc_dim = kata::HC_STREAMS * n_embd;
             hc_x.assign(hc_dim, 0.0f);
+            phc_x.assign(ubatch * hc_dim, 0.0f);
             hc_xn.assign(hc_dim, 0.0f);
             hc_lo.assign(hc_rank + kata::HC_STREAMS, 0.0f);   // lo-rank rows + inject
             hc_gate.assign(hc_dim, 0.0f);                     // per-element gate [HC * n_embd]
@@ -640,8 +676,27 @@ struct Model::Impl {
         }
     }
 
+    // The per-layer indexer pools are global GPU state: only a contiguous GPU
+    // prefill+decode sequence on the same ModelState may append/select from them.
+    bool qsa_active_at(ModelState & st) {
+        if (n_qsa_layers == 0) return false;
+        if (st.pos == 0) {
+            qsa_owner = &st;
+            qsa_next_pos = 0;
+            qsa_state_ok = true;
+            return true;
+        }
+        return qsa_state_ok && qsa_owner == &st && qsa_next_pos == st.pos;
+    }
+    void qsa_invalidate() {
+        qsa_state_ok = false;
+        qsa_owner = nullptr;
+        qsa_next_pos = 0;
+    }
+
     void alloc_gpu() {
         gpu_layers.clear();
+        n_qsa_layers = 0;
         if (!placement.uses_gpu()) return;
         const Backend * gpu = gpu_backend();
         if (!gpu) throw std::runtime_error("kata: GPU placement resolved without GPU backend");
@@ -679,7 +734,7 @@ struct Model::Impl {
             } else {
                 gpu_out_norm = upload_tensor(*gpu, file, file.find("output_norm.weight") ? "output_norm.weight" : "token_embd_norm.weight");
             }
-            if (is_qwen35) {
+            if (is_qwen35 || is_qwen4exp) {
                 size_t n_gdn_cnt = 0;
                 for (const Layer & L : layers) if (L.is_gdn) ++n_gdn_cnt;
                 const size_t conv_dim = 2 * ssm_n_group * ssm_d_state + ssm_d_inner;
@@ -701,6 +756,24 @@ struct Model::Impl {
                 }
             }
 
+            if (is_qwen4exp) {
+                const size_t half = rotary_dim / 2;
+                std::vector<float> rc(n_ctx * half), rs(n_ctx * half);
+                std::vector<double> inv(half);
+                for (size_t i = 0; i < half; ++i)
+                    inv[i] = std::pow(static_cast<double>(rope_base),
+                                      -2.0 * static_cast<double>(i) / static_cast<double>(rotary_dim));
+                for (size_t p = 0; p < n_ctx; ++p)
+                    for (size_t i = 0; i < half; ++i) {
+                        const double ang = static_cast<double>(p) * inv[i];
+                        rc[p * half + i] = static_cast<float>(std::cos(ang));
+                        rs[p * half + i] = static_cast<float>(std::sin(ang));
+                    }
+                gpu_rope_tab_cos = gpu->alloc_buffer(rc.size() * sizeof(float));
+                gpu_rope_tab_sin = gpu->alloc_buffer(rs.size() * sizeof(float));
+                gpu_rope_tab_cos.upload(rc.data(), rc.size() * sizeof(float));
+                gpu_rope_tab_sin.upload(rs.data(), rs.size() * sizeof(float));
+            }
             gpu_layers.resize(n_layer);
             for (size_t il = 0; il < n_layer; ++il) {
                 const Layer & L = layers[il];
@@ -722,6 +795,17 @@ struct Model::Impl {
                     gl.ffn_norm = upload_tensor(*gpu, file, p + (is_qwen35 ? "post_attention_norm.weight" : "ffn_norm.weight"));
                 }
                 if (L.attn) {
+                    if (is_qwen4exp && L.has_idx) {
+                        gl.has_idx = true;
+                        gl.idx_q_proj = upload_tensor(*gpu, file, p + "indexer.q_proj.weight");
+                        gl.idx_k_proj = upload_tensor(*gpu, file, p + "indexer.k_proj.weight");
+                        gl.idx_q_norm = upload_tensor(*gpu, file, p + "indexer.q_norm.weight");
+                        gl.idx_k_norm = upload_tensor(*gpu, file, p + "indexer.k_norm.weight");
+                        const size_t max_blocks = (n_ctx + 3) / 4 + 2;
+                        gl.idx_pooled = gpu->alloc_buffer(max_blocks * 128 * sizeof(float));
+                        gl.idx_tail = gpu->alloc_buffer(4 * 128 * sizeof(float));
+                        ++n_qsa_layers;
+                    }
                     if (is_qwen4exp) {
                         const GgufTensor * tq = file.find(p + "attn_q.weight");
                         const GgufTensor * tk = file.find(p + "attn_k.weight");
@@ -808,6 +892,57 @@ struct Model::Impl {
                         upload_repacked_into(*gpu, file, *tu, gl.w_gu, ng);
                     }
                     gl.down = upload_tensor_repack(*gpu, file, p + "ffn_down.weight", gl.td);
+                }
+            }
+            if (is_qwen4exp && n_ple_layers > 0) {
+                gpu_ple_key.resize(n_ple_layers);
+                gpu_ple_value.resize(n_ple_layers);
+                gpu_ple_norm_key.resize(n_ple_layers);
+                gpu_ple_norm_query.resize(n_ple_layers);
+                gpu_ple_norm_conv.resize(n_ple_layers);
+                gpu_ple_conv1d.resize(n_ple_layers);
+                ple_t_key.resize(n_ple_layers);
+                ple_t_value.resize(n_ple_layers);
+                bool tail_all_ok = (n_embd == 2048);
+                for (size_t li = 0; li < n_ple_layers; ++li) {
+                    const size_t il = (size_t)ple_layers[li];
+                    const Layer & PL = layers[il];
+                    const std::string pp = "blk." + std::to_string(il) + ".";
+                    if (PL.t_ple_key != 30 || PL.t_ple_value != 30) {
+                        tail_all_ok = false;
+                        continue;
+                    }
+                    gpu_ple_key[li] = upload_tensor(*gpu, file, pp + "ple_key.weight");
+                    ple_t_key[li] = PL.t_ple_key;
+                    gpu_ple_value[li] = upload_tensor(*gpu, file, pp + "ple_value.weight");
+                    ple_t_value[li] = PL.t_ple_value;
+                    const GgufTensor * nk = file.find(pp + "ple_norm_key.weight");
+                    const GgufTensor * nq = file.find(pp + "ple_norm_query.weight");
+                    const GgufTensor * nc = file.find(pp + "ple_norm_conv.weight");
+                    const GgufTensor * cv = file.find(pp + "ple_conv1d.weight");
+                    if (!nk || !nq || !nc || !cv || nk->type != 0 || nq->type != 0 ||
+                        nc->type != 0 || cv->type != 30) {
+                        tail_all_ok = false;
+                        continue;
+                    }
+                    gpu_ple_norm_key[li] = upload_buf(*gpu, file.data(*nk), nk->n_bytes);
+                    gpu_ple_norm_query[li] = upload_buf(*gpu, file.data(*nq), nq->n_bytes);
+                    gpu_ple_norm_conv[li] = upload_buf(*gpu, file.data(*nc), nc->n_bytes);
+                    gpu_ple_conv1d[li] = upload_buf(*gpu, file.data(*cv), cv->n_bytes);
+                }
+                if (gpu_ple_key[0].valid()) {
+                    const size_t embw = ple_head_dim * ple_n_heads;
+                    gpu_ple_emb = gpu->alloc_buffer(embw * sizeof(float));
+                    gpu_ple_key_out = gpu->alloc_buffer((size_t)kata::HC_STREAMS * n_embd * sizeof(float));
+                    gpu_ple_val_out = gpu->alloc_buffer(n_embd * sizeof(float));
+                }
+                if (tail_all_ok && gpu_ple_conv1d[0].valid()) {
+                    const size_t hc_dim = (size_t)kata::HC_STREAMS * n_embd;
+                    const size_t hist_len = 3 * ple_ngram;
+                    gpu_ple_hist = gpu->alloc_buffer(n_ple_layers * hist_len * hc_dim * sizeof(float));
+                    gpu_ple_hist.zero();
+                    gpu_ple_x1 = gpu->alloc_buffer(hc_dim * sizeof(float));
+                    gpu_ple_gate1 = gpu->alloc_buffer(kata::HC_STREAMS * sizeof(float));
                 }
             }
         }
@@ -905,7 +1040,8 @@ struct Model::Impl {
                     repack_slab(L.t_de, bd, sb_d, gsb_d, layer_gpu_count, gl.exp_down_slab, gl.exp_down_dev);
                 }
                 gl.all_exp_on_gpu = (layer_gpu_count == n_expert);
-                if (gl.all_exp_on_gpu) {
+                // Batched hybrid MoE also needs the pointer table for partial residency.
+                if (layer_gpu_count > 0) {
                     const std::string p = "blk." + std::to_string(il) + ".";
                     if (file.find(p + "exp_probs_b.bias")) {
                         gl.exp_probs_b = upload_tensor(*gpu, file, p + "exp_probs_b.bias");
@@ -981,7 +1117,8 @@ struct Model::Impl {
         else if (type == 23) gpu.gemv_iq4_xs_q8_K_ptrs(args);
         else if (type == GGML_TYPE_GPU_Q4_K) gpu.gemv_gpu_q4_K_ptrs(args);
         else if (type == GGML_TYPE_GPU_Q6_K) gpu.gemv_gpu_q6_K_ptrs(args);
-        else throw std::runtime_error("kata: unsupported weight type on GPU ptrs: " + std::to_string(type));
+        else if (!gpu.gemv_typed_q8_K_ptrs(type, args))
+            throw std::runtime_error("kata: unsupported weight type on GPU ptrs: " + std::to_string(type));
     }
 
     void ensure_gpu_prefill_buffers(size_t cap) {
@@ -989,29 +1126,80 @@ struct Model::Impl {
         const Backend * gpu = gpu_backend();
         if (!gpu) throw std::runtime_error("kata: GPU prefill requested without GPU backend");
         const size_t kv = n_head_kv * head_dim;
-        const size_t conv_dim = is_qwen35 ? (2 * ssm_n_group * ssm_d_state + ssm_d_inner) : (3 * n_embd);
-        const size_t max_q_cols = std::max({n_embd, n_head * head_dim, n_ff, is_qwen35 ? ssm_d_inner : 0});
+        const bool hybrid_gdn = is_qwen35 || is_qwen4exp;
+        const size_t conv_dim = hybrid_gdn ? (2 * ssm_n_group * ssm_d_state + ssm_d_inner) : (3 * n_embd);
+        const size_t ffn_width = is_qwen4exp ? std::max(n_ff, n_ff_exp) : n_ff;
+        const size_t hc_dim = is_qwen4exp ? (size_t)kata::HC_STREAMS * n_embd : 0;
+        const size_t max_q_cols = std::max({n_embd, n_head * head_dim, ffn_width,
+                                            hybrid_gdn ? ssm_d_inner : 0, hc_dim});
         gpu_px = gpu->alloc_buffer(cap * n_embd * sizeof(float));
         gpu_pnorm = gpu->alloc_buffer(cap * n_embd * sizeof(float));
         gpu_pq = gpu->alloc_buffer(cap * n_head * head_dim * sizeof(float));
         gpu_pk = gpu->alloc_buffer(cap * kv * sizeof(float));
         gpu_pv = gpu->alloc_buffer(cap * kv * sizeof(float));
-        gpu_pattn = gpu->alloc_buffer(cap * std::max({n_embd, n_head * head_dim, is_qwen35 ? ssm_d_inner : 0}) * sizeof(float));
-        gpu_pbcx = gpu->alloc_buffer(cap * conv_dim * sizeof(float));
-        gpu_pspr = gpu->alloc_buffer(cap * std::max(n_embd, conv_dim) * sizeof(float));
-        gpu_pffn_g = gpu->alloc_buffer(cap * 2 * n_ff * sizeof(float));
-        gpu_pffn_u = gpu->alloc_buffer(cap * n_ff * sizeof(float));
+        gpu_pattn = gpu->alloc_buffer(cap * std::max({n_embd, n_head * head_dim, hybrid_gdn ? ssm_d_inner : 0}) * sizeof(float));
+        gpu_pbcx = gpu->alloc_buffer(cap * (is_qwen4exp ? conv_dim + ssm_d_inner : conv_dim) * sizeof(float));
+        // GDN packs [beta | alpha | conv] into one row, so the scratch needs
+        // conv_dim + 2*dt_rank floats per token, not conv_dim.
+        gpu_pspr = gpu->alloc_buffer(cap * (is_qwen4exp ? conv_dim + 2 * ssm_dt_rank
+                                                       : std::max(n_embd, conv_dim)) * sizeof(float));
+        gpu_pffn_g = gpu->alloc_buffer(cap * 2 * ffn_width * sizeof(float));
+        gpu_pffn_u = gpu->alloc_buffer(cap * ffn_width * sizeof(float));
         gpu_pffn_out = gpu->alloc_buffer(cap * n_embd * sizeof(float));
         gpu_paq = gpu->alloc_buffer(cap * (max_q_cols / QK_K) * sizeof(block_q8_K));
-        if (is_qwen35) {
+        if (hybrid_gdn) {
             gpu_pq_gate = gpu->alloc_buffer(cap * 2 * n_head * head_dim * sizeof(float));
+        }
+        if (is_qwen35) {
             gpu_pgdn_z = gpu->alloc_buffer(cap * ssm_d_inner * sizeof(float));
             gpu_pgdn_alpha = gpu->alloc_buffer(cap * ssm_dt_rank * sizeof(float));
             gpu_pgdn_beta = gpu->alloc_buffer(cap * ssm_dt_rank * sizeof(float));
         }
-        const size_t max_w_elems = std::max({3 * n_embd * n_embd, 2 * n_ff * n_embd,
-                                             (is_qwen35 ? 2 : 1) * n_head * head_dim * n_embd,
-                                             is_qwen35 ? (conv_dim * n_embd) : 0});
+        if (is_qwen4exp) {
+            gpu_pgdn_conv = gpu->alloc_buffer(cap * conv_dim * sizeof(float));
+            // Dense [m][dt_rank] alpha/beta and [m][ssm_d_inner] z: the delta kernel
+            // walks dense rows and cannot read the packed [beta|alpha] / [qkv|z] ones.
+            gpu_pgdn_alpha = gpu->alloc_buffer(cap * ssm_dt_rank * sizeof(float));
+            gpu_pgdn_beta = gpu->alloc_buffer(cap * ssm_dt_rank * sizeof(float));
+            gpu_pgdn_z = gpu->alloc_buffer(cap * ssm_d_inner * sizeof(float));
+            gpu_phc_x = gpu->alloc_buffer(cap * hc_dim * sizeof(float));
+            gpu_phc_xn = gpu->alloc_buffer(cap * hc_dim * sizeof(float));
+            gpu_phc_lo = gpu->alloc_buffer(cap * (hc_rank + HC_STREAMS) * sizeof(float));
+            gpu_phc_gate = gpu->alloc_buffer(cap * hc_dim * sizeof(float));
+            gpu_phc_pack = gpu->alloc_buffer(cap * (hc_rank + HC_STREAMS) * sizeof(float));
+            // Split staging for the fused [q | gate | K | V] projection.
+            gpu_pwqkv = gpu->alloc_buffer(cap * (2 * n_head * head_dim + 2 * kv) * sizeof(float));
+            gpu_pshexp_logit = gpu->alloc_buffer(cap * sizeof(float));
+            gpu_pshexp_out = gpu->alloc_buffer(cap * n_embd * sizeof(float));
+            if (n_ple_layers > 0 && !gpu_ple_key.empty() && gpu_ple_key[0].valid()) {
+                const size_t embw = ple_head_dim * ple_n_heads;
+                gpu_pple_emb = gpu->alloc_buffer(cap * embw * sizeof(float));
+                gpu_pple_key = gpu->alloc_buffer(cap * hc_dim * sizeof(float));
+                gpu_pple_val = gpu->alloc_buffer(cap * n_embd * sizeof(float));
+                pple_emb.assign(cap * embw, 0.0f);
+                pple_key.assign(cap * hc_dim, 0.0f);
+                pple_val.assign(cap * n_embd, 0.0f);
+            }
+            if (gpu_ple_hist.valid()) {
+                gpu_pple_x = gpu->alloc_buffer(cap * hc_dim * sizeof(float));
+                gpu_pple_gate = gpu->alloc_buffer(cap * kata::HC_STREAMS * sizeof(float));
+            }
+        }
+        if (is_qwen4exp && n_qsa_layers > 0) {
+            const size_t max_blocks = (n_ctx + 3) / 4 + 2;
+            gpu_idx_k = gpu->alloc_buffer(cap * 128 * sizeof(float));
+            gpu_idx_q_raw = gpu->alloc_buffer(cap * 512 * sizeof(float));
+            gpu_idx_q = gpu->alloc_buffer(cap * 512 * sizeof(float));
+            gpu_idx_scores = gpu->alloc_buffer(cap * max_blocks * sizeof(float));
+            gpu_idx_ids = gpu->alloc_buffer(cap * 2051 * sizeof(int32_t));
+            gpu_idx_x_bf16 = gpu->alloc_buffer(cap * n_embd * sizeof(float));
+            if (!gpu_qsa_attn_scratch.valid())
+                gpu_qsa_attn_scratch = gpu->alloc_buffer(n_head * 128 * (head_dim + 2) * sizeof(float));
+        }
+        const size_t max_w_elems = std::max({3 * n_embd * n_embd, 2 * ffn_width * n_embd,
+                                             (hybrid_gdn ? 2 : 1) * n_head * head_dim * n_embd,
+                                             hybrid_gdn ? (conv_dim * n_embd) : 0,
+                                             is_qwen4exp ? (conv_dim + ssm_d_inner) * n_embd : 0});
         gpu_pw_f16 = gpu->alloc_buffer((max_w_elems + cap * max_q_cols) * sizeof(uint16_t));
         if (n_moe_layer > 0) {
             const size_t max_pairs = cap * n_expert_used;
@@ -1022,6 +1210,7 @@ struct Model::Impl {
             gpu_pmoe_offsets = gpu->alloc_buffer(n_expert * sizeof(uint32_t));
             gpu_pmoe_counts = gpu->alloc_buffer(n_expert * sizeof(uint32_t));
             gpu_pmoe_head = gpu->alloc_buffer(n_expert * sizeof(uint32_t));
+            gpu_pmoe_active = gpu->alloc_buffer(sizeof(uint32_t));
             gpu_pmoe_aq_in = gpu->alloc_buffer(max_pairs * (n_embd / QK_K) * sizeof(block_q8_K));
             gpu_pmoe_g = gpu->alloc_buffer(max_pairs * n_ff_exp * sizeof(float));
             gpu_pmoe_u = gpu->alloc_buffer(max_pairs * n_ff_exp * sizeof(float));
@@ -1063,6 +1252,13 @@ struct Model::Impl {
         if (type == 12 || type == 14 || type == GGML_TYPE_GPU_Q4_K || type == GGML_TYPE_GPU_Q6_K) {
             gpu.quantize_q8_K(d_in, d_aq, cols);
             gpu_gemv(gpu, type, rows, cols, d_out, d_w, d_aq);
+        } else if (type == 13 || type == 23) {
+            gpu.quantize_q8_K(d_in, d_aq, cols);
+            float * out_p[1] = {d_out};
+            const void * w_p[1] = {d_w};
+            const void * x_p[1] = {d_aq};
+            if (type == 13) gpu.gemv_q5_K_q8_K_ptrs({1, rows, cols, out_p, w_p, x_p});
+            else gpu.gemv_iq4_xs_q8_K_ptrs({1, rows, cols, out_p, w_p, x_p});
         } else {
             gpu.gemv_typed(type, {rows, cols, d_out, d_w, d_in});
         }
@@ -1107,7 +1303,20 @@ struct Model::Impl {
             for (size_t i = 0; i < n; ++i) wp[i] = static_cast<const block_iq4_xs *>(w[i]);
             gemv_iq4_xs_q8_K_mt_batch(n, rows, cols, out, wp, x, pool);
         } else {
-            throw std::runtime_error("kata: mm_batch unsupported weight type: " + std::to_string(type));
+            // Dequant-fallback types (IQ2/IQ3/IQ1, Q2_K, ...): expand the q8_K
+            // activation once per slab, then reuse the typed f32 matvec.
+            const size_t nb = cols / QK_K;
+            std::vector<float> xf(cols);
+            for (size_t i = 0; i < n; ++i) {
+                const block_q8_K * xb = x[i];
+                if (!xb) throw std::runtime_error("kata: mm_batch fallback needs a q8_K activation");
+                for (size_t b = 0; b < nb; ++b) {
+                    const float d = xb[b].d;
+                    for (size_t k = 0; k < QK_K; ++k)
+                        xf[b * QK_K + k] = d * static_cast<float>(xb[b].qs[k]);
+                }
+                gemv_typed_mt(type, rows, cols, out + i * rows, w[i], xf.data(), nullptr, pool);
+            }
         }
         const auto q1 = std::chrono::steady_clock::now();
         if (prof) {
@@ -1382,6 +1591,8 @@ struct Model::Impl {
         }
     }
     std::vector<float> mmx_copy;
+    // EXP-0107 §7: host staging for KATA_DUMP of a device buffer.
+    std::vector<float> dumptmp;
 
     // build_hc_mix (decode): mixed layer input + the inject scatter weights.
     void hc_mix(const float * streams, const float * gamma,
@@ -1565,6 +1776,12 @@ struct Model::Impl {
             uint64_t * hrow = heat.data() + il * n_expert;
             for (size_t i = 0; i < n_expert_used; ++i) ++hrow[sel[i].second];
         }
+        if (rec_armed && rec_moe_index < n_moe_layer) {
+            const size_t nu_r = n_expert_used;
+            uint32_t * slot = rec.data() + rec.size() - n_moe_layer * nu_r + rec_moe_index * nu_r;
+            for (size_t i = 0; i < nu_r; ++i) slot[i] = sel[i].second;
+            ++rec_moe_index;
+        }
         float * w = d_w.data();
         float wsum = 0.0f;
         for (size_t i = 0; i < n_expert_used; ++i) { w[i] = probs[sel[i].second]; wsum += w[i]; }
@@ -1646,7 +1863,8 @@ struct Model::Impl {
     // per_layer_token_embd gather table, key/value match against the HC
     // streams, signed-sqrt sigmoid gate, dilated causal conv, add everything
     // into the streams.
-    void ple_step(size_t li, const Layer & L, size_t pos, uint32_t token) {
+    // n-gram hash gather into ple_emb and rolling-window update.
+    void ple_gather(uint32_t token) {
         const size_t ng = ple_ngram, per_gram = ple_per_gram;
         const size_t n_prev = ng - 1;
         // ctx[0] = current token; predecessors come from the rolling ring,
@@ -1670,20 +1888,106 @@ struct Model::Impl {
                 idx[h] = (int32_t)((uint64_t)mixed % (uint64_t)ple_vocab[h] + (uint64_t)ple_off[h]);
             }
         }
-        // Gather one row per head out of the IQ4_NL table.
+        // Gather one row per head out of the quantized table.
         const size_t row_bytes = (ple_head_dim / ggml_type_block_size(t_ple_tok_embd)) * ggml_type_size(t_ple_tok_embd);
         const uint8_t * base_p = static_cast<const uint8_t *>(ple_tok_embd);
         for (size_t h = 0; h < ple_n_heads; ++h)
             dequantize_row(t_ple_tok_embd, base_p + (size_t)idx[h] * row_bytes,
                            ple_emb.data() + h * ple_head_dim, ple_head_dim);
+        // Roll the n-gram window: shift, append the current token. The EOS
+        // handling happens on the read side (a stale EOS poisons the window,
+        // matching the reference's window reset).
+        for (size_t i = 0; i + 1 < ple_ring.size(); ++i) ple_ring[i] = ple_ring[i + 1];
+        ple_ring.back() = token;
+    }
 
+    // Batched prefill variant of ple_gather: computes all n-gram indices in
+    // token order (the rolling window is stateful) then dequantizes the table
+    // rows in parallel. The old per-token gather bottlenecked the PLE stage
+    // (~66 ms at 2600 tokens); batch gather cuts that stage to ~44 ms.
+    void ple_gather_batch(const uint32_t * toks, size_t n, std::vector<float> & out) {
+        const size_t ng = ple_ngram, per_gram = ple_per_gram;
+        const size_t n_prev = ng - 1;
+        const size_t nh = ple_n_heads, embw = ple_head_dim * nh;
+        std::vector<int32_t> all_idx(n * nh);
+        std::vector<int32_t> ctx(ng);
+        for (size_t t = 0; t < n; ++t) {
+            const uint32_t token = toks[t];
+            ctx[0] = static_cast<int32_t>(token);
+            bool cut = false;
+            for (size_t s = 1; s < ng; ++s) {
+                const int64_t prev = cut ? -1 : static_cast<int64_t>(ple_ring[n_prev - s]);
+                cut = cut || prev < 0 || prev == ple_eos;
+                ctx[s] = cut ? ple_eos : static_cast<int32_t>(prev);
+            }
+            int32_t * idx = all_idx.data() + t * nh;
+            for (size_t len = 2; len <= ng; ++len) {
+                uint64_t mixed = static_cast<uint64_t>(static_cast<uint32_t>(ctx[0])) *
+                                 static_cast<uint64_t>(ple_mult[0]);
+                for (size_t j = 1; j < len; ++j)
+                    mixed ^= static_cast<uint64_t>(static_cast<uint32_t>(ctx[j])) *
+                             static_cast<uint64_t>(ple_mult[j]);
+                const size_t base = (len - 2) * per_gram;
+                for (size_t g = 0; g < per_gram; ++g) {
+                    const size_t h = base + g;
+                    idx[h] = static_cast<int32_t>(
+                        static_cast<uint64_t>(mixed) % static_cast<uint64_t>(ple_vocab[h]) +
+                        static_cast<uint64_t>(ple_off[h]));
+                }
+            }
+            for (size_t i = 0; i + 1 < ple_ring.size(); ++i) ple_ring[i] = ple_ring[i + 1];
+            ple_ring.back() = token;
+        }
+        const size_t row_bytes =
+            (ple_head_dim / ggml_type_block_size(t_ple_tok_embd)) *
+            ggml_type_size(t_ple_tok_embd);
+        const uint8_t * base_p = static_cast<const uint8_t *>(ple_tok_embd);
+        const unsigned nw = std::max(1u, pool.size());
+        // Random row touches in the 21.8 GB read-only mmap were slow without
+        // prefetch (parallel dequant alone gave only 1.15x). Measured effect of
+        // this sequence: prefetch ranges, parallel dequant, then suppress pool
+        // spin so hipMemcpy is not starved on a core-pinned process. The page
+        // fault mechanism itself was not profiled.
+#ifdef _WIN32
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+        ranges.reserve(n * nh);
+        for (size_t t = 0; t < n; ++t) {
+            const int32_t * idx = all_idx.data() + t * nh;
+            for (size_t h = 0; h < nh; ++h) {
+                ranges.push_back({const_cast<uint8_t *>(base_p + static_cast<size_t>(idx[h]) * row_bytes),
+                                  static_cast<SIZE_T>(row_bytes)});
+            }
+        }
+        if (!ranges.empty()) {
+            if (!PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0)) {
+                // Prefetch is best-effort; demand paging still produces the same rows.
+            }
+        }
+#endif
+        pool.set_spin_us(1);
+        pool.run([&](unsigned wid) {
+            const size_t start = n * wid / nw;
+            const size_t end = n * (wid + 1) / nw;
+            for (size_t t = start; t < end; ++t) {
+                const int32_t * idx = all_idx.data() + t * nh;
+                float * dst = out.data() + t * embw;
+                for (size_t h = 0; h < nh; ++h) {
+                    dequantize_row(t_ple_tok_embd,
+                                   base_p + static_cast<size_t>(idx[h]) * row_bytes,
+                                   dst + h * ple_head_dim, ple_head_dim);
+                }
+            }
+        });
+        pool.set_spin_us(cfg.spin_us);
+    }
+
+    // Elementwise PLE tail: key/value match against the HC streams, sigmoid
+    // gate, dilated causal conv, add into hc_x. key_out is normalised in place.
+    void ple_apply(size_t li, const Layer & L, float * key_out, const float * val_out) {
         const size_t hc_dim = kata::HC_STREAMS * n_embd;
-        const size_t embw = ple_head_dim * ple_n_heads;
-        mmx(L.t_ple_key, hc_dim, embw, ple_key_out.data(), L.ple_key, ple_emb.data());
-        mmx(L.t_ple_value, n_embd, embw, ple_val_out.data(), L.ple_value, ple_emb.data());
         for (int h = 0; h < kata::HC_STREAMS; ++h) {
-            rms_norm(1, n_embd, ple_key_out.data() + (size_t)h * n_embd,
-                     ple_key_out.data() + (size_t)h * n_embd,
+            rms_norm(1, n_embd, key_out + (size_t)h * n_embd,
+                     key_out + (size_t)h * n_embd,
                      static_cast<const float *>(L.ple_norm_key) + (size_t)h * n_embd, eps);
             rms_norm(1, n_embd, ple_norm_buf.data() + (size_t)h * n_embd,
                      hc_x.data() + (size_t)h * n_embd,
@@ -1693,12 +1997,12 @@ struct Model::Impl {
         for (int h = 0; h < kata::HC_STREAMS; ++h) {
             float s = 0.0f;
             for (size_t d = 0; d < n_embd; ++d)
-                s += ple_key_out[(size_t)h * n_embd + d] * ple_norm_buf[(size_t)h * n_embd + d];
+                s += key_out[(size_t)h * n_embd + d] * ple_norm_buf[(size_t)h * n_embd + d];
             s /= std::sqrt((float)n_embd);
             const float mag = std::sqrt(std::max(std::abs(s), 1e-6f));
             sdot[h] = 1.0f / (1.0f + std::exp(-(s > 0 ? mag : -mag)));
             for (size_t d = 0; d < n_embd; ++d)
-                ple_gated[(size_t)h * n_embd + d] = ple_val_out[d] * sdot[h];
+                ple_gated[(size_t)h * n_embd + d] = val_out[d] * sdot[h];
         }
         for (int h = 0; h < kata::HC_STREAMS; ++h)
             rms_norm(1, n_embd, ple_norm_buf.data() + (size_t)h * n_embd,
@@ -1708,17 +2012,28 @@ struct Model::Impl {
         // Dilated causal conv, kernel 4, dilation = ngram_size, per channel.
         // out[c] = sum_k w[c*4+k] * x[c, t-(3-k)*dil]; offsets >= 1 read the
         // per-layer history, offset 0 is the fresh row.
-        // ple_conv1d.weight is F16 in real Qwen4-35B-A3B GGUFs and F32 in unit tests.
+        // ple_conv1d.weight is BF16 in the shipped Qwen4-35B-A3B GGUFs, F16 in
+        // older exports and F32 in unit tests.
         float * hist = ple_hist.data() + li * (3 * ple_ngram * hc_dim);
         const size_t hist_len = 3 * ple_ngram;
         const float * cw_f32 = (L.t_ple_conv1d == 0) ? static_cast<const float *>(L.ple_conv1d) : nullptr;
         const uint16_t * cw_f16 = (L.t_ple_conv1d == 1) ? static_cast<const uint16_t *>(L.ple_conv1d) : nullptr;
+        const uint16_t * cw_bf16 = (L.t_ple_conv1d == 30) ? static_cast<const uint16_t *>(L.ple_conv1d) : nullptr;
+        if (!cw_f32 && !cw_f16 && !cw_bf16)
+            throw std::runtime_error("kata: unsupported ple_conv1d weight type " +
+                                     std::to_string(L.t_ple_conv1d));
         for (size_t c = 0; c < hc_dim; ++c) {
             float acc = 0.0f;
             for (size_t k = 0; k < 4; ++k) {
                 const long back = (long)(3 - k) * ple_ngram;
                 const float xv = (back == 0) ? ple_norm_buf[c] : hist[c * hist_len + (hist_len - back)];
-                const float wv = cw_f32 ? cw_f32[c * 4 + k] : f16_to_f32(cw_f16[c * 4 + k]);
+                float wv;
+                if (cw_f32) wv = cw_f32[c * 4 + k];
+                else if (cw_f16) wv = f16_to_f32(cw_f16[c * 4 + k]);
+                else {
+                    const uint32_t bits = static_cast<uint32_t>(cw_bf16[c * 4 + k]) << 16;
+                    std::memcpy(&wv, &bits, sizeof(wv));
+                }
                 acc += wv * xv;
             }
             ple_conv_out[c] = acc / (1.0f + std::exp(-acc));
@@ -1728,21 +2043,111 @@ struct Model::Impl {
         for (int h = 0; h < kata::HC_STREAMS; ++h)
             for (size_t d = 0; d < n_embd; ++d)
                 hc_x[(size_t)h * n_embd + d] += ple_gated[(size_t)h * n_embd + d] + ple_conv_out[(size_t)h * n_embd + d];
-        // Roll the n-gram window: shift, append the current token. The EOS
-        // handling happens on the read side (a stale EOS poisons the window,
-        // matching the reference's window reset).
-        for (size_t i = 0; i + 1 < ple_ring.size(); ++i) ple_ring[i] = ple_ring[i + 1];
-        ple_ring.back() = token;
+    }
+
+    // Batched key/value projections for a prefill chunk (pple_emb rows already gathered).
+    void ple_chunk_mm(size_t li, const Layer & L, size_t m) {
+        const size_t hc_dim = kata::HC_STREAMS * n_embd;
+        const size_t embw = ple_head_dim * ple_n_heads;
+        const Backend * gpu = gpu_backend();
+        if (m > 1 && gpu && gpu_pple_emb.valid() && gpu_ple_key[li].valid()) {
+            gpu->gemm_typed_f32(ple_t_key[li], {m, hc_dim, embw,
+                static_cast<float *>(gpu_pple_key.data()), gpu_ple_key[li].data(),
+                gpu_pple_emb.data(), nullptr});
+            gpu->gemm_typed_f32(ple_t_value[li], {m, n_embd, embw,
+                static_cast<float *>(gpu_pple_val.data()), gpu_ple_value[li].data(),
+                gpu_pple_emb.data(), nullptr});
+            gpu->synchronize();
+            gpu_pple_key.download(pple_key.data(), m * hc_dim * sizeof(float));
+            gpu_pple_val.download(pple_val.data(), m * n_embd * sizeof(float));
+            gpu->synchronize();
+        } else {
+            for (size_t t = 0; t < m; ++t) {
+                mmx(L.t_ple_key, hc_dim, embw, pple_key.data() + t * hc_dim, L.ple_key,
+                    pple_emb.data() + t * embw);
+                mmx(L.t_ple_value, n_embd, embw, pple_val.data() + t * n_embd, L.ple_value,
+                    pple_emb.data() + t * embw);
+            }
+        }
+    }
+
+    bool ple_tail_ready(size_t li) const {
+        return li < gpu_ple_conv1d.size() && gpu_ple_conv1d[li].valid() &&
+               gpu_ple_key[li].valid() && gpu_ple_hist.valid() && gpu_ple_x1.valid();
+    }
+
+    kata::PleTailArgs ple_tail_args(size_t li, float * hc_x_g, const float * key_g,
+                                    const float * val_g, float * xout_g, float * gate_g,
+                                    size_t m) const {
+        const size_t hc_dim = (size_t)kata::HC_STREAMS * n_embd;
+        kata::PleTailArgs a{};
+        a.hc_x = hc_x_g;
+        a.key = key_g;
+        a.val = val_g;
+        a.xout = xout_g;
+        a.gate = gate_g;
+        a.hist = static_cast<float *>(gpu_ple_hist.data()) +
+                 li * (3 * ple_ngram) * hc_dim;
+        a.norm_key = static_cast<const float *>(gpu_ple_norm_key[li].data());
+        a.norm_query = static_cast<const float *>(gpu_ple_norm_query[li].data());
+        a.norm_conv = static_cast<const float *>(gpu_ple_norm_conv[li].data());
+        a.conv1d_bf16 = static_cast<const uint16_t *>(gpu_ple_conv1d[li].data());
+        a.m = m;
+        a.n_embd = n_embd;
+        a.n_streams = kata::HC_STREAMS;
+        a.ngram = ple_ngram;
+        a.eps = eps;
+        return a;
+    }
+
+    void ple_step(size_t li, const Layer & L, size_t pos, uint32_t token, bool use_gpu = false) {
         (void)pos;
+        ple_gather(token);
+        const size_t hc_dim = kata::HC_STREAMS * n_embd;
+        const size_t embw = ple_head_dim * ple_n_heads;
+        const Backend * gpu = gpu_backend();
+        if (use_gpu && gpu && !gpu_ple_key.empty() && gpu_ple_key[li].valid()) {
+            gpu_ple_emb.upload(ple_emb.data(), embw * sizeof(float));
+            gpu->gemv_typed(ple_t_key[li], {hc_dim, embw, static_cast<float *>(gpu_ple_key_out.data()),
+                                            gpu_ple_key[li].data(), gpu_ple_emb.data()});
+            gpu->gemv_typed(ple_t_value[li], {n_embd, embw, static_cast<float *>(gpu_ple_val_out.data()),
+                                              gpu_ple_value[li].data(), gpu_ple_emb.data()});
+            gpu->synchronize();
+            gpu_ple_key_out.download(ple_key_out.data(), hc_dim * sizeof(float));
+            gpu_ple_val_out.download(ple_val_out.data(), n_embd * sizeof(float));
+            gpu->synchronize();
+        } else {
+            mmx(L.t_ple_key, hc_dim, embw, ple_key_out.data(), L.ple_key, ple_emb.data());
+            mmx(L.t_ple_value, n_embd, embw, ple_val_out.data(), L.ple_value, ple_emb.data());
+        }
+        ple_apply(li, L, ple_key_out.data(), ple_val_out.data());
     }
 
     // One decode token through the qwen4exp CPU graph.
     const float * forward_q4(uint32_t token, ModelState & st) {
+        qsa_invalidate();
         if (st.pos >= n_ctx) throw std::runtime_error("kata: context full");
         const size_t pos = st.pos;
+        // One record slot per MoE layer, appended as a zero row per step so a
+        // partially-built step can still be identified and dropped (as in the
+        // generic forward). The qwen4exp router used to skip this, so
+        // RoutingRecordHasOneSlotPerMoEExpertSelection saw an empty record.
+        if (rec_armed) {
+            rec_moe_index = 0;
+            rec.resize(rec.size() + n_moe_layer * n_expert_used, 0xffffffffu);
+        }
         embed(token);
         for (int h = 0; h < kata::HC_STREAMS; ++h)
             std::memcpy(hc_x.data() + (size_t)h * n_embd, x.data(), n_embd * sizeof(float));
+        // EXP-0107 §7: the same stage names as forward_q4_gpu, so the two
+        // graphs can be diffed file-for-file with scripts/diff_dump.py.
+        const bool q4dbg = !dump_dir.empty() && pos == dump_pos;
+        const size_t hc_dim_d = (size_t)kata::HC_STREAMS * n_embd;
+        auto qdump = [&](const std::string & tag, const float * v, size_t n) {
+            if (q4dbg) dump(tag.c_str(), v, n);
+        };
+        qdump("q4emb", x.data(), n_embd);
+        qdump("q4hcx0", hc_x.data(), hc_dim_d);
         for (size_t il = 0; il < n_layer; ++il) {
             const Layer & L = layers[il];
             // PLE injects right before its designated layer (blk.1 in Qwen4-35B-A3B).
@@ -1752,20 +2157,28 @@ struct Model::Impl {
             hc_mix(hc_x.data(), static_cast<const float *>(L.hc_attn_norm),
                    L.hc_attn_down, L.t_hc_attn_down, L.hc_attn_up, L.t_hc_attn_up,
                    hc_mixed.data(), hc_inj_a.data());
+            qdump("q4mixa" + std::to_string(il), hc_mixed.data(), n_embd);
             if (L.attn) attn4exp(il, L, hc_mixed, pos);
             else gdn4exp(il, L, hc_mixed);
+            qdump("q4blka" + std::to_string(il), attn_out.data(), n_embd);
             hc_combine(hc_x.data(), hc_inj_a.data(), attn_out.data());
+            qdump("q4hca" + std::to_string(il), hc_x.data(), hc_dim_d);
             hc_mix(hc_x.data(), static_cast<const float *>(L.hc_ffn_norm),
                    L.hc_ffn_down, L.t_hc_ffn_down, L.hc_ffn_up, L.t_hc_ffn_up,
                    hc_mixed.data(), hc_inj_f.data());
+            qdump("q4mixf" + std::to_string(il), hc_mixed.data(), n_embd);
             if (L.moe) moe_ffn_q4(il, L, hc_mixed, ffn_down);
             else throw std::runtime_error("kata: qwen4exp dense ffn layer not supported");
+            qdump("q4blkf" + std::to_string(il), ffn_down.data(), n_embd);
             hc_combine(hc_x.data(), hc_inj_f.data(), ffn_down.data());
+            qdump("q4hcf" + std::to_string(il), hc_x.data(), hc_dim_d);
         }
         hc_mix(hc_x.data(), static_cast<const float *>(hc_out_norm),
                hc_out_down, t_hc_out_down, hc_out_up, t_hc_out_up,
                hc_mixed.data(), nullptr);
+        qdump("q4final", hc_mixed.data(), n_embd);
         mmx(t_out_w, n_vocab, n_embd, logits.data(), out_w, hc_mixed.data());
+        qdump("q4logits", logits.data(), n_vocab);
         st.pos = pos + 1;
         return logits.data();
     }
@@ -2042,15 +2455,27 @@ struct Model::Impl {
     // weight. This is the shape that makes prefill worth doing: at m=1 the same
     // expert is loaded 4 times per token, here it is loaded once for all the
     // tokens that picked it.
-    void moe_ffn_rows(size_t il, const Layer & L, size_t m) {
+    void moe_ffn_rows(size_t il, const Layer & L, size_t m,
+                      const GpuLayer * hybrid = nullptr, bool logits_ready = false) {
         const float * bias = static_cast<const float *>(L.exp_probs_b);
         float * probs = mprobs.data();
         using mclk = std::chrono::steady_clock;
         const auto m0 = mclk::now();
-        gemm_f32_mt(m, n_expert, n_embd, probs, n_expert,
-                    static_cast<const float *>(L.gate_inp), pnorm.data(), pool);
-        for (size_t i = 0; i < m * n_expert; ++i)
-            probs[i] = sigmoid_gate ? 1.0f / (1.0f + std::exp(-probs[i])) : probs[i];
+        if (!logits_ready) {
+            gemm_f32_mt(m, n_expert, n_embd, probs, n_expert,
+                        static_cast<const float *>(L.gate_inp), pnorm.data(), pool);
+        }
+        if (sigmoid_gate) {
+            for (size_t i = 0; i < m * n_expert; ++i) probs[i] = 1.0f / (1.0f + std::exp(-probs[i]));
+        } else if (is_qwen4exp) {
+            for (size_t t = 0; t < m; ++t) {
+                float * p = probs + t * n_expert;
+                const float mx = *std::max_element(p, p + n_expert);
+                float sum = 0.0f;
+                for (size_t e = 0; e < n_expert; ++e) { p[e] = std::exp(p[e] - mx); sum += p[e]; }
+                for (size_t e = 0; e < n_expert; ++e) p[e] /= sum;
+            }
+        }
 
         std::fill(m_counts.begin(), m_counts.end(), 0);
         TokenChoice * choices = mchoices.data();
@@ -2066,7 +2491,7 @@ struct Model::Impl {
             for (size_t i = 0; i < n_expert_used; ++i) {
                 const uint32_t e = sel[i].second;
                 choices[t * n_expert_used + i] = { e, p[e] / wsum };
-                m_counts[e]++;
+                if (!hybrid || !hybrid->exp_on_gpu[e]) m_counts[e]++;
             }
             if (router_log) {
                 std::fprintf(stderr, "router serial il=%zu [", il);
@@ -2092,6 +2517,7 @@ struct Model::Impl {
         for (size_t t = 0; t < m; ++t) {
             for (size_t i = 0; i < n_expert_used; ++i) {
                 const auto & choice = choices[t * n_expert_used + i];
+                if (hybrid && hybrid->exp_on_gpu[choice.expert]) continue;
                 pairs[m_head[choice.expert]++] = { choice.expert, static_cast<uint32_t>(t), choice.weight };
             }
         }
@@ -2330,7 +2756,8 @@ struct Model::Impl {
                                    static_cast<const float *>(gl.ssm_a.data()),
                                    static_cast<const float *>(gpu_pgdn_z.data()),
                                    static_cast<const float *>(gl.ssm_norm.data()),
-                                   dstate, d_pattn, m, ssm_n_group, ssm_dt_rank, ssm_d_state, eps);
+                                   dstate, d_pattn, m, ssm_n_group, ssm_dt_rank, ssm_d_state, eps,
+                                   false, cfg.gdn_row_tile_value(), cfg.gdn_eg_value());
                     gemm_auto(gl.t_ssm_out, n_embd, ssm_d_inner, d_pout, gl.ssm_out.data(), d_pattn);
                     ++gdn_idx;
                     pmark(pt_conv, t0);
@@ -2384,7 +2811,7 @@ struct Model::Impl {
                                             static_cast<uint32_t *>(gpu_pmoe_tok.data()),
                                             static_cast<uint32_t *>(gpu_pmoe_pair_idx.data()),
                                             static_cast<float *>(gpu_pmoe_pair_w.data()),
-                                            d_offs, d_cnts, d_head});
+                                            d_offs, d_cnts, d_head, false, cfg.moe_min_weight_value(), nullptr});
 
                     pmark(pt_route, t0);
                     const auto t1 = pnow();
@@ -2506,19 +2933,532 @@ struct Model::Impl {
         return logits.data();
     }
 
+    // qwen4exp prefill, one token at a time. Kept as the A arm of the batched
+    // graph's A/B (KATA_PREFILL_Q4_SEQ): the repo rule is one binary, both arms,
+    // alternating, median-of-N (EXP-0106).
+    // ponytail: runs at decode speed (~57 tok/s at ubatch 64); prefill_q4_gpu is
+    // the batched graph that replaces it.
+    const float * prefill_q4_seq(const uint32_t * tokens, size_t n, ModelState & st) {
+        qsa_invalidate();
+        if (n == 0) throw std::runtime_error("kata: empty prefill");
+        if (st.pos + n > n_ctx) throw std::runtime_error("kata: context full");
+        for (size_t i = 0; i < n; ++i) {
+            const float * lg = this->forward(tokens[i], st);
+            if (i + 1 == n) std::memcpy(logits.data(), lg, n_vocab * sizeof(float));
+            // prefill_logits and verify_drafts ask for every row; a plain prefill
+            // only needs the last one.
+            if (all_logits_out) std::memcpy(all_logits_out + i * n_vocab, lg, n_vocab * sizeof(float));
+            if (all_argmax_out) {
+                uint32_t best = 0;
+                for (size_t v = 1; v < n_vocab; ++v)
+                    if (lg[v] > lg[best]) best = static_cast<uint32_t>(v);
+                all_argmax_out[i] = best;
+            }
+        }
+        return logits.data();
+    }
+
+    // qwen4exp prefill, batched. The chunked loop in prefill_gpu() is the LFM2
+    // layout: it splits each layer into "attention" or "shortconv + in_proj".
+    // A Gated DeltaNet layer is neither and carries no in_proj, so qwen4exp hits
+    // a null dereference on its first recurrent layer, and its graph
+    // (hyper-connections, PLE, merged [qkv|z] and [beta|alpha] tensors) has no
+    // batched form there.
+    // Batched form of forward_q4_gpu(). Every epilogue keeps the decode kernel's
+    // arithmetic and reduction order; only the residual addresses gain a token
+    // stride, so the two graphs agree to float rounding.
+    const float * prefill_q4_gpu(const uint32_t * tokens, size_t n, ModelState & st) {
+        const Backend * gpu = (placement.resolved.fixed == Device::Gpu &&
+                               placement.resolved.kv == Device::Gpu) ? gpu_backend() : nullptr;
+        if (!gpu) { qsa_invalidate(); return prefill_q4_seq(tokens, n, st); }
+        // Per-layer hyper-connections are Q8_0 (fused batched kernels); the
+        // output HC and the shared-expert epilogue have generic fallbacks or
+        // keep the token loop when their type is not Q8_0.
+        bool types_ok = true;
+        for (const GpuLayer & gl : gpu_layers) {
+            if (gl.t_hc_attn_down != 8 || gl.t_hc_attn_up != 8 ||
+                gl.t_hc_ffn_down != 8 || gl.t_hc_ffn_up != 8) types_ok = false;
+            if (gl.shexp_down.valid() && gl.t_shexp_d != 8) types_ok = false;
+        }
+        if (!types_ok) { qsa_invalidate(); return prefill_q4_seq(tokens, n, st); }
+        if (n == 0) throw std::runtime_error("kata: empty prefill");
+        if (st.pos + n > n_ctx) throw std::runtime_error("kata: context full");
+
+        const size_t hc_dim = (size_t)kata::HC_STREAMS * n_embd;
+        const size_t kv_stride = n_head_kv * head_dim;
+        const size_t qw = n_head * head_dim;
+        const size_t conv_dim = 2 * ssm_n_group * ssm_d_state + ssm_d_inner;
+        const float hc_scale = 1.0f / static_cast<float>(kata::HC_STREAMS);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        const size_t max_chunk = std::min<size_t>(std::max<size_t>(ubatch, 1), 2048);
+        ensure_gpu_prefill_buffers(max_chunk);
+        if (cfg.moe_min_weight_value() > 0.0f && gpu_pmoe_active.valid()) gpu_pmoe_active.zero();
+
+        auto * d_hc_x = static_cast<float *>(gpu_phc_x.data());
+        auto * d_hc_xn = static_cast<float *>(gpu_phc_xn.data());
+        auto * d_hc_lo = static_cast<float *>(gpu_phc_lo.data());
+        auto * d_hc_pack = static_cast<float *>(gpu_phc_pack.data());
+        auto * d_norm = static_cast<float *>(gpu_pnorm.data());
+        auto * d_q = static_cast<float *>(gpu_pq.data());
+        auto * d_gate = static_cast<float *>(gpu_phc_gate.data());
+        auto * d_k = static_cast<float *>(gpu_pk.data());
+        auto * d_v = static_cast<float *>(gpu_pv.data());
+        auto * d_attn = static_cast<float *>(gpu_pattn.data());
+        auto * d_spr = static_cast<float *>(gpu_pspr.data());
+        auto * d_bcx = static_cast<float *>(gpu_pbcx.data());
+        auto * d_wqkv = static_cast<float *>(gpu_pwqkv.data());
+        auto * d_conv = static_cast<float *>(gpu_pgdn_conv.data());
+        auto * d_alpha = static_cast<float *>(gpu_pgdn_alpha.data());
+        auto * d_beta = static_cast<float *>(gpu_pgdn_beta.data());
+        auto * d_gdn_z = static_cast<float *>(gpu_pgdn_z.data());
+        auto * d_ffn_g = static_cast<float *>(gpu_pffn_g.data());
+        auto * d_ffn_u = static_cast<float *>(gpu_pffn_u.data());
+        auto * d_shexp_logit = static_cast<float *>(gpu_pshexp_logit.data());
+        void * daq = gpu_paq.data();
+        void * dw_f16 = gpu_pw_f16.data();
+        const float * rope_cos = static_cast<const float *>(gpu_rope_tab_cos.data());
+        const float * rope_sin = static_cast<const float *>(gpu_rope_tab_sin.data());
+        const auto p_t0 = std::chrono::steady_clock::now();
+        double pt_ple = 0, pt_hc = 0, pt_gdn = 0, pt_attn = 0, pt_moe = 0, pt_shexp = 0, pt_lm = 0;
+        auto ptick = [&]() {
+            if (prof) gpu->synchronize();
+            return prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        };
+        auto padd = [&](double & dst, std::chrono::steady_clock::time_point t0) {
+            if (prof) {
+                gpu->synchronize();
+                dst += std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - t0).count();
+            }
+        };
+
+        size_t last_m = 0;
+        for (size_t off = 0; off < n; off += max_chunk) {
+            const size_t m = std::min(max_chunk, n - off);
+            const size_t pos0 = st.pos;
+            const bool qsa_active = qsa_active_at(st);
+            last_m = m;
+            // EXP-0107 bisect: same per-layer tags as forward_q4_gpu, for the
+            // single token at dump_pos, so prefill and decode dumps diff stage by stage.
+            const bool q4dbg = !dump_dir.empty() && dump_pos >= pos0 && dump_pos < pos0 + m;
+            const size_t drow = q4dbg ? (dump_pos - pos0) : 0;
+            auto pdump = [&](const std::string & tag, const DeviceBuffer & buf, size_t cols) {
+                if (!q4dbg) return;
+                dumptmp.resize(cols);
+                buf.download(dumptmp.data(), cols * sizeof(float), drow * cols * sizeof(float));
+                gpu->synchronize();
+                dump(tag.c_str(), dumptmp.data(), cols);
+            };
+
+            embed_rows(tokens + off, m);
+            // Hyper-connection streams start as HC copies of the embedding.
+            for (size_t t = 0; t < m; ++t)
+                for (int h = 0; h < kata::HC_STREAMS; ++h)
+                    std::memcpy(phc_x.data() + t * hc_dim + (size_t)h * n_embd,
+                                px.data() + t * n_embd, n_embd * sizeof(float));
+            gpu_phc_x.upload(phc_x.data(), m * hc_dim * sizeof(float));
+            if (q4dbg) {
+                dump("q4emb", px.data() + drow * n_embd, n_embd);
+                dump("q4hcx0", phc_x.data() + drow * hc_dim, hc_dim);
+            }
+
+            // Hyper-connection mix for the whole chunk: one grouped per-stream
+            // RMSNorm, one fused down+silu, one fused up+gate. The inject rows of
+            // the down projection land packed after the block, HC_STREAMS per
+            // token, which is what hc_combine_batch expects.
+            auto hc_mix_batch = [&](const DeviceBuffer & w_norm, const DeviceBuffer & w_down,
+                                    uint32_t t_down, const DeviceBuffer & w_up, uint32_t t_up,
+                                    float * d_out, bool want_inject) {
+                const auto thh = ptick();
+                gpu->hc_rms_norm_batch(d_hc_x, static_cast<const float *>(w_norm.data()),
+                                       d_hc_xn, m * (size_t)kata::HC_STREAMS, n_embd,
+                                       kata::HC_STREAMS, eps);
+                const size_t n_down = want_inject ? (hc_rank + kata::HC_STREAMS) : hc_rank;
+                // Tiled f32 GEMMs: weight read once per chunk instead of once per
+                // token (the per-token batch kernels made HC 58 ms of a 81-token
+                // prefill). Output HC is BF16, per-layer HC is Q8_0; both go
+                // through the generic typed tiled kernel.
+                gpu_gemm_f32(*gpu, t_down, m, n_down, hc_dim, d_hc_lo, w_down.data(), d_hc_xn, dw_f16);
+                const float * up_in;
+                if (want_inject) {
+                    gpu->hc_pack_silu_inject(d_hc_lo, d_hc_pack, m, n_down, hc_rank, hc_scale);
+                    up_in = d_hc_pack;
+                } else {
+                    gpu->hc_silu_scale(d_hc_lo, m * hc_rank, hc_scale);
+                    up_in = d_hc_lo;
+                }
+                gpu_gemm_f32(*gpu, t_up, m, hc_dim, hc_rank, d_gate, w_up.data(), up_in, dw_f16);
+                gpu->hc_gate_mix_batch(d_hc_xn, d_gate, d_out, m, n_embd,
+                                       kata::HC_STREAMS, hc_scale);
+                padd(pt_hc, thh);
+            };
+            auto hc_inject = [&](bool want_inject) -> const float * {
+                return want_inject ? d_hc_pack + m * hc_rank : nullptr;
+            };
+
+            size_t attn_idx = 0, gdn_idx = 0;
+            for (size_t il = 0; il < layers.size(); ++il) {
+                const Layer & L = layers[il];
+                const GpuLayer & gl = gpu_layers[il];
+
+                // PLE touches one layer. Gather stays on the CPU (16 rows of a
+                // 24.9 GB table in RAM); key/value projections run as one batched
+                // GPU GEMM per chunk, then the elementwise tail runs per token.
+                for (size_t pl = 0; pl < n_ple_layers; ++pl) {
+                    if ((size_t)ple_layers[pl] != il) continue;
+                    const auto tpp = ptick();
+                    const size_t embw = ple_head_dim * ple_n_heads;
+                    if (cfg.ple_seq) {
+                        for (size_t t = 0; t < m; ++t) {
+                            ple_gather(tokens[off + t]);
+                            std::memcpy(pple_emb.data() + t * embw, ple_emb.data(),
+                                        embw * sizeof(float));
+                        }
+                    } else {
+                        ple_gather_batch(tokens + off, m, pple_emb);
+                    }
+                    if (gpu_pple_emb.valid()) {
+                        gpu_pple_emb.upload(pple_emb.data(), m * embw * sizeof(float));
+                    }
+                    if (ple_tail_ready(pl) && gpu_pple_x.valid()) {
+                        gpu->gemm_typed_f32(ple_t_key[pl], {m, hc_dim, embw,
+                            static_cast<float *>(gpu_pple_key.data()), gpu_ple_key[pl].data(),
+                            gpu_pple_emb.data(), nullptr});
+                        gpu->gemm_typed_f32(ple_t_value[pl], {m, n_embd, embw,
+                            static_cast<float *>(gpu_pple_val.data()), gpu_ple_value[pl].data(),
+                            gpu_pple_emb.data(), nullptr});
+                        auto a = ple_tail_args(
+                            pl, d_hc_x, static_cast<const float *>(gpu_pple_key.data()),
+                            static_cast<const float *>(gpu_pple_val.data()),
+                            static_cast<float *>(gpu_pple_x.data()),
+                            static_cast<float *>(gpu_pple_gate.data()), m);
+                        gpu->ple_tail_batch(a);
+                    } else {
+                        ple_chunk_mm(pl, L, m);
+                        gpu_phc_x.download(phc_x.data(), m * hc_dim * sizeof(float));
+                        gpu->synchronize();
+                        for (size_t t = 0; t < m; ++t) {
+                            std::memcpy(hc_x.data(), phc_x.data() + t * hc_dim, hc_dim * sizeof(float));
+                            ple_apply(pl, L, pple_key.data() + t * hc_dim,
+                                      pple_val.data() + t * n_embd);
+                            std::memcpy(phc_x.data() + t * hc_dim, hc_x.data(), hc_dim * sizeof(float));
+                        }
+                        gpu_phc_x.upload(phc_x.data(), m * hc_dim * sizeof(float));
+                    }
+                    padd(pt_ple, tpp);
+                }
+
+                hc_mix_batch(gl.hc_attn_norm, gl.hc_attn_down, gl.t_hc_attn_down,
+                             gl.hc_attn_up, gl.t_hc_attn_up, d_norm, true);
+                pdump("q4mixa" + std::to_string(il), gpu_pnorm, n_embd);
+
+                // (attn block follows)
+                const auto tmm = ptick();
+                if (gl.gdn_qkv.valid()) {
+                    // Merged [qkv(conv_dim) | z(ssm_d_inner)] and [beta | alpha]. The
+                    // conv and delta kernels walk dense [m][conv_dim] rows and read
+                    // alpha/beta at [t][dt_rank], so the packed outputs are gathered
+                    // into dense buffers first: handing them the packed rows is how
+                    // this branch produced NaNs on its first run.
+                    float * d_ba = d_gate;
+                    gpu_gemm_f32(*gpu, gl.t_gdn_qkv, m, conv_dim + ssm_d_inner, n_embd, d_bcx,
+                                 gl.gdn_qkv.data(), d_norm, dw_f16);
+                    gpu_gemm_f32(*gpu, gl.t_ssm_beta, m, 2 * ssm_dt_rank, n_embd, d_ba,
+                                 gl.ssm_beta.data(), d_norm, dw_f16);
+                    gpu->gather_rows(d_bcx, d_conv, m, conv_dim, conv_dim + ssm_d_inner);
+                    gpu->gather_rows(d_bcx + conv_dim, d_gdn_z, m, ssm_d_inner,
+                                     conv_dim + ssm_d_inner);
+                    gpu->gather_rows(d_ba + ssm_dt_rank, d_alpha, m, ssm_dt_rank,
+                                     2 * ssm_dt_rank);
+                    gpu->gather_rows(d_ba, d_beta, m, ssm_dt_rank, 2 * ssm_dt_rank);
+                    float * d_hist = static_cast<float *>(gpu_gdn_conv_hist.data())
+                        + gdn_idx * (ssm_d_conv - 1) * conv_dim;
+                    float * d_state = static_cast<float *>(gpu_gdn_state.data())
+                        + gdn_idx * ssm_dt_rank * ssm_d_state * ssm_d_state;
+                    gpu->gdn_conv_silu(d_conv, d_hist,
+                                       static_cast<const float *>(gl.ssm_conv1d.data()),
+                                       d_conv, m, conv_dim, ssm_d_conv - 1);
+                    gpu->gdn_delta(d_conv, d_alpha, d_beta,
+                                   static_cast<const float *>(gl.ssm_dt_bias.data()),
+                                   static_cast<const float *>(gl.ssm_a.data()),
+                                   d_gdn_z,
+                                   static_cast<const float *>(gl.ssm_norm.data()),
+                                   d_state, d_attn, m, ssm_n_group, ssm_dt_rank, ssm_d_state,
+                                   eps, true, cfg.gdn_row_tile_value(), cfg.gdn_eg_value());
+                    gpu_gemm_f32(*gpu, gl.t_ssm_out, m, n_embd, ssm_d_inner, d_spr,
+                                 gl.ssm_out.data(), d_attn, dw_f16);
+                    ++gdn_idx;
+                    padd(pt_gdn, tmm);
+                } else {
+                    if (gl.wqkv.valid()) {
+                        // Fused [q | gate | K | V] projection, split row-wise by head.
+                        gpu_gemm_f32(*gpu, gl.tq, m, 2 * qw + 2 * kv_stride, n_embd, d_wqkv,
+                                     gl.wqkv.data(), d_norm, dw_f16);
+                        gpu->split_qgatekv_rows(d_wqkv, d_q, d_gate, d_k, d_v, m, n_head, n_head_kv,
+                                                head_dim);
+                    } else {
+                        // Mixed Q/K/V quant types (real Qwen4: IQ4_XS/Q5_K Q, BF16 K/V):
+                        // separate projections, then only Q+gate needs the head split.
+                        gpu_gemm_f32(*gpu, gl.tq, m, 2 * qw, n_embd, d_wqkv,
+                                     gl.wq.data(), d_norm, dw_f16);
+                        gpu_gemm_f32(*gpu, gl.tk, m, kv_stride, n_embd, d_k,
+                                     gl.wk.data(), d_norm, dw_f16);
+                        gpu_gemm_f32(*gpu, gl.tv, m, kv_stride, n_embd, d_v,
+                                     gl.wv.data(), d_norm, dw_f16);
+                        gpu->split_q_gate_rows(d_wqkv, d_q, d_gate, m, n_head, head_dim);
+                    }
+                    gpu->rms_norm_heads(d_q, static_cast<const float *>(gl.q_norm.data()), d_q,
+                                        m * n_head, head_dim, eps);
+                    gpu->rms_norm_heads(d_k, static_cast<const float *>(gl.k_norm.data()), d_k,
+                                        m * n_head_kv, head_dim, eps);
+                    gpu->rope_partial_neox_table({rope_cos, rope_sin, d_q, m, n_head, head_dim,
+                                                  rotary_dim, pos0});
+                    gpu->rope_partial_neox_table({rope_cos, rope_sin, d_k, m, n_head_kv, head_dim,
+                                                  rotary_dim, pos0});
+
+                    const size_t kv_off = (cfg.gpu_kv_dtype == KvDtype::Int4)
+                        ? (attn_idx * n_ctx * (kv_stride >> 1))
+                        : (attn_idx * n_ctx * kv_stride *
+                           (cfg.gpu_kv_dtype == KvDtype::Int8 ? 1 : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4)));
+                    void * dk_cache = static_cast<uint8_t *>(gpu_k_cache.data()) + kv_off;
+                    void * dv_cache = static_cast<uint8_t *>(gpu_v_cache.data()) + kv_off;
+                    const bool has_scales =
+                        (cfg.gpu_kv_dtype == KvDtype::Int8 || cfg.gpu_kv_dtype == KvDtype::Int4);
+                    void * dks = has_scales ? static_cast<uint16_t *>(gpu_k_scales.data())
+                                                  + attn_idx * n_ctx * (kv_stride / 32)
+                                            : nullptr;
+                    void * dvs = has_scales ? static_cast<uint16_t *>(gpu_v_scales.data())
+                                                  + attn_idx * n_ctx * (kv_stride / 32)
+                                            : nullptr;
+                    float * d_idx_k = static_cast<float *>(gpu_idx_k.data());
+                    float * d_idx_x_bf16 = static_cast<float *>(gpu_idx_x_bf16.data());
+                    const bool qsa_preround = cfg.qsa_pre_round_value();
+                    const float * d_idx_x = qsa_preround ? d_idx_x_bf16 : d_norm;
+                    if (gl.has_idx && qsa_active) {
+                        if (qsa_preround)
+                            gpu->qsa_bf16_round({d_norm, d_idx_x_bf16, m * n_embd});
+                        gpu->qsa_bf16_proj({d_idx_x, gl.idx_k_proj.data(), d_idx_k, m, 128, n_embd, qsa_preround});
+                        gpu->qsa_append_keys({d_idx_k, static_cast<const float *>(gl.idx_k_norm.data()),
+                                              rope_cos, rope_sin,
+                                              static_cast<float *>(gl.idx_pooled.data()),
+                                              static_cast<float *>(gl.idx_tail.data()),
+                                              m, pos0, eps});
+                    }
+                    gpu->write_kv_batch({dk_cache, dv_cache, pos0, m, n_ctx, n_head_kv, head_dim,
+                                         d_k, d_v, cfg.gpu_kv_dtype, dks, dvs});
+                    // QSA selects cells only once context exceeds the 2051-cell identity bound.
+                    if (gl.has_idx && qsa_active && pos0 + m > 2051) {
+                        float * d_idx_q_raw = static_cast<float *>(gpu_idx_q_raw.data());
+                        float * d_idx_q = static_cast<float *>(gpu_idx_q.data());
+                        float * d_scores = static_cast<float *>(gpu_idx_scores.data());
+                        int32_t * d_ids = static_cast<int32_t *>(gpu_idx_ids.data());
+                        const size_t max_blocks = (pos0 + m) / 4;
+                        gpu->qsa_bf16_proj({d_idx_x, gl.idx_q_proj.data(), d_idx_q_raw, m, 512, n_embd, qsa_preround});
+                        gpu->qsa_norm_rope_q({d_idx_q_raw, static_cast<const float *>(gl.idx_q_norm.data()),
+                                              rope_cos, rope_sin, d_idx_q, m, pos0, eps});
+                        gpu->qsa_block_scores({d_idx_q, static_cast<const float *>(gl.idx_pooled.data()),
+                                               d_scores, m, pos0, max_blocks, max_blocks,
+                                               cfg.qsa_scores_legacy_value()});
+                        gpu->qsa_select_topk({d_scores, d_ids, m, pos0, max_blocks, 2051});
+                        gpu->qsa_sparse_attn({d_q, d_ids, dk_cache, dv_cache, d_attn, m, pos0, 2051,
+                                              n_ctx, n_head, n_head_kv, head_dim, scale,
+                                              cfg.gpu_kv_dtype, dks, dvs, nullptr,
+                                              cfg.qsa_sparse_legacy_value(),
+                                              cfg.qsa_sparse_fp16_value()});
+                    } else {
+                        gpu->attn_prefill({d_q, dk_cache, dv_cache, pos0, m, n_ctx, n_head, n_head_kv,
+                                           head_dim, scale, d_attn, cfg.gpu_kv_dtype, dks, dvs});
+                    }
+                    gpu->sigmoid_mul(d_attn, d_gate, m * qw);
+                    gpu_gemm_f32(*gpu, gl.to, m, n_embd, qw, d_spr, gl.wo.data(), d_attn, dw_f16);
+                    ++attn_idx;
+                    padd(pt_attn, tmm);
+                }
+                pdump("q4blka" + std::to_string(il), gpu_pspr, n_embd);
+                gpu->hc_combine_batch(d_spr, hc_inject(true), d_hc_x, m, n_embd,
+                                      kata::HC_STREAMS, hc_scale);
+                pdump("q4hca" + std::to_string(il), gpu_phc_x, hc_dim);
+                hc_mix_batch(gl.hc_ffn_norm, gl.hc_ffn_down, gl.t_hc_ffn_down,
+                             gl.hc_ffn_up, gl.t_hc_ffn_up, d_norm, true);
+                pdump("q4mixf" + std::to_string(il), gpu_pnorm, n_embd);
+
+                // Routed experts. Layers whose whole expert set is resident go
+                // through the batched GPU route/GEMM; the rest run on the CPU.
+                // ponytail: the two are disjoint in the shipped placement (whole
+                // layers are resident or not), so a partially resident layer pays
+                // the full CPU MoE instead of a split; upgrade to a per-expert cut
+                // only if a placement produces such a layer.
+                const auto tmo = ptick();
+                if (gl.all_exp_on_gpu && placement.resolved.router == Device::Gpu &&
+                    gpu->supports_device_moe()) {
+                    gpu->gemm_f32({m, n_expert, n_embd, static_cast<float *>(gpu_pmoe_logits.data()),
+                                   static_cast<const float *>(gl.gate_inp.data()), d_norm});
+                    gpu->moe_prefill_route(
+                        {m, n_expert, n_expert_used, sigmoid_gate,
+                         static_cast<const float *>(gpu_pmoe_logits.data()),
+                         gl.exp_probs_b.valid() ? static_cast<const float *>(gl.exp_probs_b.data()) : nullptr,
+                         static_cast<uint32_t *>(gpu_pmoe_tok.data()),
+                         static_cast<uint32_t *>(gpu_pmoe_pair_idx.data()),
+                         static_cast<float *>(gpu_pmoe_pair_w.data()),
+                         static_cast<uint32_t *>(gpu_pmoe_offsets.data()),
+                         static_cast<uint32_t *>(gpu_pmoe_counts.data()),
+                         static_cast<uint32_t *>(gpu_pmoe_head.data()),
+                         !sigmoid_gate, cfg.moe_min_weight_value(),
+                         static_cast<uint32_t *>(gpu_pmoe_active.data())});
+                    gpu->moe_prefill_gate_up_silu(
+                        {gl.t_ge, n_expert, m, n_ff_exp, n_embd,
+                         static_cast<void *>(gpu_pmoe_g.data()),
+                         static_cast<const void * const *>(gl.exp_gate_ptrs.data()),
+                         static_cast<const void * const *>(gl.exp_up_ptrs.data()),
+                         d_norm,
+                         static_cast<const uint32_t *>(gpu_pmoe_tok.data()),
+                         static_cast<const uint32_t *>(gpu_pmoe_offsets.data()),
+                         static_cast<const uint32_t *>(gpu_pmoe_counts.data()), false, false,
+                         cfg.moe_skip_empty_wmma_value(), cfg.moe_pair_dequant_value()});
+                    gpu->moe_prefill_gemm(
+                        {gl.t_de, n_expert, m, n_embd, n_ff_exp,
+                         static_cast<float *>(gpu_pmoe_down.data()),
+                         static_cast<const void * const *>(gl.exp_down_ptrs.data()),
+                         gpu_pmoe_g.data(),
+                         static_cast<const uint32_t *>(gpu_pmoe_offsets.data()),
+                         static_cast<const uint32_t *>(gpu_pmoe_counts.data()), true, false,
+                         nullptr, cfg.moe_skip_empty_wmma_value()});
+                    gpu->moe_scatter_add(
+                        static_cast<const float *>(gpu_pmoe_down.data()), d_spr,
+                         static_cast<const uint32_t *>(gpu_pmoe_pair_idx.data()),
+                         static_cast<const float *>(gpu_pmoe_pair_w.data()), m, n_expert_used, n_embd);
+                } else {
+                    gpu_pnorm.download(pnorm.data(), m * n_embd * sizeof(float));
+                    gpu->synchronize();
+                    moe_ffn_rows(il, L, m);
+                    gpu_pffn_out.upload(pffn_out.data(), m * n_embd * sizeof(float));
+                    gpu->copy_d2d(d_spr, gpu_pffn_out.data(), m * n_embd * sizeof(float));
+                }
+                padd(pt_moe, tmo);
+
+                // Shared expert adds into the routed sum, which is why the batch
+                // epilogue takes a separate dst (EXP-0106 §4 dgate race).
+                const auto tsh = ptick();
+                if (gl.shexp_gu.valid()) {
+                    gpu->gemm_f32({m, 1, n_embd, d_shexp_logit,
+                                   static_cast<const float *>(gl.shexp_gate_inp.data()), d_norm});
+                    gpu_gemm_f32(*gpu, gl.t_shexp_g, m, 2 * n_ff_exp, n_embd, d_ffn_g,
+                                 gl.shexp_gu.data(), d_norm, dw_f16);
+                    gpu->silu_mul_strided(d_ffn_g, d_ffn_u, m, n_ff_exp);
+                    auto * d_pnout = static_cast<float *>(gpu_pffn_out.data());
+                    gpu_gemm_f32(*gpu, gl.t_shexp_d, m, n_embd, n_ff_exp, d_pnout,
+                                 gl.shexp_down.data(), d_ffn_u, dw_f16);
+                    gpu->shexp_add_sigmoid_rows(d_spr, d_pnout, d_shexp_logit, m, n_embd);
+                }
+                padd(pt_shexp, tsh);
+
+                pdump("q4blkf" + std::to_string(il), gpu_pspr, n_embd);
+                gpu->hc_combine_batch(d_spr, hc_inject(true), d_hc_x, m, n_embd,
+                                      kata::HC_STREAMS, hc_scale);
+                pdump("q4hcf" + std::to_string(il), gpu_phc_x, hc_dim);
+            }
+
+            // Output hyper-connection mix, then the vocabulary projection.
+            hc_mix_batch(gpu_hc_out_norm, gpu_hc_out_down, gpu_t_hc_out_down,
+                         gpu_hc_out_up, gpu_t_hc_out_up, d_spr, false);
+            pdump("q4final", gpu_pspr, n_embd);
+            st.pos += m;
+            if (qsa_active) qsa_next_pos = st.pos;
+
+            if (all_logits_out || all_argmax_out) {
+                for (size_t r = 0; r < m; ++r) {
+                    // qwen4exp's hc_mix_batch already applied the output hyper-connection
+                    // (mix + hyper norm in one pass), so the mixed row feeds the LM head
+                    // directly; every other architecture needs its own output norm first.
+                    const float * lm_in = d_spr + r * n_embd;
+                    if (!is_qwen4exp) {
+                        gpu->rms_norm({lm_in, static_cast<const float *>(gpu_out_norm.data()), d_gate,
+                                       1, n_embd, eps});
+                        lm_in = d_gate;
+                    }
+                    gpu_mm(*gpu, gpu_t_tok_embd, n_vocab, n_embd,
+                           static_cast<float *>(gpu_logits.data()), gpu_tok_embd.data(), lm_in, daq);
+#if defined(KATA_HAS_HIP)
+                    if (all_argmax_out) {
+                        auto * hs = static_cast<hipStream_t>(gpu->native_stream());
+                        kata::hip_kernels::argmax_stage1(hs, static_cast<const float *>(gpu_logits.data()),
+                                                         n_vocab,
+                                                         static_cast<float *>(gpu_argmax_bv.data()),
+                                                         static_cast<uint32_t *>(gpu_argmax_bi.data()));
+                        kata::hip_kernels::argmax_stage2(hs, static_cast<const float *>(gpu_argmax_bv.data()),
+                                                         static_cast<const uint32_t *>(gpu_argmax_bi.data()),
+                                                         128,
+                                                         static_cast<uint32_t *>(gpu_argmax_tok.data()));
+                        gpu_argmax_tok.download(all_argmax_out + off + r, sizeof(uint32_t));
+                    }
+#endif
+                    if (all_logits_out)
+                        gpu_logits.download(all_logits_out + (off + r) * n_vocab,
+                                            n_vocab * sizeof(float));
+                }
+            }
+        }
+
+        if (all_logits_out || all_argmax_out) {
+            gpu->synchronize();
+            return all_logits_out;
+        }
+        // Final-token output keeps the model's original quantized embedding path.
+        // qwen4exp must not re-normalise: hc_mix_batch at the top of the chunk is its
+        // hyper norm, so a second unweighted rms_norm there only rescales the row.
+        const auto tlm0 = ptick();
+        if (is_qwen4exp) {
+            gpu_mm(*gpu, gpu_t_tok_embd, n_vocab, n_embd, static_cast<float *>(gpu_logits.data()),
+                   gpu_tok_embd.data(), d_spr + (last_m - 1) * n_embd, daq);
+            if (!dump_dir.empty()) {
+                dumptmp.resize(n_vocab);
+                gpu->synchronize();
+                gpu_logits.download(dumptmp.data(), n_vocab * sizeof(float));
+                dump("q4logits", dumptmp.data(), n_vocab);
+            }
+        } else {
+            gpu->rms_norm({d_spr + (last_m - 1) * n_embd,
+                           static_cast<const float *>(gpu_out_norm.data()), d_gate, 1, n_embd, eps});
+            gpu->gemv_typed(t_tok_embd, {n_vocab, n_embd, static_cast<float *>(gpu_logits.data()),
+                                         gpu_tok_embd.data(), d_gate});
+        }
+        // Both branches leave the vocabulary row in gpu_logits; the caller
+        // samples from the host logits vector, so copy it back (EXP-0107 §7
+        // read this stale vector and blamed the batched graph).
+        gpu_logits.download(logits.data(), n_vocab * sizeof(float));
+        gpu->synchronize();
+        padd(pt_lm, tlm0);
+        if (prof) {
+            const double tot = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - p_t0).count();
+            const double sum = pt_ple + pt_hc + pt_gdn + pt_attn + pt_moe + pt_shexp + pt_lm;
+            std::fprintf(stderr,
+                         "[q4-prefill-prof] tot=%.2f sum=%.2f | ple=%.2f hc=%.2f gdn=%.2f "
+                         "attn=%.2f moe=%.2f shexp=%.2f lm=%.2f\n",
+                         tot, sum, pt_ple, pt_hc, pt_gdn, pt_attn, pt_moe, pt_shexp, pt_lm);
+            if (cfg.moe_min_weight_value() > 0.0f && gpu_pmoe_active.valid()) {
+                uint32_t active = 0;
+                gpu_pmoe_active.download(&active, sizeof(uint32_t));
+                gpu->synchronize();
+                const unsigned long long total_pairs =
+                    static_cast<unsigned long long>(n) * static_cast<unsigned long long>(n_moe_layer) *
+                    static_cast<unsigned long long>(n_expert_used);
+                std::fprintf(stderr, "[q4-moe-prof] min_w=%.6g active_pairs=%u / %llu (%.2f%%)\n",
+                             cfg.moe_min_weight_value(), active, total_pairs,
+                             total_pairs ? 100.0 * active / total_pairs : 0.0);
+            }
+        }
+        return logits.data();
+    }
+
     const float * prefill(const uint32_t * tokens, size_t n, ModelState & st) {
-        // The chunked loop further down is the LFM2 layout: it splits each
-        // layer into "attention" or "shortconv + in_proj". A Gated DeltaNet
-        // layer is neither and carries no in_proj, so qwen35 and qwen4exp hit a
-        // null dereference on their first recurrent layer. Their graphs (GDN
-        // state, hyper-connections, PLE) are only wired token-at-a-time today.
-        // ponytail: GDN prefill runs at decode speed; chunking the conv/GDN
-        // recurrence is the upgrade once CPU prefill on such a model matters.
-        if (is_qwen4exp || n_gdn > 0) {
+        if (is_qwen4exp) return cfg.prefill_q4_seq ? prefill_q4_seq(tokens, n, st)
+                                                   : prefill_q4_gpu(tokens, n, st);
+        if (n_gdn > 0) {
             if (n == 0) throw std::runtime_error("kata: empty prefill");
             if (st.pos + n > n_ctx) throw std::runtime_error("kata: context full");
             for (size_t i = 0; i < n; ++i) {
-                const float * lg = forward(tokens[i], st);
+                const float * lg = this->forward(tokens[i], st);
                 if (i + 1 == n) std::memcpy(logits.data(), lg, n_vocab * sizeof(float));
             }
             return logits.data();
@@ -2761,7 +3701,8 @@ struct Model::Impl {
                                static_cast<const float *>(gl.ssm_a.data()),
                                static_cast<const float *>(gpu_gdn_z.data()),
                                static_cast<const float *>(gl.ssm_norm.data()),
-                               dstate, dattn, 1, ssm_n_group, ssm_dt_rank, ssm_d_state, eps);
+                               dstate, dattn, 1, ssm_n_group, ssm_dt_rank, ssm_d_state, eps,
+                               false, cfg.gdn_row_tile_value(), cfg.gdn_eg_value());
                 gpu_mm(*gpu, gl.t_ssm_out, n_embd, ssm_d_inner, ddown, gl.ssm_out.data(), dattn, daq);
                 ++gdn_idx;
                 mark(gt_conv, t0);
@@ -2804,7 +3745,9 @@ struct Model::Impl {
                         static_cast<float *>(gpu_moe_gu.data()),
                         static_cast<float *>(gpu_moe_down.data()),
                         gpu_moe_aq_down.data(),
-                        gpu_moe_scratch.data()
+                        gpu_moe_scratch.data(),
+                        cfg.moe_min_weight_value(),
+                        cfg.moe_warp_rows_value()
                     });
                 } else if (placement.resolved.experts != Device::Gpu) {
                     gpu_norm_out.download(norm_out.data(), n_embd * sizeof(float));
@@ -3048,8 +3991,17 @@ struct Model::Impl {
         if (st.pos >= n_ctx) throw std::runtime_error("kata: context full");
         const Backend * gpu = gpu_backend();
         if (!gpu) throw std::runtime_error("kata: GPU forward requested without GPU backend");
+        if (is_qwen4exp && n_qsa_layers > 0 && !gpu_idx_k.valid())
+            ensure_gpu_prefill_buffers(1);
 
+        // Same routing-record contract as the generic forward: one zero-filled
+        // row per MoE layer per step; the GPU router fills it below.
+        if (rec_armed) {
+            rec_moe_index = 0;
+            rec.resize(rec.size() + n_moe_layer * n_expert_used, 0xffffffffu);
+        }
         const size_t pos = st.pos;
+        const bool qsa_active = qsa_active_at(st);
         const size_t hc_dim = (size_t)kata::HC_STREAMS * n_embd;
         const size_t kv_stride = n_head_kv * head_dim;
         const size_t qw = n_head * head_dim;
@@ -3077,7 +4029,22 @@ struct Model::Impl {
         auto * ddown = static_cast<float *>(gpu_ffn_down.data());
         auto * dlogits = static_cast<float *>(gpu_logits.data());
         void * daq = gpu_aq.data();
+        const float * rope_cos = static_cast<const float *>(gpu_rope_tab_cos.data());
+        const float * rope_sin = static_cast<const float *>(gpu_rope_tab_sin.data());
 
+        const bool gprof = prof;
+        double t_ple = 0, t_hc = 0, t_attn = 0, t_gdn = 0, t_moe_gpu = 0, t_moe_cpu = 0, t_shexp = 0, t_lm = 0;
+        auto gtick = [&]() {
+            if (gprof) gpu->synchronize();
+            return gprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        };
+        auto gadd = [&](double & dst, std::chrono::steady_clock::time_point t0) {
+            if (gprof) {
+                gpu->synchronize();
+                dst += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+        };
+        const auto t_tok0 = gtick();
         auto gpu_hc_mix = [&](const DeviceBuffer & w_norm, const DeviceBuffer & w_down, uint32_t t_down,
                               const DeviceBuffer & w_up, uint32_t t_up, float * d_out, bool want_inject) {
             // Grouped per-stream RMSNorm in one launch via w_stride = n_embd.
@@ -3098,19 +4065,19 @@ struct Model::Impl {
             }
         };
 
-        const bool gprof = prof;
-        double t_ple = 0, t_hc = 0, t_attn = 0, t_gdn = 0, t_moe_gpu = 0, t_moe_cpu = 0, t_shexp = 0, t_lm = 0;
-        auto gtick = [&]() {
-            if (gprof) gpu->synchronize();
-            return gprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        // EXP-0107 §7: mirrors the forward_q4 stage names of the CPU graph.
+        const bool q4dbg = !dump_dir.empty() && pos == dump_pos;
+        auto gqdump = [&](const std::string & tag, const DeviceBuffer & buf, size_t n) {
+            if (!q4dbg) return;
+            dumptmp.resize(n);
+            buf.download(dumptmp.data(), n * sizeof(float));
+            gpu->synchronize();
+            dump(tag.c_str(), dumptmp.data(), n);
         };
-        auto gadd = [&](double & dst, std::chrono::steady_clock::time_point t0) {
-            if (gprof) {
-                gpu->synchronize();
-                dst += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            }
-        };
-        const auto t_tok0 = gtick();
+        if (q4dbg) {
+            dump("q4emb", x.data(), n_embd);
+            dump("q4hcx0", hc_x.data(), hc_dim);
+        }
 
         size_t attn_idx = 0;
         size_t gdn_idx = 0;
@@ -3124,10 +4091,28 @@ struct Model::Impl {
             for (size_t li = 0; li < n_ple_layers; ++li) {
                 if ((size_t)ple_layers[li] == il) {
                     const auto tp = gtick();
-                    gpu_hc_x.download(hc_x.data(), hc_dim * sizeof(float));
-                    gpu->synchronize();
-                    ple_step(li, L, pos, token);
-                    gpu_hc_x.upload(hc_x.data(), hc_dim * sizeof(float));
+                    if (ple_tail_ready(li)) {
+                        const size_t embw = ple_head_dim * ple_n_heads;
+                        ple_gather(token);
+                        gpu_ple_emb.upload(ple_emb.data(), embw * sizeof(float));
+                        gpu->gemv_typed(ple_t_key[li], {hc_dim, embw,
+                            static_cast<float *>(gpu_ple_key_out.data()), gpu_ple_key[li].data(),
+                            gpu_ple_emb.data()});
+                        gpu->gemv_typed(ple_t_value[li], {n_embd, embw,
+                            static_cast<float *>(gpu_ple_val_out.data()), gpu_ple_value[li].data(),
+                            gpu_ple_emb.data()});
+                        auto a = ple_tail_args(
+                            li, dhc_x, static_cast<const float *>(gpu_ple_key_out.data()),
+                            static_cast<const float *>(gpu_ple_val_out.data()),
+                            static_cast<float *>(gpu_ple_x1.data()),
+                            static_cast<float *>(gpu_ple_gate1.data()), 1);
+                        gpu->ple_tail_batch(a);
+                    } else {
+                        gpu_hc_x.download(hc_x.data(), hc_dim * sizeof(float));
+                        gpu->synchronize();
+                        ple_step(li, L, pos, token);
+                        gpu_hc_x.upload(hc_x.data(), hc_dim * sizeof(float));
+                    }
                     gadd(t_ple, tp);
                 }
             }
@@ -3138,6 +4123,7 @@ struct Model::Impl {
                            gl.hc_attn_up, gl.t_hc_attn_up, dnorm, true);
                 gadd(t_hc, th);
             }
+            gqdump("q4mixa" + std::to_string(il), gpu_norm_out, n_embd);
 
             const auto tm = gtick();
             if (L.attn) {
@@ -3161,7 +4147,8 @@ struct Model::Impl {
                 gpu->attn_qkv_prep_decode(dqkv, dq, dgate, dk_use,
                                           static_cast<const float *>(gl.q_norm.data()),
                                           static_cast<const float *>(gl.k_norm.data()),
-                                          n_head, n_head_kv, head_dim, rotary_dim, pos, rope_base, eps);
+                                          n_head, n_head_kv, head_dim, rotary_dim, pos, rope_base, eps,
+                                          rope_cos, rope_sin);
 
                 const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
                 if (placement.resolved.kv == Device::Gpu) {
@@ -3177,10 +4164,37 @@ struct Model::Impl {
                     void * dvs = has_scales
                         ? static_cast<uint16_t *>(gpu_v_scales.data()) + attn_idx * n_ctx * (kv_stride / 32)
                         : nullptr;
+                    if (gl.has_idx && qsa_active) {
+                        float * d_idx_k = static_cast<float *>(gpu_idx_k.data());
+                        gpu->qsa_bf16_proj({dnorm, gl.idx_k_proj.data(), d_idx_k, 1, 128, n_embd});
+                        gpu->qsa_append_keys({d_idx_k, static_cast<const float *>(gl.idx_k_norm.data()),
+                                              rope_cos, rope_sin,
+                                              static_cast<float *>(gl.idx_pooled.data()),
+                                              static_cast<float *>(gl.idx_tail.data()),
+                                              1, pos, eps});
+                    }
                     gpu->write_kv({dk_cache, dv_cache, pos, n_ctx, n_head_kv, head_dim,
                                    dk_use, dv_use, nullptr, cfg.gpu_kv_dtype, dks, dvs});
-                    gpu->attn_decode({dq, dk_cache, dv_cache, pos + 1, n_ctx, n_head, n_head_kv,
-                                      head_dim, scale, dattn, nullptr, cfg.gpu_kv_dtype, dks, dvs});
+                    if (gl.has_idx && qsa_active && pos + 1 > 2051) {
+                        float * d_idx_q_raw = static_cast<float *>(gpu_idx_q_raw.data());
+                        float * d_idx_q = static_cast<float *>(gpu_idx_q.data());
+                        float * d_scores = static_cast<float *>(gpu_idx_scores.data());
+                        int32_t * d_ids = static_cast<int32_t *>(gpu_idx_ids.data());
+                        const size_t max_blocks = (pos + 1) / 4;
+                        gpu->qsa_bf16_proj({dnorm, gl.idx_q_proj.data(), d_idx_q_raw, 1, 512, n_embd});
+                        gpu->qsa_norm_rope_q({d_idx_q_raw, static_cast<const float *>(gl.idx_q_norm.data()),
+                                              rope_cos, rope_sin, d_idx_q, 1, pos, eps});
+                        gpu->qsa_block_scores({d_idx_q, static_cast<const float *>(gl.idx_pooled.data()),
+                                               d_scores, 1, pos, max_blocks, max_blocks});
+                        gpu->qsa_select_topk({d_scores, d_ids, 1, pos, max_blocks, 2051});
+                        gpu->qsa_sparse_attn({dq, d_ids, dk_cache, dv_cache, dattn, 1, pos, 2051,
+                                              n_ctx, n_head, n_head_kv, head_dim, scale,
+                                              cfg.gpu_kv_dtype, dks, dvs,
+                                              static_cast<float *>(gpu_qsa_attn_scratch.data())});
+                    } else {
+                        gpu->attn_decode({dq, dk_cache, dv_cache, pos + 1, n_ctx, n_head, n_head_kv,
+                                          head_dim, scale, dattn, nullptr, cfg.gpu_kv_dtype, dks, dvs});
+                    }
                 } else {
                     gpu_q.download(q.data(), qw * sizeof(float));
                     if (gl.wqkv.valid()) {
@@ -3211,7 +4225,9 @@ struct Model::Impl {
                 }
                 gpu->sigmoid_mul(dattn, dgate, qw);
                 gpu_mm(*gpu, gl.to, n_embd, qw, dspr, gl.wo.data(), dattn, daq);
+                gqdump("q4blka" + std::to_string(il), gpu_spr_out, n_embd);
                 gpu->hc_combine(dhc_x, dspr, dhc_lo + hc_rank, n_embd, kata::HC_STREAMS, hc_scale);
+                gqdump("q4hca" + std::to_string(il), gpu_hc_x, hc_dim);
                 ++attn_idx;
                 gadd(t_attn, tm);
             } else {
@@ -3231,7 +4247,9 @@ struct Model::Impl {
                                      d_state, dattn,
                                      ssm_n_group, ssm_dt_rank, ssm_d_state, ssm_d_conv - 1, eps, true);
                 gpu_mm(*gpu, gl.t_ssm_out, n_embd, ssm_d_inner, dspr, gl.ssm_out.data(), dattn, daq);
+                gqdump("q4blka" + std::to_string(il), gpu_spr_out, n_embd);
                 gpu->hc_combine(dhc_x, dspr, dhc_lo + hc_rank, n_embd, kata::HC_STREAMS, hc_scale);
+                gqdump("q4hca" + std::to_string(il), gpu_hc_x, hc_dim);
                 ++gdn_idx;
                 gadd(t_gdn, tm);
             }
@@ -3242,6 +4260,7 @@ struct Model::Impl {
                            gl.hc_ffn_up, gl.t_hc_ffn_up, dnorm, true);
                 gadd(t_hc, th);
             }
+            gqdump("q4mixf" + std::to_string(il), gpu_norm_out, n_embd);
 
             // Routed CPU experts batched into single gate/up and down pool wake-ups
             // with one q8_K quantisation of norm_out (not 3*n separate calls).
@@ -3334,7 +4353,9 @@ struct Model::Impl {
                     static_cast<float *>(gpu_moe_gu.data()),
                     static_cast<float *>(gpu_moe_down.data()),
                     gpu_moe_aq_down.data(),
-                    gpu_moe_scratch.data()
+                    gpu_moe_scratch.data(),
+                    cfg.moe_min_weight_value(),
+                    cfg.moe_warp_rows_value()
                 });
                 gadd(t_moe_gpu, te);
             } else if (placement.resolved.experts != Device::Gpu) {
@@ -3374,6 +4395,11 @@ struct Model::Impl {
                 for (size_t i = 0; i < nu; ++i) { all_idx[i] = sel[i].second; w_all[i] = probs[all_idx[i]]; wsum += w_all[i]; }
                 if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
                 for (size_t i = 0; i < nu; ++i) w_all[i] /= wsum;
+                if (rec_armed && rec_moe_index < n_moe_layer) {
+                    uint32_t * slot = rec.data() + rec.size() - n_moe_layer * nu + rec_moe_index * nu;
+                    for (size_t i = 0; i < nu; ++i) slot[i] = all_idx[i];
+                    ++rec_moe_index;
+                }
                 run_cpu_experts(all_idx, w_all, nu);
                 gpu_ffn_down.upload(ffn_down.data(), n_embd * sizeof(float));
                 gadd(t_moe_cpu, te);
@@ -3436,6 +4462,11 @@ struct Model::Impl {
                         ++n_cpu;
                     }
                 }
+                if (rec_armed && rec_moe_index < n_moe_layer) {
+                    uint32_t * slot = rec.data() + rec.size() - n_moe_layer * nu + rec_moe_index * nu;
+                    for (size_t i = 0; i < nu; ++i) slot[i] = sel[i].second;
+                    ++rec_moe_index;
+                }
                 if (n_gpu > 0) {
                     gpu->quantize_q8_K(dnorm, daq, n_embd);
                     auto * dgu_base = static_cast<float *>(gpu_moe_gu.data());
@@ -3492,7 +4523,9 @@ struct Model::Impl {
                                                 static_cast<const float *>(gpu_shexp_logit.data()), n_embd);
                     }
                 }
+                gqdump("q4blkf" + std::to_string(il), gpu_ffn_down, n_embd);
                 gpu->hc_combine(dhc_x, ddown, dhc_lo + hc_rank, n_embd, kata::HC_STREAMS, hc_scale);
+                gqdump("q4hcf" + std::to_string(il), gpu_hc_x, hc_dim);
                 gadd(t_shexp, ts);
             }
         }
@@ -3502,12 +4535,14 @@ struct Model::Impl {
             gpu_hc_mix(gpu_hc_out_norm, gpu_hc_out_down, gpu_t_hc_out_down,
                        gpu_hc_out_up, gpu_t_hc_out_up, dnorm, false);
             gadd(t_hc, th);
+            gqdump("q4final", gpu_norm_out, n_embd);
         }
         {
             const auto tl = gtick();
             gpu_mm(*gpu, gpu_t_tok_embd, n_vocab, n_embd, dlogits, gpu_tok_embd.data(), dnorm, daq);
             gpu_logits.download(logits.data(), n_vocab * sizeof(float));
             gpu->synchronize();
+            gqdump("q4logits", gpu_logits, n_vocab);
             gadd(t_lm, tl);
         }
         if (gprof) {
@@ -3522,6 +4557,7 @@ struct Model::Impl {
             print_stage_check("q4-gpu-decode", sc);
         }
         st.pos = pos + 1;
+        if (qsa_active) qsa_next_pos = st.pos;
         return logits.data();
     }
 
@@ -3623,7 +4659,7 @@ Model::Impl::Impl(const Config & c) : cfg(c), pool(ThreadPool::default_threads(c
 Model::Model(Config cfg) : cfg_(resolve_config(cfg)), p_(new Impl(cfg_)) {}
 Model::~Model() = default;
 
-void Model::load(const std::string & path, size_t n_ctx) {
+void Model::load(const std::string & path, size_t n_ctx, const std::string & ple_path) {
     Impl & m = *p_;
     m.file.open(path);
     m.n_ctx = n_ctx;
@@ -3757,6 +4793,17 @@ void Model::load(const std::string & path, size_t n_ctx) {
         // (GDN + MoE are orthogonal ? a GDN layer still has an expert MLP).
         L.moe = (f.find(p + "ffn_gate_inp.weight") != nullptr);
         if (L.attn) {
+            if (m.is_qwen4exp && f.find(p + "indexer.q_proj.weight") != nullptr &&
+                m.n_embd == 2048 && m.n_head == 16 && m.n_head_kv == 2 &&
+                m.head_dim == 256 && m.rotary_dim == 64) {
+                L.idx_q_proj = require(f, p + "indexer.q_proj.weight"); L.t_idx_q_proj = type_of(f, p + "indexer.q_proj.weight");
+                L.idx_k_proj = require(f, p + "indexer.k_proj.weight"); L.t_idx_k_proj = type_of(f, p + "indexer.k_proj.weight");
+                L.idx_q_norm = require(f, p + "indexer.q_norm.weight");
+                L.idx_k_norm = require(f, p + "indexer.k_norm.weight");
+                if (L.t_idx_q_proj != 30 || L.t_idx_k_proj != 30)
+                    throw std::runtime_error("kata: qwen4exp indexer projections must be BF16");
+                L.has_idx = true;
+            }
             L.wq = require(f, p + "attn_q.weight"); L.tq = type_of(f, p + "attn_q.weight");
             L.wk = require(f, p + "attn_k.weight"); L.tk = type_of(f, p + "attn_k.weight");
             L.wv = require(f, p + "attn_v.weight"); L.tv = type_of(f, p + "attn_v.weight");
@@ -3833,12 +4880,20 @@ void Model::load(const std::string & path, size_t n_ctx) {
         // per_layer_token_embd gather table are present; the dense n-gram
         // hash + dilated conv math runs on CPU behind this switch.
         const std::string pk = "qwen4exp.ple.";
+        const GgufFile * ple_src = &f;
         const GgufTensor * ple_t = f.find("per_layer_token_embd.weight");
+        if (!ple_t && !ple_path.empty()) {
+            m.ple_file.open(ple_path);
+            ple_src = &m.ple_file;
+            ple_t = m.ple_file.find("per_layer_token_embd.weight");
+        }
         const bool meta = f.has_key(pk + "layers") && f.has_key(pk + "ngram_size") &&
                           f.has_key(pk + "heads_per_ngram") && f.has_key(pk + "layer_multipliers") &&
                           f.has_key(pk + "head_offsets") && f.has_key(pk + "head_vocab_sizes");
+        if (meta && !ple_t)
+            throw std::runtime_error("kata: qwen4exp PLE table missing; pass --ple-gguf <file with per_layer_token_embd.weight>");
         if (ple_t && meta) {
-            m.ple_tok_embd = f.data(*ple_t);
+            m.ple_tok_embd = ple_src->data(*ple_t);
             m.t_ple_tok_embd = ple_t->type;
             m.ple_head_dim = (uint32_t)ple_t->dims[0];
             m.ple_layers = f.get_i64_array(pk + "layers");
@@ -3892,11 +4947,12 @@ void Model::load(const std::string & path, size_t n_ctx) {
         ? (m.n_head_kv * m.head_dim / 32) * sizeof(uint16_t) : 0;
     mem_prof.kv_bytes_per_token = n_attn_layers * 2 * (kv_per_head_dim_bytes + kv_scale_per_tok);
     {
-        const size_t prefill_cap = std::min<size_t>(std::max<size_t>(m.ubatch ? m.ubatch : 512, 1), 512);
+        const size_t prefill_cap = std::min<size_t>(std::max<size_t>(m.ubatch ? m.ubatch : 512, 1), 2048);
         const size_t conv_bytes = m.n_layer * (m.l_cache > 1 ? m.l_cache - 1 : 0) * m.n_embd * sizeof(float);
         const size_t decode_scratch = 16ULL * 1024 * 1024;
+        const size_t ffn_width = std::max(m.n_ff, m.n_ff_exp);
         const size_t prefill_fixed = prefill_cap * (m.n_embd * 8 + m.n_head * m.head_dim * 2 +
-                                                    2 * m.n_head_kv * m.head_dim + 2 * m.n_ff) * sizeof(float);
+                                                    2 * m.n_head_kv * m.head_dim + 2 * ffn_width) * sizeof(float);
         const size_t prefill_moe = (m.n_moe_layer > 0)
             ? prefill_cap * m.n_expert_used * (m.n_ff_exp * 2 + m.n_embd * 2) * sizeof(float)
             : 0;
@@ -3912,6 +4968,20 @@ void Model::load(const std::string & path, size_t n_ctx) {
         mem_prof.scratch_bytes += gdn_layers * (
             (m.ssm_d_conv - 1) * conv_dim * sizeof(float) +
             m.ssm_dt_rank * m.ssm_d_state * m.ssm_d_state * sizeof(float));
+        // QSA persistent pooled keys and shared prefill scratch live on the GPU
+        // but were absent from this profile; include them so auto placement at
+        // 128K/512K cannot admit a plan that alloc later rejects.
+        size_t n_qsa = 0;
+        for (const Layer & L : m.layers) {
+            if (L.attn && L.has_idx) ++n_qsa;
+        }
+        if (n_qsa > 0) {
+            const size_t prefill_cap = std::min<size_t>(std::max<size_t>(m.ubatch ? m.ubatch : 512, 1), 2048);
+            const size_t max_blocks = (m.n_ctx + 3) / 4 + 2;
+            mem_prof.scratch_bytes += n_qsa * (max_blocks * 128 + 4 * 128) * sizeof(float);
+            mem_prof.scratch_bytes += prefill_cap * (128 + 512 + 512 + max_blocks + 2051 + m.n_embd) * sizeof(float);
+            mem_prof.scratch_bytes += m.n_head * 128 * (m.head_dim + 2) * sizeof(float);
+        }
     }
     // Mixed Qwen4 quants make expert slabs layer-dependent. Sum gate+up+down
     // exactly once per (layer, expert), rather than averaging over all tensors.
@@ -3979,6 +5049,7 @@ void Model::reset() {
     if (m.gpu_conv_state.valid()) m.gpu_conv_state.zero();
     if (m.gpu_gdn_conv_hist.valid()) m.gpu_gdn_conv_hist.zero();
     if (m.gpu_gdn_state.valid()) m.gpu_gdn_state.zero();
+    if (m.gpu_ple_hist.valid()) m.gpu_ple_hist.zero();
     if (m.is_qwen4exp) {
         // CPU GDN conv history, SSM state and the PLE n-gram window all reset
         // together; the PLE ring re-initialises to EOS-filled like alloc().

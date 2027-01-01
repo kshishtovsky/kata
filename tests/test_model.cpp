@@ -264,7 +264,9 @@ TEST(Model, TruncateThenReplayReproducesTheSameLogits) {
     }
     // Same sequence, but the last token is rolled back and replayed. This is
     // exactly what a rejected speculative candidate does, and the shortconv
-    // history is the only state that makes it non-trivial.
+    // history is the only state that makes it non-trivial. Architectures whose
+    // recurrence (GDN/attention state) is not rewindable refuse the call by
+    // design, so those skip explicitly instead of counting as coverage.
     std::vector<float> replayed;
     {
         shared_model().reset();
@@ -272,7 +274,11 @@ TEST(Model, TruncateThenReplayReproducesTheSameLogits) {
         m.prefill(toks.data(), toks.size(), st);
         const size_t mark = st.pos;
         (void)m.forward(9, st);
-        m.truncate(st, mark);
+        try {
+            m.truncate(st, mark);
+        } catch (const std::runtime_error & e) {
+            GTEST_SKIP() << "model refuses rewind: " << e.what();
+        }
         const float * lg = m.forward(9, st);
         replayed.assign(lg, lg + m.n_vocab());
     }
@@ -354,3 +360,64 @@ TEST(Model, RoutingRecordHasOneSlotPerMoEExpertSelection) {
     m.forward(5, st);
     EXPECT_TRUE(m.routing_record_take().empty());
 }
+
+// Permanent regression for the qwen4exp PLE batch gather: n-gram hash, rolling
+// window, EOS cut, chunk boundaries and reset must match the per-token path
+// bitwise on the full logits vector. Gated on the real Qwen4 model + PLE
+// sidecar because the small synthetic qwen4exp model exercises the CPU path.
+TEST(Model, Qwen4PleGatherBatchMatchesSeqWithEosAndReset) {
+    const char * qm = std::getenv("KATA_TEST_Q4_MODEL");
+    const char * qp = std::getenv("KATA_TEST_Q4_PLE");
+    if (!qm || !qp) GTEST_SKIP() << "set KATA_TEST_Q4_MODEL and KATA_TEST_Q4_PLE";
+    kata::Config c;
+    c.placement.fixed = kata::Device::Gpu;
+    c.placement.kv = kata::Device::Gpu;
+    c.placement.experts = kata::Device::Gpu;
+    c.placement.experts_on_gpu = 0;
+    c.placement.router = kata::Device::Gpu;
+    c.gpu_kv_dtype = kata::KvDtype::Fp16;
+    c.ubatch = 64;
+    auto run_arm = [&](bool seq) {
+        c.ple_seq = seq;
+        kata::Model m(c);
+        m.load(qm, 1024, qp);
+        std::vector<uint32_t> p128(128), p512(512), peos(128);
+        for (size_t i = 0; i < 512; ++i) p512[i] = static_cast<uint32_t>(100 + i);
+        for (size_t i = 0; i < 128; ++i) {
+            p128[i] = static_cast<uint32_t>(100 + i);
+            peos[i] = static_cast<uint32_t>(100 + i);
+        }
+        peos[37] = 248044;
+        peos[80] = 248044;
+        auto grab = [&](const std::vector<uint32_t> & p) {
+            kata::ModelState st;
+            const float * l = m.prefill(p.data(), p.size(), st);
+            return std::vector<float>(l, l + m.n_vocab());
+        };
+        std::vector<std::vector<float>> out;
+        out.push_back(grab(p128));
+        m.reset();
+        out.push_back(grab(p512));
+        m.reset();
+        out.push_back(grab(peos));
+        m.reset();
+        out.push_back(grab(p128));
+        return out;
+    };
+    const auto seq = run_arm(true);
+    const auto batch = run_arm(false);
+    ASSERT_EQ(seq.size(), batch.size());
+    for (size_t k = 0; k < seq.size(); ++k) {
+        ASSERT_EQ(seq[k].size(), batch[k].size());
+        size_t bad = 0;
+        for (size_t i = 0; i < seq[k].size(); ++i)
+            if (seq[k][i] != batch[k][i]) ++bad;
+        EXPECT_EQ(bad, 0u) << "case " << k;
+    }
+    ASSERT_EQ(batch[0].size(), batch[3].size());
+    size_t reset_bad = 0;
+    for (size_t i = 0; i < batch[0].size(); ++i)
+        if (batch[0][i] != batch[3][i]) ++reset_bad;
+    EXPECT_EQ(reset_bad, 0u) << "reset did not reproduce the first prompt";
+}
+

@@ -1,5 +1,7 @@
 #include "kata/config.h"
 
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 namespace kata {
@@ -30,6 +32,8 @@ Config resolve_config(const Config & explicit_cfg) {
     if (std::getenv("KATA_PROF")) c.profile = true;
     if (std::getenv("KATA_ROUTER")) c.router_log = true;
     if (std::getenv("KATA_GPU_AUTO")) c.placement.auto_place = true;
+    if (std::getenv("KATA_PREFILL_Q4_SEQ")) c.prefill_q4_seq = true;
+    if (std::getenv("KATA_PLE_SEQ")) c.ple_seq = true;
     if (c.placement.vram_budget_bytes == 0) {
         const size_t mb = env_size("KATA_VRAM_MB", 0);
         if (mb > 0) c.placement.vram_budget_bytes = mb * 1024ULL * 1024ULL;
@@ -41,6 +45,63 @@ Config resolve_config(const Config & explicit_cfg) {
         if (n_exp > 0) {
             c.placement.experts = Device::Gpu;
             c.placement.experts_on_gpu = n_exp;
+        }
+    }
+    if (!c.gdn_row_tile.has_value()) {
+        if (const char * e = std::getenv("KATA_GDN_TILE")) {
+            const unsigned long v = std::strtoul(e, nullptr, 10);
+            if (v == 8 || v == 32) c.gdn_row_tile = static_cast<size_t>(v);
+        }
+    } else if (*c.gdn_row_tile != 8 && *c.gdn_row_tile != 32) {
+        c.gdn_row_tile = 32;
+    }
+    if (!c.moe_min_weight.has_value()) {
+        if (const char * e = std::getenv("KATA_MOE_MIN_W")) {
+            const float w = std::strtof(e, nullptr);
+            if (std::isfinite(w) && w > 0.0f) c.moe_min_weight = w;
+        }
+    } else {
+        const float w = *c.moe_min_weight;
+        if (!std::isfinite(w) || w < 0.0f) c.moe_min_weight = 0.0f;
+    }
+    if (!c.moe_skip_empty_wmma.has_value()) {
+        if (const char * e = std::getenv("KATA_MOE_SKIP_EMPTY")) {
+            c.moe_skip_empty_wmma = std::string(e) != "0";
+        }
+    }
+    if (!c.qsa_scores_legacy.has_value()) {
+        if (const char * e = std::getenv("KATA_QSA_SCORES_LEGACY")) {
+            c.qsa_scores_legacy = std::string(e) != "0";
+        }
+    }
+    if (!c.qsa_pre_round.has_value()) {
+        if (const char * e = std::getenv("KATA_QSA_PREROUND")) {
+            c.qsa_pre_round = std::string(e) != "0";
+        }
+    }
+    if (!c.qsa_sparse_legacy.has_value()) {
+        if (const char * e = std::getenv("KATA_QSA_SPARSE_LEGACY")) {
+            c.qsa_sparse_legacy = std::string(e) != "0";
+        }
+    }
+    if (!c.qsa_sparse_fp16.has_value()) {
+        if (const char * e = std::getenv("KATA_QSA_SPARSE_FP16")) {
+            c.qsa_sparse_fp16 = std::string(e) != "0";
+        }
+    }
+    if (!c.moe_pair_dequant.has_value()) {
+        if (const char * e = std::getenv("KATA_MOE_PAIR_DEQUANT")) {
+            c.moe_pair_dequant = std::string(e) != "0";
+        }
+    }
+    if (!c.gdn_eg.has_value()) {
+        if (const char * e = std::getenv("KATA_GDN_EG")) {
+            c.gdn_eg = std::string(e) != "0";
+        }
+    }
+    if (!c.moe_warp_rows.has_value()) {
+        if (const char * e = std::getenv("KATA_MOE_WARP_ROWS")) {
+            c.moe_warp_rows = std::string(e) != "0";
         }
     }
     if (c.spec_topk == 0) {
@@ -66,6 +127,24 @@ std::string describe(const Config & c) {
         s += " vram_mb=" + std::to_string(c.placement.vram_budget_bytes / (1024ULL * 1024ULL));
     }
     if (c.spec_topk != 1) s += " spec_topk=" + std::to_string(c.spec_topk);
+    if (c.ple_seq) s += " ple=seq";
+    if (!c.moe_skip_empty_wmma_value()) s += " moe_skip_empty=off";
+    if (c.qsa_scores_legacy_value()) s += " qsa_scores=legacy";
+    if (!c.gdn_eg_value()) s += " gdn_eg=off";
+    if (!c.moe_warp_rows_value()) s += " moe_warp_rows=off";
+    if (!c.qsa_pre_round_value()) s += " qsa_preround=off";
+    if (c.qsa_sparse_legacy_value()) s += " qsa_sparse=legacy";
+    if (c.qsa_sparse_fp16_value()) s += " qsa_sparse=fp16";
+    if (!c.moe_pair_dequant_value()) s += " moe_pair_dequant=off";
+    if (c.gdn_row_tile_value() != 32) {
+        s += " gdn_tile=" + std::to_string(c.gdn_row_tile_value());
+    }
+    if (c.moe_min_weight_value() > 0.0f) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.6g", c.moe_min_weight_value());
+        s += " moe_min_w=" + std::string(buf);
+    }
+    if (c.prefill_q4_seq) s += " prefill_q4=seq";
     if (!c.dump_dir.empty()) s += " dump=" + c.dump_dir + "@" + std::to_string(c.dump_pos);
     return s;
 }

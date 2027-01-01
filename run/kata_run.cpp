@@ -21,7 +21,7 @@ int main(int argc, char ** argv) try {
         std::fprintf(stderr, "usage: kata_run <model.gguf> <tok,tok,...> [--n-ctx N] [--dump F]\n"
                              "       kata_run <model.gguf> --tokens-file F [--n-ctx N]\n"
                              "       kata_run <model.gguf> --serve [--host 127.0.0.1] [--port 8080] [--n-ctx N]\n"
-                             "       kata_run <model.gguf> --prompt \"text\" [--gen N] [--n-ctx N]\n"
+                             "       kata_run <model.gguf> --prompt \"text\" [--gen N] [--n-ctx N] [--ple-gguf F]\n"
                              "execution: --threads N --ubatch N --kv-int8 POS --spin US\n"
                              "           --profile --router-log\n"
                              "placement: --gpu-auto --vram-mb N --gpu-fixed --gpu-kv\n"
@@ -51,6 +51,7 @@ int main(int argc, char ** argv) try {
     std::string serve_host = "127.0.0.1";
     uint16_t serve_port = 8080;
     std::string model_name;
+    std::string ple_path;
     std::string prompt_text;
     bool has_prompt_text = false;
 
@@ -117,6 +118,7 @@ int main(int argc, char ** argv) try {
         else if (!std::strcmp(argv[i], "--port")) serve_port = static_cast<uint16_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (!std::strcmp(argv[i], "--model-name")) model_name = argv[++i];
         else if (!std::strcmp(argv[i], "--prompt")) { prompt_text = argv[++i]; has_prompt_text = true; }
+        else if (!std::strcmp(argv[i], "--ple-gguf")) ple_path = argv[++i];
         else if (!std::strcmp(argv[i], "--save-heatmap")) save_heatmap = argv[++i];
         else if (!std::strcmp(argv[i], "--heatmap")) {
             FILE * f = std::fopen(argv[++i], "rb");
@@ -165,7 +167,7 @@ int main(int argc, char ** argv) try {
     }
 
     kata::Model m(xcfg);
-    m.load(model, n_ctx);
+    m.load(model, n_ctx, ple_path);
     std::fprintf(stderr, "config: %s\n", kata::describe(kata::resolve_config(xcfg)).c_str());
     std::fprintf(stderr, "placement: %s\n", m.placement_summary().c_str());
     std::fprintf(stderr, "loaded: n_vocab=%zu n_embd=%zu n_layer=%zu\n", m.n_vocab(), m.n_embd(), m.n_layer());

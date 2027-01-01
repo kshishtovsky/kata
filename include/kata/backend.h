@@ -62,6 +62,27 @@ struct GemvF32Args {
     const float * x;
 };
 
+// qwen4exp per-layer embedding tail for m tokens: match key/val against the
+// HC streams (key and val come from cached GPU GEMM/GEMV outputs), dilated
+// causal conv over the per-layer history, and add into hc_x in place.
+struct PleTailArgs {
+    float * hc_x;                 // [m][n_streams * n_embd], updated in place
+    const float * key;            // [m][n_streams * n_embd]
+    const float * val;            // [m][n_embd]
+    float * xout;                 // [m][n_streams * n_embd] scratch
+    float * gate;                 // [m][n_streams] scratch
+    float * hist;                 // [3 * ngram][n_streams * n_embd], updated in place
+    const float * norm_key;       // [n_streams * n_embd]
+    const float * norm_query;     // [n_streams * n_embd]
+    const float * norm_conv;      // [n_streams * n_embd]
+    const uint16_t * conv1d_bf16; // [n_streams * n_embd][4]
+    size_t m;
+    size_t n_embd;
+    size_t n_streams;
+    size_t ngram;
+    float eps;
+};
+
 // Weighted sum of `count` expert output vectors (EXP-0087):
 // `dst[c] = (add_to_dst ? dst[c] : 0) + sum_i weights[i] * src_ptrs[i][c]`.
 struct MoeWeightedSumArgs {
@@ -131,6 +152,109 @@ struct AttnPrefillArgs {
     const void * v_scales = nullptr;
 };
 
+// ---- Qwen4 QSA (full-attention indexer + sparse attention, block 4, top-k 2048) ----
+// Geometry is fixed to the shipped model: idx_n_head 4, idx_dim 128, idx_block 4,
+// idx_top_k 2048 (selection width min(n_kv, 2051)), rope partial NeoX 64 dims, base 1e7.
+// Indexer projections are BF16 weights with BF16-rounded activations: Strata's
+// project_bf16 / bf16_gemv order (lane-strided FMA + warp reduction), not the
+// f32-activation dense GEMM path.
+struct QsaBf16ProjArgs {
+    const float * x;   // [m][cols] f32, rounded to BF16 inside
+    const void * w;    // [rows][cols] BF16 bits
+    float * out;       // [m][rows]
+    size_t m;
+    size_t rows;
+    size_t cols;
+    bool x_pre_rounded = false;  // x was already passed through qsa_bf16_round
+};
+
+struct QsaBf16RoundArgs {
+    const float * x;
+    float * out;
+    size_t n;
+};
+
+struct QsaNormRopeArgs {
+    const float * raw_q;   // [m][4][128] projection output
+    const float * w_norm;  // [128] indexer q_norm
+    const float * cos_tab; // [n_ctx][32] f32, float64-built table
+    const float * sin_tab;
+    float * q_idx;         // [m][4][128] normed + rotated
+    size_t m;
+    size_t pos0;
+    float eps;
+};
+
+// Append raw indexer keys for a token range starting at old_n_kv. Completes
+// every block of 4 cells: pooled[b] = rope(rms_norm(mean(raw[4b..4b+3]), w), 4b).
+// tail is [4][128] keyed by position mod 4 for the currently incomplete block.
+struct QsaAppendKeysArgs {
+    const float * raw_k;    // [m][128]
+    const float * w_k_norm; // [128]
+    const float * cos_tab;  // [n_ctx][32] f32, float64-built table
+    const float * sin_tab;
+    float * pooled;         // [max_blocks][128]
+    float * tail;           // [4][128]
+    size_t m;
+    size_t old_n_kv;
+    float eps;
+};
+
+struct QsaScoreArgs {
+    const float * q_idx;    // [nq][4][128]
+    const float * pooled;   // [max_blocks][128]
+    float * scores;         // [nq][score_stride]
+    size_t nq;
+    size_t pos0;
+    size_t score_stride;
+    size_t max_blocks;
+    bool legacy = false;
+};
+
+struct QsaSelectArgs {
+    const float * scores;   // [nq][score_stride]
+    int32_t * ids;          // [nq][ids_stride] ascending selected cells
+    size_t nq;
+    size_t pos0;
+    size_t score_stride;
+    size_t ids_stride;      // >= 2051
+};
+
+struct RopePartialNeoxTableArgs {
+    const float * cos_tab;  // [n_ctx][rotary_dim/2]
+    const float * sin_tab;
+    float * x;              // [m][n_heads][head_dim], rotated in place
+    size_t m;
+    size_t n_heads;
+    size_t head_dim;
+    size_t rotary_dim;
+    size_t pos0;
+};
+
+struct QsaAttnArgs {
+    const float * q;        // [nq][n_head][head_dim], normed + rotated
+    const int32_t * ids;    // [nq][ids_stride]
+    const void * k_cache;   // head-major [n_kv_heads][n_ctx][head_dim]
+    const void * v_cache;
+    float * out;            // [nq][n_head][head_dim], before sigmoid gate
+    size_t nq;
+    size_t pos0;
+    size_t ids_stride;
+    size_t n_ctx;
+    size_t n_head;
+    size_t n_kv_heads;
+    size_t head_dim;
+    float scale;
+    KvDtype kv_dtype = KvDtype::Fp16;
+    const void * k_scales = nullptr;
+    const void * v_scales = nullptr;
+    // nq == 1 decode may use this [n_head * 128 * (head_dim + 2)] f32 scratch
+    // for split-K attention; prefill (nq > 1) leaves it null.
+    float * split_scratch = nullptr;
+    bool legacy_prefill = false;
+    bool fp16_qk = false;
+};
+
 // Batched shortconv over `m` tokens, updating `hist` [d_conv * nc] in place.
 struct ShortconvPrefillArgs {
     const float * bcx;   // [m * 3 * nc]
@@ -169,6 +293,8 @@ struct MoeGpuLayerArgs {
     float * d_down;
     void * d_aq_down;
     void * d_scratch;   // at least 2048 bytes of device scratch
+    float min_weight = 0.0f;
+    bool warp_rows = false;
 };
 
 struct MoePrefillRouteArgs {
@@ -184,6 +310,11 @@ struct MoePrefillRouteArgs {
     uint32_t * d_offsets;       // [n_expert]
     uint32_t * d_counts;        // [n_expert]
     uint32_t * d_head;          // [n_expert]
+    // qwen4exp normalises the router with a softmax across all experts before
+    // top-k; sigmoid_gate=false alone would push raw logits through the weights.
+    bool softmax_gate = false;
+    float min_weight = 0.0f;
+    uint32_t * d_active_pairs = nullptr;
 };
 
 // Batched MoE prefill GEMM across all experts in 1 kernel launch.
@@ -201,6 +332,7 @@ struct MoePrefillGemmArgs {
     bool x_is_f32 = false;
     bool x_is_f16 = false;
     const uint32_t * d_tok = nullptr;
+    bool skip_empty_tokens = false;
 };
 
 struct MoePrefillGateUpArgs {
@@ -218,6 +350,8 @@ struct MoePrefillGateUpArgs {
     const uint32_t * d_counts;
     bool x_is_f16 = false;
     bool out_is_f16 = false;
+    bool skip_empty_tokens = false;
+    bool pair_dequant = false;
 };
 
 // Pointer-array batched GEMV (EXP-0087): `count` matrices sharing `rows` x `cols`
@@ -318,8 +452,20 @@ public:
                                 size_t m, size_t qw, size_t kw) const {}
     virtual void split_q_gate_rows(const float * qg, float * q, float * gate,
                                    size_t m, size_t n_heads, size_t head_dim) const {}
+    virtual void split_qgatekv_rows(const float * qgkv, float * q, float * gate,
+                                    float * k, float * v, size_t m, size_t n_heads,
+                                    size_t n_kv_heads, size_t head_dim) const {}
     virtual void rms_norm_heads(const float * x, const float * w, float * out,
                                 size_t n_vecs, size_t head_dim, float eps) const {}
+    // Grouped per-stream RMSNorm over `rows = m * n_streams` rows: gamma row is
+    // row % n_streams, which rms_norm(w_stride) cannot express for m > 1.
+    virtual void hc_rms_norm_batch(const float * x, const float * w, float * out, size_t rows,
+                                   size_t cols, size_t n_streams, float eps) const {}
+    // Copy [m][cols] out of rows wider than cols (src stride in floats). The Qwen4
+    // merged projection keeps [qkv(conv_dim) | z] in one buffer while the conv and
+    // delta kernels walk dense [m][conv_dim] rows.
+    virtual void gather_rows(const float * src, float * dst, size_t m, size_t cols,
+                             size_t src_stride) const {}
     virtual void rope_partial_neox(float * x, size_t m, size_t n_heads, size_t head_dim,
                                    size_t rotary_dim, size_t pos0, float theta_base,
                                    const size_t * d_pos = nullptr) const {}
@@ -330,8 +476,17 @@ public:
                            const float * dt_bias, const float * ssm_a, const float * z,
                            const float * ssm_norm, float * state, float * out,
                            size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim,
-                           float eps, bool sigmoid_z = false) const {}
+                           float eps, bool sigmoid_z = false, size_t tile_rows = 8,
+                           bool reuse_eg = true) const {}
     virtual void hc_silu_scale(float * lo, size_t n_lo, float scale) const {}
+    // Prefill HC down epilogue: silu(src*scale) for the first n_silu columns of
+    // each [m][n_down] row into packed [m][n_silu], inject columns packed after.
+    virtual void hc_pack_silu_inject(const float * src, float * dst, size_t m,
+                                     size_t n_down, size_t n_silu, float scale) const {}
+    // dst[t, :] += sigmoid(d_logit[t]) * src[t, :]
+    virtual void shexp_add_sigmoid_rows(float * dst, const float * src, const float * d_logit,
+                                        size_t m, size_t cols) const {}
+    virtual void ple_tail_batch(const PleTailArgs &) const {}
     virtual void hc_gate_mix(const float * xn, const float * gate, float * out,
                              size_t n_embd, size_t n_streams, float scale) const {}
     virtual void hc_combine(float * hc_x, const float * block_out, const float * inject,
@@ -363,13 +518,35 @@ public:
     virtual void shexp_down_add_q8_0(size_t rows, size_t cols, float * dst,
                                      const void * w_q8_0, const float * x,
                                      const float * d_logit) const {}
+    // Qwen4 prefill forms. GPU-only and non-pure like the decode epilogues:
+    // parity tests in tests/test_hip_kernels.cpp catch a backend that silently does nothing.
+    virtual void hc_combine_batch(const float * block_out, const float * inject,
+                                  float * hc_x_inout, size_t m, size_t n_embd,
+                                  size_t n_streams, float scale) const {}
+    virtual void hc_gate_mix_batch(const float * xn, const float * gate, float * out,
+                                   size_t m, size_t n_embd, size_t n_streams,
+                                   float scale) const {}
+    // Down output is [m][n_silu] followed by packed [m][n_down-n_silu] inject rows.
+    virtual void hc_down_silu_q8_0_batch(const void * w_q8_0, const float * x, float * out,
+                                         size_t m, size_t n_down, size_t n_silu, size_t cols,
+                                         float scale) const {}
+    virtual void hc_up_gate_mix_q8_0_batch(const void * w_q8_0, const float * lo,
+                                           const float * xn, float * out, size_t m,
+                                           size_t n_embd, size_t n_streams, size_t cols,
+                                           size_t lo_stride, float scale) const {}
+    // Separate dst lets prefill avoid the queued-gate/dgate race in EXP-0106 §4.
+    virtual void shexp_down_add_q8_0_batch(const void * w_q8_0, const float * x,
+                                           const float * d_logit, float * dst, size_t m,
+                                           size_t rows, size_t cols) const {}
     // Decode QKV prep in one launch: split q/gate + per-head RMSNorm (q, k) +
     // partial NeoX RoPE (was 5 launches per attention layer).
     virtual void attn_qkv_prep_decode(const float * dqkv, float * dq, float * dgate,
                                       float * dk_inout, const float * q_norm,
                                       const float * k_norm, size_t n_head, size_t n_head_kv,
                                       size_t head_dim, size_t rotary_dim, size_t pos,
-                                      float theta_base, float eps) const {}
+                                      float theta_base, float eps,
+                                      const float * cos_tab = nullptr,
+                                      const float * sin_tab = nullptr) const {}
     virtual void silu_mul_strided(const float * gu, float * out, size_t m, size_t n_ff) const {}
     virtual void vec_add(const VecAddArgs &) const = 0;
     virtual void quantize_q8_K(const float * src, void * dst_q8_K, size_t cols) const = 0;
@@ -396,6 +573,9 @@ public:
     virtual void gemm_gpu_q4_K_f32(const GemmArgs &) const {}
     virtual void gemm_gpu_q6_K_f32(const GemmArgs &) const {}
     virtual void gemv_typed(uint32_t ggml_type, const GemvArgs &) const {}
+    // Batched pointer-array GEMV for the dequant-fallback IQ types (Q8_K activations).
+    // Returns false when the backend cannot run that weight type.
+    virtual bool gemv_typed_q8_K_ptrs(uint32_t ggml_type, const GemvPtrsArgs &) const { (void)ggml_type; return false; }
     virtual void gemm_typed_f32(uint32_t ggml_type, const GemmArgs &) const {}
     virtual void dequant_to_f32(uint32_t ggml_type, const void * src, float * dst, size_t n) const {}
     virtual void gemm_f32(const GemmArgs &) const = 0;
@@ -408,10 +588,18 @@ public:
     virtual void rope_batch(const RopeBatchArgs &) const = 0;
     virtual void write_kv_batch(const WriteKvBatchArgs &) const = 0;
     virtual void attn_prefill(const AttnPrefillArgs &) const = 0;
+    virtual void qsa_bf16_proj(const QsaBf16ProjArgs &) const {}
+    virtual void qsa_bf16_round(const QsaBf16RoundArgs &) const {}
+    virtual void rope_partial_neox_table(const RopePartialNeoxTableArgs &) const {}
+    virtual void qsa_norm_rope_q(const QsaNormRopeArgs &) const {}
+    virtual void qsa_append_keys(const QsaAppendKeysArgs &) const {}
+    virtual void qsa_block_scores(const QsaScoreArgs &) const {}
+    virtual void qsa_select_topk(const QsaSelectArgs &) const {}
+    virtual void qsa_sparse_attn(const QsaAttnArgs &) const {}
     virtual void shortconv_prefill(const ShortconvPrefillArgs &) const = 0;
     virtual void gemv_f32(const GemvF32Args &) const = 0;
     virtual void moe_weighted_sum(const MoeWeightedSumArgs &) const = 0;
-    [[nodiscard]] virtual bool supports_device_moe() const { return false; }
+    [[nodiscard]]     virtual bool supports_device_moe() const { return false; }
     virtual void moe_gpu_layer(const MoeGpuLayerArgs &) const = 0;
     virtual void moe_prefill_route(const MoePrefillRouteArgs &) const {}
     virtual void moe_prefill_gemm(const MoePrefillGemmArgs &) const {}

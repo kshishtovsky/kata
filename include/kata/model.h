@@ -25,7 +25,9 @@ public:
     Model(const Model &) = delete;
     Model & operator=(const Model &) = delete;
 
-    void load(const std::string & path, size_t n_ctx);
+    // ple_path optionally names a separate GGUF holding per_layer_token_embd
+    // (models split across files where the PLE table lives in another shard).
+    void load(const std::string & path, size_t n_ctx, const std::string & ple_path = {});
     void reset();
     std::vector<float> save_conv_state() const;
     void restore_conv_state(const std::vector<float> & snap);

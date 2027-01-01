@@ -100,4 +100,151 @@ TEST(Config, SpecTopkDefaultsToOneAndHonoursEnvironment) {
     EXPECT_TRUE(kata::describe(none).find("spec_topk") == std::string::npos);
 }
 
+TEST(Config, MoeMinWeightDefaultsOffAndHonoursEnvironment) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(none.moe_min_weight.has_value());
+    EXPECT_EQ(none.moe_min_weight_value(), 0.0f);
+    EXPECT_EQ(kata::describe(none).find("moe_min_w"), std::string::npos);
+    EnvGuard g("KATA_MOE_MIN_W", "0.1");
+    const kata::Config c = kata::resolve_config(kata::Config());
+    ASSERT_TRUE(c.moe_min_weight.has_value());
+    EXPECT_FLOAT_EQ(*c.moe_min_weight, 0.1f);
+    EXPECT_NE(kata::describe(c).find("moe_min_w=0.1"), std::string::npos);
+    kata::Config explicit_c;
+    explicit_c.moe_min_weight = 0.02f;
+    EXPECT_FLOAT_EQ(kata::resolve_config(explicit_c).moe_min_weight_value(), 0.02f);
+    // explicit 0 must beat a stale environment value (ADR 0002 precedence)
+    kata::Config explicit_off;
+    explicit_off.moe_min_weight = 0.0f;
+    const kata::Config off = kata::resolve_config(explicit_off);
+    ASSERT_TRUE(off.moe_min_weight.has_value());
+    EXPECT_FLOAT_EQ(*off.moe_min_weight, 0.0f);
+    EnvGuard bad("KATA_MOE_MIN_W", "nan");
+    EXPECT_EQ(kata::resolve_config(kata::Config()).moe_min_weight_value(), 0.0f);
+}
+
+// GDN 8-row/32-row tiles are a same-binary A/B (EXP-0109 addendum):
+// KATA_GDN_TILE=8 is the baseline arm, 32 is the confirmed default.
+TEST(Config, GdnRowTileDefaultsTo32AndExplicitBeatsEnv) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_EQ(none.gdn_row_tile_value(), 32u);
+    EXPECT_EQ(kata::describe(none).find("gdn_tile"), std::string::npos);
+    EnvGuard g("KATA_GDN_TILE", "8");
+    const kata::Config env = kata::resolve_config(kata::Config());
+    EXPECT_EQ(env.gdn_row_tile_value(), 8u);
+    EXPECT_NE(kata::describe(env).find("gdn_tile=8"), std::string::npos);
+    kata::Config explicit_c;
+    explicit_c.gdn_row_tile = 32;
+    EXPECT_EQ(kata::resolve_config(explicit_c).gdn_row_tile_value(), 32u);
+    kata::Config bad;
+    bad.gdn_row_tile = 16;
+    EXPECT_EQ(kata::resolve_config(bad).gdn_row_tile_value(), 32u);
+}
+
+
+TEST(Config, MoeSkipEmptyWmmaDefaultsOnAndEnvCanDisable) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_TRUE(none.moe_skip_empty_wmma_value());
+    EXPECT_EQ(kata::describe(none).find("moe_skip_empty"), std::string::npos);
+    EnvGuard g("KATA_MOE_SKIP_EMPTY", "0");
+    const kata::Config off = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(off.moe_skip_empty_wmma_value());
+    EXPECT_NE(kata::describe(off).find("moe_skip_empty=off"), std::string::npos);
+    kata::Config explicit_on;
+    explicit_on.moe_skip_empty_wmma = true;
+    EXPECT_TRUE(kata::resolve_config(explicit_on).moe_skip_empty_wmma_value());
+}
+
+TEST(Config, MoeWarpRowsDefaultsOnAndEnvCanDisable) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_TRUE(none.moe_warp_rows_value());
+    EXPECT_EQ(kata::describe(none).find("moe_warp_rows"), std::string::npos);
+    EnvGuard g("KATA_MOE_WARP_ROWS", "0");
+    const kata::Config off = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(off.moe_warp_rows_value());
+    EXPECT_NE(kata::describe(off).find("moe_warp_rows=off"), std::string::npos);
+}
+
+TEST(Config, GdnEgReuseDefaultsOnAndEnvCanDisable) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_TRUE(none.gdn_eg_value());
+    EXPECT_EQ(kata::describe(none).find("gdn_eg"), std::string::npos);
+    EnvGuard g("KATA_GDN_EG", "0");
+    const kata::Config off = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(off.gdn_eg_value());
+    EXPECT_NE(kata::describe(off).find("gdn_eg=off"), std::string::npos);
+}
+
+TEST(Config, MoePairDequantDefaultsOnAndEnvCanDisable) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_TRUE(none.moe_pair_dequant_value());
+    EXPECT_EQ(kata::describe(none).find("moe_pair_dequant"), std::string::npos);
+    EnvGuard g("KATA_MOE_PAIR_DEQUANT", "0");
+    const kata::Config off = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(off.moe_pair_dequant_value());
+    EXPECT_NE(kata::describe(off).find("moe_pair_dequant=off"), std::string::npos);
+}
+
+TEST(Config, QsaSparseLegacyIsOptInAndDescribed) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(none.qsa_sparse_legacy_value());
+    EXPECT_EQ(kata::describe(none).find("qsa_sparse"), std::string::npos);
+    EnvGuard g("KATA_QSA_SPARSE_LEGACY", "1");
+    const kata::Config leg = kata::resolve_config(kata::Config());
+    EXPECT_TRUE(leg.qsa_sparse_legacy_value());
+    EXPECT_NE(kata::describe(leg).find("qsa_sparse=legacy"), std::string::npos);
+}
+
+TEST(Config, QsaSparseFp16IsOptInAndDescribed) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(none.qsa_sparse_fp16_value());
+    EXPECT_EQ(kata::describe(none).find("qsa_sparse=fp16"), std::string::npos);
+    EnvGuard g("KATA_QSA_SPARSE_FP16", "1");
+    const kata::Config fp16 = kata::resolve_config(kata::Config());
+    EXPECT_TRUE(fp16.qsa_sparse_fp16_value());
+    EXPECT_NE(kata::describe(fp16).find("qsa_sparse=fp16"), std::string::npos);
+}
+
+TEST(Config, QsaPreRoundDefaultsOnAndEnvCanDisable) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_TRUE(none.qsa_pre_round_value());
+    EXPECT_EQ(kata::describe(none).find("qsa_preround"), std::string::npos);
+    EnvGuard g("KATA_QSA_PREROUND", "0");
+    const kata::Config off = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(off.qsa_pre_round_value());
+    EXPECT_NE(kata::describe(off).find("qsa_preround=off"), std::string::npos);
+}
+
+TEST(Config, QsaScoresLegacyIsOptInAndDescribed) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(none.qsa_scores_legacy_value());
+    EXPECT_EQ(kata::describe(none).find("qsa_scores"), std::string::npos);
+    EnvGuard g("KATA_QSA_SCORES_LEGACY", "1");
+    const kata::Config leg = kata::resolve_config(kata::Config());
+    EXPECT_TRUE(leg.qsa_scores_legacy_value());
+    EXPECT_NE(kata::describe(leg).find("qsa_scores=legacy"), std::string::npos);
+}
+
+TEST(Config, PleSeqIsOptInAndDescribed) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(none.ple_seq);
+    EXPECT_EQ(kata::describe(none).find("ple=seq"), std::string::npos);
+    EnvGuard g("KATA_PLE_SEQ", "1");
+    const kata::Config seq = kata::resolve_config(kata::Config());
+    EXPECT_TRUE(seq.ple_seq);
+    EXPECT_NE(kata::describe(seq).find("ple=seq"), std::string::npos);
+}
+
+// The batched qwen4exp prefill needs a same-binary A arm to compare against
+// (EXP-0106 addendum): A/B means one executable, both arms alternating.
+TEST(Config, PrefillQ4SeqIsOffByDefaultAndOnWhenAsked) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(none.prefill_q4_seq);
+    EXPECT_EQ(kata::describe(none).find("prefill_q4"), std::string::npos);
+    EnvGuard g("KATA_PREFILL_Q4_SEQ", "1");
+    const kata::Config c = kata::resolve_config(kata::Config());
+    EXPECT_TRUE(c.prefill_q4_seq);
+    EXPECT_NE(kata::describe(c).find("prefill_q4=seq"), std::string::npos);
+}
+
 } // namespace

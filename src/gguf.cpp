@@ -11,6 +11,7 @@
 #endif
 
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -404,11 +405,20 @@ void GgufFile::open(const std::string & path) {
     std::vector<std::string> paths;
     if (sp.ok && sp.count > 1) {
         paths.reserve(sp.count);
-        for (size_t i = 1; i <= sp.count; ++i)
+        bool complete = true;
+        for (size_t i = 1; i <= sp.count; ++i) {
             // prefix ends just before the index digits (the '-' separator is
             // already part of it).
             paths.push_back(sp.prefix + zpad(i, sp.width) + "-of-" +
                             zpad(sp.count, sp.width) + ".gguf");
+            FILE * probe = std::fopen(paths.back().c_str(), "rb");
+            if (!probe) complete = false;
+            else std::fclose(probe);
+        }
+        // A lone shard is legal when the rest of the model is supplied as a
+        // sidecar (e.g. Qwen4's PLE table from another quantization's shard 2).
+        // Missing tensors still fail loudly in the loader's require().
+        if (!complete) paths.assign(1, path);
     } else {
         paths.push_back(path);
     }

@@ -52,6 +52,11 @@ if(KATA_HIP)
     COMPILE_OPTIONS "-x;hip;--offload-arch=${KATA_HIP_ARCH};-DHIP_ENABLE_WARP_SYNC_BUILTINS"
   )
   add_library(kata_hip STATIC src/hip/hip_backend.cpp src/hip/hip_kernels.hip)
+  if(KATA_HIP_ARCH MATCHES "gfx110[0-3]")
+    target_compile_definitions(kata_hip PRIVATE KATA_WMMA_ARCH=1)
+  else()
+    target_compile_definitions(kata_hip PRIVATE KATA_WMMA_ARCH=0)
+  endif()
   target_include_directories(kata_hip PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # amdclang++ locates its device libraries relative to the compiler binary;
   # the project's G:/llm/rocm-win/Scripts shim is a bare copy, so spell the

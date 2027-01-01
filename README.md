@@ -22,10 +22,24 @@ Windows/ROCm committed trees use **MinGW Makefiles**:
 
 HIP tree: `cmake -S . -B build-hip -G "MinGW Makefiles" -DKATA_HIP=ON -DKATA_HIP_ARCH=gfx1100`.
 
+HIP runtime lookup: `hip_backend.cpp` resolves `amdhip64_7.dll`, `rocblas.dll` and
+`hipblaslt.dll` via env override -> bare DLL name -> `$ROCM_PATH`/`$HIP_PATH` -> the
+executable's own directory. On this machine the HIP binaries only start from
+`C:\Program Files\AMD\ROCm\6.4\bin\`; launched from `build-hip\` the runtime reports
+`mem e=1 free=0.00GB` and no device is found. Copy `kata_run.exe` / `kata_tests.exe`
+into that bin directory (or set `ROCM_PATH` / `HIP_PATH`, `KATA_ROCBLAS_PATH`,
+`KATA_HIPBLASLT_PATH`) rather than editing the loader.
+
 ## Run
 
     ./build/kata_run <model.gguf> <tok,tok,...> [--n-ctx N] [--gen N]
     ./build/kata_run <model.gguf> --serve [--host 127.0.0.1] [--port 8080]   # HTTP/SSE
+
+Measured numbers are only comparable under the protocol in
+docs/experiments/EXP-0106.md: idle machine, `--vram-mb 19000`, `--temp 0`, `--gen 64`,
+discard the first 8 tokens (cold expert pages), median of 7, stage times recorded.
+Background desktop load moves `moe_cpu` from 3.5 to 22 ms/token, i.e. it halves the
+reported decode rate without any code change.
 
 ## Layout
 

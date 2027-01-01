@@ -159,7 +159,18 @@ public:
             if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
                 name_ = prop.name;
             }
-            hip_check(hipStreamCreate(&stream_), "hipStreamCreate");
+            // TEMP DIAG: the failure is environmental (hipInfo sees the device), so
+            // report VRAM and the raw code instead of only the stringified error.
+            const hipError_t serr = hipStreamCreate(&stream_);
+            if (serr != hipSuccess) {
+                size_t fb = 0, tb = 0;
+                const hipError_t merr = hipMemGetInfo(&fb, &tb);
+                std::fprintf(stderr,
+                             "kata hip diag: hipStreamCreate=%d (%s) hipMemGetInfo=%d (%s) free=%zuMB total=%zuMB\n",
+                             static_cast<int>(serr), hipGetErrorString(serr),
+                             static_cast<int>(merr), hipGetErrorString(merr), fb >> 20, tb >> 20);
+                hip_check(serr, "hipStreamCreate");
+            }
             // 4 MiB covers up to 32 Q-heads * 128 splits * (256+2) * 4B = 4.03 MiB
             // (or 16 Q-heads * 128 * 258 * 4B = 2.02 MiB for Qwen4-35B-A3B).
             hip_check(hipMalloc(&attn_split_buf_, 4ULL * 1024 * 1024 + 65536), "hipMalloc attn_split_buf");
@@ -411,6 +422,25 @@ public:
                                     a.out, a.w, static_cast<const float *>(a.x));
     }
 
+    bool gemv_typed_q8_K_ptrs(uint32_t ggml_type, const GemvPtrsArgs & a) const override {
+        if (a.count == 0 || a.rows == 0 || a.cols == 0) return true;
+        const int nb = static_cast<int>(a.cols / kata::QK_K);
+        for (size_t off = 0; off < a.count; off += 16) {
+            const size_t n = std::min<size_t>(16, a.count - off);
+            hip_kernels::GemvPtrBatch16 batch {};
+            for (size_t i = 0; i < n; ++i) {
+                batch.out[i] = a.out_ptrs[off + i];
+                batch.w[i] = a.w_ptrs[off + i];
+                batch.x[i] = a.x_ptrs[off + i];
+            }
+            if (!hip_kernels::gemv_typed_q8_K_batch16(stream_, ggml_type,
+                                                      static_cast<int>(a.rows), nb,
+                                                      static_cast<int>(n), batch))
+                return false;
+        }
+        return true;
+    }
+
     void gemm_typed_f32(uint32_t ggml_type, const GemmArgs & a) const override {
         if ((hipblaslt_ok_ || hipblas_ok_) && a.scratch && a.m >= 32) {
             void * w_f16 = a.scratch;
@@ -437,9 +467,26 @@ public:
         hip_kernels::split_q_gate_rows(stream_, qg, q, gate, m, n_heads, head_dim);
     }
 
+    void split_qgatekv_rows(const float * qgkv, float * q, float * gate,
+                            float * k, float * v, size_t m, size_t n_heads,
+                            size_t n_kv_heads, size_t head_dim) const override {
+        hip_kernels::split_qgatekv_rows(stream_, qgkv, q, gate, k, v, m, n_heads, n_kv_heads,
+                                        head_dim);
+    }
+
     void rms_norm_heads(const float * x, const float * w, float * out,
                         size_t n_vecs, size_t head_dim, float eps) const override {
         hip_kernels::rms_norm_heads(stream_, x, w, out, n_vecs, head_dim, eps);
+    }
+
+    void gather_rows(const float * src, float * dst, size_t m, size_t cols,
+                     size_t src_stride) const override {
+        hip_kernels::gather_conv_rows(stream_, src, dst, m, cols, src_stride);
+    }
+
+    void hc_rms_norm_batch(const float * x, const float * w, float * out, size_t rows,
+                           size_t cols, size_t n_streams, float eps) const override {
+        hip_kernels::hc_rms_norm_batch(stream_, x, w, out, rows, cols, n_streams, eps);
     }
 
     void rope_partial_neox(float * x, size_t m, size_t n_heads, size_t head_dim,
@@ -461,13 +508,29 @@ public:
                    const float * dt_bias, const float * ssm_a, const float * z,
                    const float * ssm_norm, float * state, float * out,
                    size_t m, size_t n_k_heads, size_t n_v_heads, size_t head_dim,
-                   float eps, bool sigmoid_z = false) const override {
+                   float eps, bool sigmoid_z = false, size_t tile_rows = 8,
+                   bool reuse_eg = true) const override {
         hip_kernels::gdn_delta(stream_, qkv_conv, alpha, beta, dt_bias, ssm_a, z, ssm_norm,
-                               state, out, m, n_k_heads, n_v_heads, head_dim, eps, sigmoid_z);
+                               state, out, m, n_k_heads, n_v_heads, head_dim, eps, sigmoid_z,
+                               tile_rows, reuse_eg);
     }
 
     void hc_silu_scale(float * lo, size_t n_lo, float scale) const override {
         hip_kernels::hc_silu_scale(stream_, lo, n_lo, scale);
+    }
+
+    void hc_pack_silu_inject(const float * src, float * dst, size_t m, size_t n_down,
+                             size_t n_silu, float scale) const override {
+        hip_kernels::hc_pack_silu_inject(stream_, src, dst, m, n_down, n_silu, scale);
+    }
+
+    void shexp_add_sigmoid_rows(float * dst, const float * src, const float * d_logit,
+                                size_t m, size_t cols) const override {
+        hip_kernels::shexp_add_sigmoid_rows(stream_, dst, src, d_logit, m, cols);
+    }
+
+    void ple_tail_batch(const PleTailArgs & a) const override {
+        hip_kernels::ple_tail_batch(stream_, a);
     }
 
     void hc_gate_mix(const float * xn, const float * gate, float * out,
@@ -514,13 +577,44 @@ public:
         hip_kernels::shexp_down_add_q8_0(stream_, rows, cols, dst, w_q8_0, x, d_logit);
     }
 
-    void attn_qkv_prep_decode(const float * dqkv, float * dq, float * dgate, float * dk_inout,
-                              const float * q_norm, const float * k_norm, size_t n_head,
+    void hc_gate_mix_batch(const float * xn, const float * gate, float * out, size_t m,
+                           size_t n_embd, size_t n_streams, float scale) const override {
+        hip_kernels::hc_gate_mix_batch(stream_, xn, gate, out, m, n_embd, n_streams, scale);
+    }
+
+    void hc_combine_batch(const float * block_out, const float * inject, float * hc_x_inout,
+                          size_t m, size_t n_embd, size_t n_streams, float scale) const override {
+        hip_kernels::hc_combine_batch(stream_, block_out, inject, hc_x_inout, m, n_embd,
+                                      n_streams, scale);
+    }
+
+    void hc_down_silu_q8_0_batch(const void * w_q8_0, const float * x, float * out, size_t m,
+                                 size_t n_down, size_t n_silu, size_t cols,
+                                 float scale) const override {
+        hip_kernels::hc_down_silu_q8_0_batch(stream_, w_q8_0, x, out, m, n_down, n_silu,
+                                             cols, scale);
+    }
+
+    void hc_up_gate_mix_q8_0_batch(const void * w_q8_0, const float * lo, const float * xn,
+                                   float * out, size_t m, size_t n_embd, size_t n_streams,
+                                   size_t cols, size_t lo_stride, float scale) const override {
+        hip_kernels::hc_up_gate_mix_q8_0_batch(stream_, w_q8_0, lo, xn, out, m, n_embd,
+                                               n_streams, cols, lo_stride, scale);
+    }
+
+    void shexp_down_add_q8_0_batch(const void * w_q8_0, const float * x, const float * d_logit,
+                                   float * dst, size_t m, size_t rows,
+                                   size_t cols) const override {
+        hip_kernels::shexp_down_add_q8_0_batch(stream_, w_q8_0, x, d_logit, dst, m, rows, cols);
+    }
+
+    void attn_qkv_prep_decode(const float * dqkv, float * dq, float * dgate, float * dk_inout, const float * q_norm, const float * k_norm, size_t n_head,
                               size_t n_head_kv, size_t head_dim, size_t rotary_dim, size_t pos,
-                              float theta_base, float eps) const override {
+                              float theta_base, float eps,
+                              const float * cos_tab, const float * sin_tab) const override {
         hip_kernels::attn_qkv_prep_decode(stream_, dqkv, dq, dgate, dk_inout, q_norm, k_norm,
                                           n_head, n_head_kv, head_dim, rotary_dim, pos,
-                                          theta_base, eps);
+                                          theta_base, eps, cos_tab, sin_tab);
     }
 
     void silu_mul_strided(const float * gu, float * out, size_t m, size_t n_ff) const override {
@@ -562,6 +656,31 @@ public:
     void attn_prefill(const AttnPrefillArgs & a) const override {
         if (a.head_dim > 256) throw std::runtime_error("kata HipBackend: attn_prefill head_dim > 256");
         hip_kernels::attn_prefill(stream_, a);
+    }
+
+    void qsa_bf16_proj(const QsaBf16ProjArgs & a) const override {
+        hip_kernels::qsa_bf16_proj(stream_, a);
+    }
+    void qsa_bf16_round(const QsaBf16RoundArgs & a) const override {
+        hip_kernels::qsa_bf16_round(stream_, a);
+    }
+    void rope_partial_neox_table(const RopePartialNeoxTableArgs & a) const override {
+        hip_kernels::rope_partial_neox_table(stream_, a);
+    }
+    void qsa_norm_rope_q(const QsaNormRopeArgs & a) const override {
+        hip_kernels::qsa_norm_rope_q(stream_, a);
+    }
+    void qsa_append_keys(const QsaAppendKeysArgs & a) const override {
+        hip_kernels::qsa_append_keys(stream_, a);
+    }
+    void qsa_block_scores(const QsaScoreArgs & a) const override {
+        hip_kernels::qsa_block_scores(stream_, a);
+    }
+    void qsa_select_topk(const QsaSelectArgs & a) const override {
+        hip_kernels::qsa_select_topk(stream_, a);
+    }
+    void qsa_sparse_attn(const QsaAttnArgs & a) const override {
+        hip_kernels::qsa_sparse_attn(stream_, a);
     }
 
     void shortconv_prefill(const ShortconvPrefillArgs & a) const override {

@@ -2,7 +2,7 @@
 #include <cstdint>
 
 #if defined(__HIPCC__)
-#define KATA_IQ_TBL static __device__ __constant__
+#define KATA_IQ_TBL static __device__ const
 #else
 #define KATA_IQ_TBL inline constexpr
 #endif

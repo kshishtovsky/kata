@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <optional>
 #include <string>
 
 #include "kata/placement.h"
@@ -44,6 +45,56 @@ struct Config {
     // Speculative draft-graph overdraw (KATA_SPEC_TOPK). 0 = 1 (no overdraw);
     // env and explicit values are clamped to >= 1.
     size_t spec_topk = 0;
+    // GPU MoE adaptive gating (EXP-0110): drop top-k experts whose normalized
+    // router weight is below this epsilon, renormalize the rest. nullopt = unset
+    // (environment may supply it); 0 is an explicit off that beats the env.
+    std::optional<float> moe_min_weight;
+    float moe_min_weight_value() const { return moe_min_weight.value_or(0.0f); }
+    // GDN chunked recurrence value rows per block: 32 (default, same-binary
+    // A/B confirmed) or 8 for the baseline arm via KATA_GDN_TILE=8.
+    std::optional<size_t> gdn_row_tile;
+    size_t gdn_row_tile_value() const { return gdn_row_tile.value_or(32); }
+    // Force qwen4exp prefill back onto the one-token-at-a-time path
+    // (KATA_PREFILL_Q4_SEQ). This is the A arm of the batched-graph A/B: the
+    // repo rule is one binary, both arms, alternating, median-of-N (EXP-0106),
+    // so the old path has to stay reachable from the same executable.
+    bool prefill_q4_seq = false;
+    // Force the pre-tile per-token PLE gather (KATA_PLE_SEQ) as the A arm of
+    // the batch-gather A/B (EXP-0109).
+    bool ple_seq = false;
+    // Skip WMMA warps whose 16-token half has no routed tokens in the tiled
+    // MoE kernels. nullopt means default on; KATA_MOE_SKIP_EMPTY=0 is the
+    // baseline arm for the same-binary A/B.
+    std::optional<bool> moe_skip_empty_wmma;
+    bool moe_skip_empty_wmma_value() const { return moe_skip_empty_wmma.value_or(true); }
+    // Legacy one-warp-per-block QSA score kernel (KATA_QSA_SCORES_LEGACY=1)
+    // as the A arm of the multi-block warp A/B.
+    std::optional<bool> qsa_scores_legacy;
+    bool qsa_scores_legacy_value() const { return qsa_scores_legacy.value_or(false); }
+    // Round the QSA activation to BF16 once per chunk instead of per output
+    // warp (KATA_QSA_PREROUND=0 is the A arm of the A/B).
+    std::optional<bool> qsa_pre_round;
+    bool qsa_pre_round_value() const { return qsa_pre_round.value_or(true); }
+    // Legacy per-cell online-softmax sparse prefill attention
+    // (KATA_QSA_SPARSE_LEGACY=1) as the A arm of the tile-softmax A/B.
+    std::optional<bool> qsa_sparse_legacy;
+    bool qsa_sparse_legacy_value() const { return qsa_sparse_legacy.value_or(false); }
+    // Opt-in lossy arm for the sparse prefill kernel (Q/K rounded to FP16
+    // before fdot2); default stays FP32 until the PPL gate is run.
+    std::optional<bool> qsa_sparse_fp16;
+    bool qsa_sparse_fp16_value() const { return qsa_sparse_fp16.value_or(false); }
+    // Paired 16-element gate_up dequant for IQ2_XXS (KATA_MOE_PAIR_DEQUANT=0
+    // is the single-block A arm).
+    std::optional<bool> moe_pair_dequant;
+    bool moe_pair_dequant_value() const { return moe_pair_dequant.value_or(true); }
+    // GDN chunk coefficients reuse one shared expf(G) per chunk token
+    // (KATA_GDN_EG=0 is the recompute-per-column A arm).
+    std::optional<bool> gdn_eg;
+    bool gdn_eg_value() const { return gdn_eg.value_or(true); }
+    // Decode MoE typed GEMV: one warp per output row iterating all K blocks
+    // (KATA_MOE_WARP_ROWS=0 is the block-per-row-wave A arm).
+    std::optional<bool> moe_warp_rows;
+    bool moe_warp_rows_value() const { return moe_warp_rows.value_or(true); }
 };
 
 // Explicit values win, then KATA_* environment variables, then the defaults.
