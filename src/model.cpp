@@ -3027,7 +3027,7 @@ struct Model::Impl {
         const size_t conv_dim = 2 * ssm_n_group * ssm_d_state + ssm_d_inner;
         const float hc_scale = 1.0f / static_cast<float>(kata::HC_STREAMS);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-        const size_t max_chunk = std::min<size_t>(std::max<size_t>(ubatch, 1), 2048);
+        const size_t max_chunk = std::min<size_t>(std::max<size_t>(ubatch, 1), 16384);
         ensure_gpu_prefill_buffers(max_chunk);
         if (cfg.moe_min_weight_value() > 0.0f && gpu_pmoe_active.valid()) gpu_pmoe_active.zero();
 
@@ -3316,29 +3316,46 @@ struct Model::Impl {
                     }
                     gpu->write_kv_batch({dk_cache, dv_cache, pos0, m, n_ctx, n_head_kv, head_dim,
                                          d_k, d_v, cfg.gpu_kv_dtype, dks, dvs});
-                    // QSA activates sparse cells after 2051; selection width caps at 1539.
-                    if (gl.has_idx && qsa_active && pos0 + m > 2051) {
+                    // Preserve the historical ubatch=2048 dense/QSA boundary when
+                    // a larger chunk crosses it; QSA activates only past pos 2048.
+                    const bool use_qsa = gl.has_idx && qsa_active;
+                    const size_t n_dense = use_qsa
+                        ? ((pos0 < 2048) ? std::min(m, size_t(2048) - pos0) : 0)
+                        : m;
+                    if (n_dense > 0) {
+                        gpu->attn_prefill({d_q, dk_cache, dv_cache, pos0, n_dense, n_ctx, n_head,
+                                           n_head_kv, head_dim, scale, d_attn, cfg.gpu_kv_dtype,
+                                           dks, dvs});
+                    }
+                    const size_t n_qsa = m - n_dense;
+                    if (n_qsa > 0) {
+                        const size_t q_off = n_dense;
+                        const size_t q_pos0 = pos0 + q_off;
                         float * d_idx_q_raw = static_cast<float *>(gpu_idx_q_raw.data());
                         float * d_idx_q = static_cast<float *>(gpu_idx_q.data());
                         float * d_scores = static_cast<float *>(gpu_idx_scores.data());
                         int32_t * d_ids = static_cast<int32_t *>(gpu_idx_ids.data());
                         const size_t max_blocks = (pos0 + m) / 4;
-                        gpu->qsa_bf16_proj({d_idx_x, gl.idx_q_proj.data(), d_idx_q_raw, m, 512, n_embd, qsa_preround});
-                        gpu->qsa_norm_rope_q({d_idx_q_raw, static_cast<const float *>(gl.idx_q_norm.data()),
-                                              rope_cos, rope_sin, d_idx_q, m, pos0, eps});
-                        gpu->qsa_block_scores({d_idx_q, static_cast<const float *>(gl.idx_pooled.data()),
-                                               d_scores, m, pos0, max_blocks, max_blocks,
+                        const float * q_idx_x = d_idx_x + q_off * n_embd;
+                        float * q_idx_q_raw = d_idx_q_raw + q_off * 512;
+                        float * q_idx_q = d_idx_q + q_off * 512;
+                        float * q_scores = d_scores + q_off * max_blocks;
+                        int32_t * q_ids = d_ids + q_off * 2051;
+                        gpu->qsa_bf16_proj({q_idx_x, gl.idx_q_proj.data(), q_idx_q_raw,
+                                            n_qsa, 512, n_embd, qsa_preround});
+                        gpu->qsa_norm_rope_q({q_idx_q_raw, static_cast<const float *>(gl.idx_q_norm.data()),
+                                              rope_cos, rope_sin, q_idx_q, n_qsa, q_pos0, eps});
+                        gpu->qsa_block_scores({q_idx_q, static_cast<const float *>(gl.idx_pooled.data()),
+                                               q_scores, n_qsa, q_pos0, max_blocks, max_blocks,
                                                cfg.qsa_scores_legacy_value()});
-                        gpu->qsa_select_topk({d_scores, d_ids, m, pos0, max_blocks, 2051});
-                        gpu->qsa_sparse_attn({d_q, d_ids, dk_cache, dv_cache, d_attn, m, pos0, 2051,
+                        gpu->qsa_select_topk({q_scores, q_ids, n_qsa, q_pos0, max_blocks, 2051});
+                        gpu->qsa_sparse_attn({d_q + q_off * qw, q_ids, dk_cache, dv_cache,
+                                              d_attn + q_off * qw, n_qsa, q_pos0, 2051,
                                               n_ctx, n_head, n_head_kv, head_dim, scale,
                                               cfg.gpu_kv_dtype, dks, dvs, nullptr,
                                               cfg.qsa_sparse_legacy_value(),
                                               cfg.qsa_sparse_fp16_value(),
                                               cfg.qsa_sparse_wmma_int4_value()});
-                    } else {
-                        gpu->attn_prefill({d_q, dk_cache, dv_cache, pos0, m, n_ctx, n_head, n_head_kv,
-                                           head_dim, scale, d_attn, cfg.gpu_kv_dtype, dks, dvs});
                     }
                     gpu->sigmoid_mul(d_attn, d_gate, m * qw);
                     gpu_gemm_f32(*gpu, gl.to, m, n_embd, qw, d_spr, gl.wo.data(), d_attn, dw_f16);
