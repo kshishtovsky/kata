@@ -3956,7 +3956,7 @@ TEST(HipKernels, MoeRouterQuantFuseMatchesSeparate) {
     d_out1.download(o1.data(), o1.size() * sizeof(float));
     for (size_t i = 0; i < o0.size(); ++i) {
         ASSERT_TRUE(std::isfinite(o0[i]));
-        EXPECT_NEAR(o1[i], o0[i], 1e-6f * std::max(1.0f, std::fabs(o0[i]))) << "i=" << i;
+        EXPECT_EQ(std::memcmp(&o1[i], &o0[i], sizeof(float)), 0) << "i=" << i;
     }
 }
 
