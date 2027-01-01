@@ -11891,7 +11891,7 @@ __global__ void hc_up_gate_mix_q8_0_wmma_batch_kernel(
     const size_t d0 = nt * TILE_N;
     if (tok0 >= m || d0 >= n_embd) return;
     __shared__ __align__(16) _Float16 sa[TILE_M][72];
-    __shared__ __align__(16) _Float16 sb[TILE_N][72];
+    __shared__ __align__(16) _Float16 sb[2][TILE_N][72];
     const int tid = threadIdx.x;   // 256 = 8 warps: 2 M16 x 4 N16
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -11928,40 +11928,48 @@ __global__ void hc_up_gate_mix_q8_0_wmma_batch_kernel(
                 for (int i = 0; i < 16; ++i) dst[i] = static_cast<_Float16>(0.0f);
             }
         }
-        for (int h = 0; h < 4; ++h) {
-            const uint8_t * wbase = static_cast<const uint8_t *>(w_q8_0) +
-                                    (static_cast<size_t>(h) * n_embd + d0 + wr) * row_bytes;
+        for (int hp = 0; hp < 2; ++hp) {
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                const int gin = wq * 2 + j;
-                float w8[8];
-                dequant_8_elems<8>(wbase, kc * 8 + gin, w8);
-                _Float16 * d = &sb[wr][gin * 8];
+                const int h = hp * 2 + j;
+                const uint8_t * wbase = static_cast<const uint8_t *>(w_q8_0) +
+                                        (static_cast<size_t>(h) * n_embd + d0 + wr) * row_bytes;
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) d[i] = static_cast<_Float16>(w8[i]);
+                for (int e = 0; e < 2; ++e) {
+                    const int gin = wq * 2 + e;
+                    float w8[8];
+                    dequant_8_elems<8>(wbase, kc * 8 + gin, w8);
+                    _Float16 * d = &sb[j][wr][gin * 8];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) d[i] = static_cast<_Float16>(w8[i]);
+                }
             }
             __syncthreads();
             #pragma unroll
-            for (int sub = 0; sub < 4; ++sub) {
-                wmma_fp16x16 af0, af1, bf;
+            for (int j = 0; j < 2; ++j) {
+                const int h = hp * 2 + j;
                 #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    af0[i] = sa[a_row0][sub * 16 + i];
-                    af1[i] = sa[a_row1][sub * 16 + i];
-                    bf[i] = sb[b_row][sub * 16 + i];
-                }
-                if (h == 0) {
-                    cs00 = wmma_f16_16x16x16(af0, bf, cs00);
-                    cs01 = wmma_f16_16x16x16(af1, bf, cs01);
-                } else if (h == 1) {
-                    cs10 = wmma_f16_16x16x16(af0, bf, cs10);
-                    cs11 = wmma_f16_16x16x16(af1, bf, cs11);
-                } else if (h == 2) {
-                    cs20 = wmma_f16_16x16x16(af0, bf, cs20);
-                    cs21 = wmma_f16_16x16x16(af1, bf, cs21);
-                } else {
-                    cs30 = wmma_f16_16x16x16(af0, bf, cs30);
-                    cs31 = wmma_f16_16x16x16(af1, bf, cs31);
+                for (int sub = 0; sub < 4; ++sub) {
+                    wmma_fp16x16 af0, af1, bf;
+                    #pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        af0[i] = sa[a_row0][sub * 16 + i];
+                        af1[i] = sa[a_row1][sub * 16 + i];
+                        bf[i] = sb[j][b_row][sub * 16 + i];
+                    }
+                    if (h == 0) {
+                        cs00 = wmma_f16_16x16x16(af0, bf, cs00);
+                        cs01 = wmma_f16_16x16x16(af1, bf, cs01);
+                    } else if (h == 1) {
+                        cs10 = wmma_f16_16x16x16(af0, bf, cs10);
+                        cs11 = wmma_f16_16x16x16(af1, bf, cs11);
+                    } else if (h == 2) {
+                        cs20 = wmma_f16_16x16x16(af0, bf, cs20);
+                        cs21 = wmma_f16_16x16x16(af1, bf, cs21);
+                    } else {
+                        cs30 = wmma_f16_16x16x16(af0, bf, cs30);
+                        cs31 = wmma_f16_16x16x16(af1, bf, cs31);
+                    }
                 }
             }
             __syncthreads();
