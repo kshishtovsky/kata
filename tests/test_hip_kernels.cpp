@@ -1715,6 +1715,36 @@ TEST(HipKernels, Qwen4BatchKernelsMatchPerTokenDecode) {
         expect_near(n_got, n_want, 1e-5f, "hc_combine_rms xn");
     }
 
+    // Direct hc_rms_norm_batch parity: stream layout, cols=2048 fast branch,
+    // cols=2060 (>2048 fallback vec) and cols=19 (non-vector fallback).
+    for (size_t cols : {size_t(2048), size_t(2060), size_t(19)}) {
+        const size_t ns = 4;
+        std::vector<float> x(m * ns * cols), w(ns * cols);
+        randv(x);
+        randv(w);
+        auto dxh = buf_of(x.size()), dwh = buf_of(w.size()), dout = buf_of(x.size());
+        dxh.upload(x.data(), dxh.bytes());
+        dwh.upload(w.data(), dwh.bytes());
+        const float eps = 1e-5f;
+        gpu->hc_rms_norm_batch(static_cast<const float *>(dxh.data()),
+                               static_cast<const float *>(dwh.data()),
+                               static_cast<float *>(dout.data()),
+                               m * ns, cols, ns, eps);
+        gpu->synchronize();
+        std::vector<float> got(x.size()), want(x.size());
+        dout.download(got.data(), got.size() * sizeof(float));
+        for (size_t row = 0; row < m * ns; ++row) {
+            const size_t h = row % ns;
+            const float * xr = x.data() + row * cols;
+            const float * wr = w.data() + h * cols;
+            float ss = 0.0f;
+            for (size_t c = 0; c < cols; ++c) ss += xr[c] * xr[c];
+            const float inv = 1.0f / std::sqrt(ss / static_cast<float>(cols) + eps);
+            for (size_t c = 0; c < cols; ++c) want[row * cols + c] = xr[c] * inv * wr[c];
+        }
+        expect_near(got, want, 1e-5f, "hc_rms_norm_batch");
+    }
+
     // Q8_0 arms: batch vs the decode call repeated per token, same weights.
     auto q8_weights = [&](size_t rows, size_t cols) {
         const size_t nb = cols / 32;
