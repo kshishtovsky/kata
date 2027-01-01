@@ -2852,6 +2852,69 @@ TEST(HipKernels, QsaSparseAttnMatchesCpuOverSelectedCells) {
     }
 }
 
+TEST(HipKernels, QsaSparseAttnWmmaInt4TailWidthsMatchLegacy) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    std::mt19937 rng(7788);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    constexpr size_t n_heads = 16, n_kv_heads = 2, head_dim = 256;
+    constexpr size_t n_ctx = 2300, total = 2100;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const size_t kv_elems = n_kv_heads * n_ctx * head_dim;
+    std::vector<float> sk(total * n_kv_heads * head_dim), sv(total * n_kv_heads * head_dim);
+    for (float & v : sk) v = dist(rng);
+    for (float & v : sv) v = dist(rng);
+    auto dk = gpu->alloc_buffer(kv_elems / 2);
+    auto dv = gpu->alloc_buffer(kv_elems / 2);
+    auto dks = gpu->alloc_buffer(n_kv_heads * n_ctx * (head_dim / 32) * 2);
+    auto dvs = gpu->alloc_buffer(n_kv_heads * n_ctx * (head_dim / 32) * 2);
+    auto dsk = gpu->alloc_buffer(sk.size() * sizeof(float));
+    auto dsv = gpu->alloc_buffer(sv.size() * sizeof(float));
+    dsk.upload(sk.data(), dsk.bytes());
+    dsv.upload(sv.data(), dsv.bytes());
+    gpu->write_kv_batch({dk.data(), dv.data(), 0, total, n_ctx, n_kv_heads, head_dim,
+                         static_cast<const float *>(dsk.data()),
+                         static_cast<const float *>(dsv.data()), kata::KvDtype::Int4,
+                         dks.data(), dvs.data()});
+    const struct { size_t pos0, nq; } cases[] = {{0, 33}, {2032, 19}};
+    for (const auto & cs : cases) {
+        const size_t ids_stride = 2051;
+        std::vector<int32_t> ids(cs.nq * ids_stride, 0);
+        for (size_t t = 0; t < cs.nq; ++t) {
+            const size_t width = std::min<size_t>(cs.pos0 + t + 1, 2051);
+            for (size_t j = 0; j < width; ++j) ids[t * ids_stride + j] = static_cast<int32_t>(j);
+        }
+        std::vector<float> q(cs.nq * n_heads * head_dim);
+        for (float & v : q) v = dist(rng) * 2.0f;
+        auto dq = gpu->alloc_buffer(q.size() * sizeof(float));
+        auto dids = gpu->alloc_buffer(ids.size() * sizeof(int32_t));
+        auto dout = gpu->alloc_buffer(q.size() * sizeof(float));
+        auto dleg = gpu->alloc_buffer(q.size() * sizeof(float));
+        dq.upload(q.data(), dq.bytes());
+        dids.upload(ids.data(), dids.bytes());
+        const kata::QsaAttnArgs base{static_cast<const float *>(dq.data()),
+                                     static_cast<const int32_t *>(dids.data()),
+                                     dk.data(), dv.data(), nullptr,
+                                     cs.nq, cs.pos0, ids_stride, n_ctx,
+                                     n_heads, n_kv_heads, head_dim, scale,
+                                     kata::KvDtype::Int4, dks.data(), dvs.data()};
+        auto a = base;
+        a.out = static_cast<float *>(dout.data());
+        gpu->qsa_sparse_attn(a);
+        a.out = static_cast<float *>(dleg.data());
+        a.legacy_prefill = true;
+        gpu->qsa_sparse_attn(a);
+        gpu->synchronize();
+        std::vector<float> got(q.size()), want(q.size());
+        dout.download(got.data(), got.size() * sizeof(float));
+        dleg.download(want.data(), want.size() * sizeof(float));
+        for (size_t i = 0; i < got.size(); ++i)
+            EXPECT_NEAR(got[i], want[i], 1e-4f * std::max(1.0f, std::fabs(want[i])))
+                << "pos0=" << cs.pos0 << " nq=" << cs.nq << " idx=" << i;
+        if (::testing::Test::HasFailure()) return;
+    }
+}
+
 TEST(HipKernels, MoePrefillRouteThresholdCompactsDroppedPairs) {
     const kata::Backend * gpu = kata::gpu_backend();
     if (!gpu || !gpu->supports_device_moe()) GTEST_SKIP() << "no GPU device-MoE backend";

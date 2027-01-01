@@ -6887,6 +6887,210 @@ __global__ void sparse_attn_kernel(const float * __restrict__ q,
     for (int i = 0; i < 8; ++i) orow[lane + 32 * i] = acc[i] * inv;
 }
 
+__device__ __forceinline__ _Float16 f16_from_q4_nibble(int nib) {
+    return static_cast<_Float16>(nib - 8);
+}
+
+// Exact-int4 16-cell prefill tile on the matrix cores. K/V nibbles are exact
+// small integers in FP16; only Q and P need hi+lo splitting. The per-32-dim
+// block scale is folded after each warp's QK partial (softmax reduction) and
+// into the P fragment before PV, so each product is two WMMA ops instead of
+// three and K/V need no lo component or per-value scale multiply.
+__global__ void sparse_attn_wmma_int4_kernel(const float * __restrict__ q,
+                                             const int32_t * __restrict__ ids,
+                                             const void * __restrict__ k_cache,
+                                             const void * __restrict__ v_cache,
+                                             const void * __restrict__ k_scales,
+                                             const void * __restrict__ v_scales,
+                                             float * __restrict__ out, int nq, int pos0,
+                                             int ids_stride, int n_ctx, int n_heads,
+                                             int n_kv_heads, int head_dim, float scale) {
+    constexpr int HD = 256;
+    constexpr int TILE = 16;
+    constexpr int PFSTRIDE = 17;
+    constexpr float kLog2e = 1.4426950408889634f;
+    const int kvh = blockIdx.x;
+    const int t = blockIdx.y;
+    if (t >= nq || kvh >= n_kv_heads) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int pos = pos0 + t;
+    const int width = (pos + 1 < kWidth) ? (pos + 1) : kWidth;
+    const int32_t * idrow = ids + static_cast<size_t>(t) * ids_stride;
+
+    __shared__ uint32_t sKraw[TILE][32];
+    __shared__ uint32_t sVraw[TILE][32];
+    __shared__ _Float16 sKsc[TILE][8];
+    __shared__ _Float16 sVsc[TILE][8];
+    __shared__ float sPf[16][PFSTRIDE];
+    __shared__ float sPart[8][16][16];
+    __shared__ float sAlpha[16];
+    __shared__ float sLsum[16];
+
+    const int qrow = lane & 15;
+    const bool q_valid = (qrow < 8);
+    const float * qbase = q + (static_cast<size_t>(t) * n_heads + kvh * 8 + (qrow & 7)) * HD;
+    wmma_fp16x16 qh0, qh1, ql0, ql1;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int d0 = warp * 32 + i;
+        const int d1 = d0 + 16;
+        const float x0 = q_valid ? qbase[d0] : 0.0f;
+        const float x1 = q_valid ? qbase[d1] : 0.0f;
+        const _Float16 h0 = static_cast<_Float16>(x0);
+        const _Float16 h1 = static_cast<_Float16>(x1);
+        qh0[i] = h0;
+        ql0[i] = static_cast<_Float16>(x0 - static_cast<float>(h0));
+        qh1[i] = h1;
+        ql1[i] = static_cast<_Float16>(x1 - static_cast<float>(h1));
+    }
+    for (int idx = tid; idx < 16 * PFSTRIDE; idx += 256) {
+        const int r = idx / PFSTRIDE;
+        const int c = idx - r * PFSTRIDE;
+        if (r >= 8) sPf[r][c] = 0.0f;
+    }
+    if (tid >= 8 && tid < 16) sAlpha[tid] = 0.0f;
+    __syncthreads();
+
+    wmma_fp32x8 acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    wmma_fp32x8 acc1 = acc0;
+    float mmax = -1e30f, lsum = 0.0f;
+    const int fused_row = lane & 15;
+    const int fused_col = lane & 15;
+    const size_t raw_head = static_cast<size_t>(kvh) * n_ctx * (HD >> 1);
+    const size_t sc_head = static_cast<size_t>(kvh) * n_ctx * (HD >> 5);
+    for (int j0 = 0; j0 < width; j0 += TILE) {
+        const int nt = (width - j0 < TILE) ? (width - j0) : TILE;
+        for (int idx = tid; idx < TILE * 32; idx += 256) {
+            const int cl = idx >> 5;
+            const int word = idx & 31;
+            uint32_t kv = 0, vv = 0;
+            if (cl < nt) {
+                const int cell = idrow[j0 + cl];
+                const size_t b_off = raw_head + static_cast<size_t>(cell) * (HD >> 1) + word * 4;
+                kv = *reinterpret_cast<const uint32_t *>(
+                    static_cast<const uint8_t *>(k_cache) + b_off);
+                vv = *reinterpret_cast<const uint32_t *>(
+                    static_cast<const uint8_t *>(v_cache) + b_off);
+            }
+            sKraw[cl][word] = kv;
+            sVraw[cl][word] = vv;
+        }
+        if (tid < TILE * 8) {
+            const int cl = tid >> 3;
+            const int blk = tid & 7;
+            _Float16 ks = static_cast<_Float16>(0.0f), vs = static_cast<_Float16>(0.0f);
+            if (cl < nt) {
+                const int cell = idrow[j0 + cl];
+                const size_t sidx = sc_head + static_cast<size_t>(cell) * 8 + blk;
+                ks = static_cast<const _Float16 *>(k_scales)[sidx];
+                vs = static_cast<const _Float16 *>(v_scales)[sidx];
+            }
+            sKsc[cl][blk] = ks;
+            sVsc[cl][blk] = vs;
+        }
+        __syncthreads();
+
+        wmma_fp32x8 cq = {0, 0, 0, 0, 0, 0, 0, 0};
+        const bool kcell_valid = (fused_row < nt);
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            wmma_fp16x16 kh;
+            const uint32_t kw0 = kcell_valid ? sKraw[fused_row][warp * 4 + ks * 2] : 0u;
+            const uint32_t kw1 = kcell_valid ? sKraw[fused_row][warp * 4 + ks * 2 + 1] : 0u;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                kh[i] = f16_from_q4_nibble(static_cast<int>((kw0 >> (4 * i)) & 0x0Fu));
+                kh[8 + i] = f16_from_q4_nibble(static_cast<int>((kw1 >> (4 * i)) & 0x0Fu));
+            }
+            if (ks == 0) {
+                cq = wmma_f16_16x16x16(qh0, kh, cq);
+                cq = wmma_f16_16x16x16(ql0, kh, cq);
+            } else {
+                cq = wmma_f16_16x16x16(qh1, kh, cq);
+                cq = wmma_f16_16x16x16(ql1, kh, cq);
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            sPart[warp][2 * i + (lane >> 4)][lane & 15] = cq[i];
+        __syncthreads();
+
+        {
+            const int col = lane & 15;
+            float dot = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+                dot += sPart[k][warp][col] * static_cast<float>(sKsc[col][k]);
+            const bool valid_col = (j0 + col < width);
+            const float sc = valid_col ? dot * (scale * kLog2e) : -1e30f;
+            float mx = sc;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1)
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffull, mx, off, 16));
+            const float mn = fmaxf(mmax, mx);
+            const float alpha = exp2f(mmax - mn);
+            const float p = valid_col ? exp2f(sc - mn) : 0.0f;
+            float sum = p;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1)
+                sum += __shfl_xor_sync(0xffffffffull, sum, off, 16);
+            lsum = lsum * alpha + sum;
+            mmax = mn;
+            if (lane < 16) sPf[warp][col] = p;
+            if (lane == 0) sAlpha[warp] = alpha;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float a = sAlpha[2 * i + (lane >> 4)];
+            acc0[i] *= a;
+            acc1[i] *= a;
+        }
+        wmma_fp16x16 phf, plf;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float ps = sPf[fused_row][i] * static_cast<float>(sVsc[i][warp]);
+            const _Float16 h = static_cast<_Float16>(ps);
+            phf[i] = h;
+            plf[i] = static_cast<_Float16>(ps - static_cast<float>(h));
+        }
+        #pragma unroll
+        for (int td = 0; td < 2; ++td) {
+            const int dimlocal = td * 16 + (lane & 15);
+            const int vword = warp * 4 + (dimlocal >> 3);
+            const int vnib = dimlocal & 7;
+            wmma_fp16x16 vh;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                vh[i] = f16_from_q4_nibble(
+                    static_cast<int>((sVraw[i][vword] >> (4 * vnib)) & 0x0Fu));
+            }
+            wmma_fp32x8 & acc = (td == 0) ? acc0 : acc1;
+            acc = wmma_f16_16x16x16(phf, vh, acc);
+            acc = wmma_f16_16x16x16(plf, vh, acc);
+        }
+        __syncthreads();
+    }
+    if (lane == 0) sLsum[warp] = lsum;
+    __syncthreads();
+    #pragma unroll
+    for (int td = 0; td < 2; ++td) {
+        const wmma_fp32x8 & acc = (td == 0) ? acc0 : acc1;
+        const int dim = warp * 32 + td * 16 + fused_col;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h = 2 * i + (lane >> 4);
+            if (h < 8) {
+                const float inv = 1.0f / sLsum[h];
+                out[(static_cast<size_t>(t) * n_heads + kvh * 8 + h) * HD + dim] = acc[i] * inv;
+            }
+        }
+    }
+}
+
 // Decode-only split-K over selected cells: one block per (query head, split),
 // 4 waves per block, same partial layout as attn_decode_reduce_kernel.
 template <kata::KvDtype DType>
@@ -7172,6 +7376,13 @@ void qsa_sparse_attn(hipStream_t stream, const kata::QsaAttnArgs & a) {
                                static_cast<int>(a.head_dim), a.scale);
         } else if (a.fp16_qk && DT != kata::KvDtype::Fp32) {
             hipLaunchKernelGGL((qsa::sparse_attn_kernel<DT, true, true>), grid, dim3(256), 0, stream,
+                               a.q, a.ids, a.k_cache, a.v_cache, a.k_scales, a.v_scales,
+                               a.out, static_cast<int>(a.nq), static_cast<int>(a.pos0),
+                               static_cast<int>(a.ids_stride), static_cast<int>(a.n_ctx),
+                               static_cast<int>(a.n_head), static_cast<int>(a.n_kv_heads),
+                               static_cast<int>(a.head_dim), a.scale);
+        } else if constexpr (DT == kata::KvDtype::Int4) {
+            hipLaunchKernelGGL(qsa::sparse_attn_wmma_int4_kernel, grid, dim3(256), 0, stream,
                                a.q, a.ids, a.k_cache, a.v_cache, a.k_scales, a.v_scales,
                                a.out, static_cast<int>(a.nq), static_cast<int>(a.pos0),
                                static_cast<int>(a.ids_stride), static_cast<int>(a.n_ctx),
