@@ -1801,57 +1801,79 @@ TEST(HipKernels, WmmaDenseGemmSplitKMatchesDoubleReference) {
 TEST(HipKernels, WmmaDenseM128QuantTypesMatchDequantReference) {
     const kata::Backend * gpu = kata::gpu_backend();
     if (!gpu) GTEST_SKIP() << "no GPU backend available";
-    const size_t rows = 512, cols = 512, m = 130;
     std::mt19937 rng(2027);
     std::uniform_int_distribution<int> bdist(0, 255);
-    std::vector<float> x(m * cols);
-    for (size_t t = 0; t < m; ++t)
-        for (size_t c = 0; c < cols; ++c)
-            x[t * cols + c] = 0.25f * static_cast<float>(1 + ((t * 7 + c) % 4));
-    auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
-    dx.upload(x.data(), dx.bytes());
-    auto dout = gpu->alloc_buffer(m * rows * sizeof(float));
-    for (const uint32_t tp : {23u, 13u, 12u, 8u}) {
-        const size_t bs = kata::ggml_type_block_size(tp);
-        const size_t ts = kata::ggml_type_size(tp);
-        const size_t nb = cols / bs;
-        const size_t row_bytes = nb * ts;
-        std::vector<uint8_t> raw(rows * row_bytes);
-        for (uint8_t & b : raw) b = static_cast<uint8_t>(bdist(rng));
-        for (size_t r = 0; r < rows; ++r) {
-            for (size_t b = 0; b < nb; ++b) {
-                uint8_t * blk = raw.data() + r * row_bytes + b * ts;
-                blk[0] = 0x00;
-                blk[1] = 0x34;
-                if (tp == 12 || tp == 13) {
-                    blk[2] = 0x00;
-                    blk[3] = 0x30;
+    const struct { size_t rows, cols, m; } shapes[] = {
+        {520, 512, 130},   // partial row tile + partial token tile
+        {512, 2048, 130},  // Qwen4 attention K/V shape (uneven split-K chunks)
+    };
+    for (const auto & sh : shapes) {
+        std::vector<float> x(sh.m * sh.cols);
+        for (size_t t = 0; t < sh.m; ++t)
+            for (size_t c = 0; c < sh.cols; ++c)
+                x[t * sh.cols + c] = 0.25f * static_cast<float>(1 + ((t * 7 + c) % 4));
+        auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
+        dx.upload(x.data(), dx.bytes());
+        auto dout = gpu->alloc_buffer(sh.m * sh.rows * sizeof(float));
+        for (const uint32_t tp : {30u, 23u, 18u, 14u, 13u, 12u, 8u}) {
+            const size_t bs = kata::ggml_type_block_size(tp);
+            const size_t ts = kata::ggml_type_size(tp);
+            const size_t nb = sh.cols / bs;
+            const size_t row_bytes = nb * ts;
+            std::vector<uint8_t> raw(sh.rows * row_bytes);
+            if (tp == 30) {
+                auto * wb = reinterpret_cast<uint16_t *>(raw.data());
+                for (size_t r = 0; r < sh.rows; ++r)
+                    for (size_t c = 0; c < sh.cols; ++c)
+                        wb[r * sh.cols + c] = bf16_bits_of(
+                            0.25f * static_cast<float>(1 + ((r * 5 + c * 3) % 4)));
+            } else {
+                for (uint8_t & b : raw) b = static_cast<uint8_t>(bdist(rng));
+                for (size_t r = 0; r < sh.rows; ++r) {
+                    for (size_t b = 0; b < nb; ++b) {
+                        uint8_t * blk = raw.data() + r * row_bytes + b * ts;
+                        if (tp == 14) {
+                            for (int i = 0; i < 16; ++i)
+                                blk[192 + i] = static_cast<uint8_t>((i % 7) - 3);
+                            blk[208] = 0x00;
+                            blk[209] = 0x34;
+                        } else {
+                            blk[0] = 0x00;
+                            blk[1] = 0x34;
+                            if (tp == 12 || tp == 13) {
+                                blk[2] = 0x00;
+                                blk[3] = 0x30;
+                            }
+                        }
+                    }
                 }
             }
-        }
-        auto dw = gpu->alloc_buffer(raw.size());
-        dw.upload(raw.data(), dw.bytes());
-        gpu->gemm_typed_f32(tp, {m, rows, cols, static_cast<float *>(dout.data()),
-                                 dw.data(), static_cast<const void *>(dx.data()), nullptr});
-        gpu->synchronize();
-        std::vector<float> got(m * rows);
-        dout.download(got.data(), got.size() * sizeof(float));
-        std::vector<float> w_deq(cols);
-        for (size_t r = 0; r < rows; ++r) {
-            kata::dequantize_row(tp, raw.data() + r * row_bytes, w_deq.data(), cols);
-            for (size_t t = 0; t < m; ++t) {
-                double ref = 0.0, abs_ref = 0.0;
-                for (size_t c = 0; c < cols; ++c) {
-                    const double term = static_cast<double>(w_deq[c]) * x[t * cols + c];
-                    ref += term;
-                    abs_ref += std::fabs(term);
+            auto dw = gpu->alloc_buffer(raw.size());
+            dw.upload(raw.data(), dw.bytes());
+            gpu->gemm_typed_f32(tp, {sh.m, sh.rows, sh.cols, static_cast<float *>(dout.data()),
+                                     dw.data(), static_cast<const void *>(dx.data()), nullptr});
+            gpu->synchronize();
+            std::vector<float> got(sh.m * sh.rows);
+            dout.download(got.data(), got.size() * sizeof(float));
+            std::vector<float> w_deq(sh.cols);
+            for (size_t r = 0; r < sh.rows; ++r) {
+                kata::dequantize_row(tp, raw.data() + r * row_bytes, w_deq.data(), sh.cols);
+                for (size_t t = 0; t < sh.m; ++t) {
+                    double ref = 0.0, abs_ref = 0.0;
+                    for (size_t c = 0; c < sh.cols; ++c) {
+                        const double term = static_cast<double>(w_deq[c]) * x[t * sh.cols + c];
+                        ref += term;
+                        abs_ref += std::fabs(term);
+                    }
+                    const float rf = static_cast<float>(ref);
+                    EXPECT_NEAR(got[t * sh.rows + r], rf,
+                                5e-3f * static_cast<float>(abs_ref) + 0.05f)
+                        << "tp=" << tp << " rows=" << sh.rows << " cols=" << sh.cols
+                        << " t=" << t << " r=" << r;
                 }
-                const float rf = static_cast<float>(ref);
-                EXPECT_NEAR(got[t * rows + r], rf, 5e-3f * static_cast<float>(abs_ref) + 0.05f)
-                    << "tp=" << tp << " t=" << t << " r=" << r;
             }
+            if (::testing::Test::HasFailure()) return;
         }
-        if (::testing::Test::HasFailure()) return;
     }
 }
 
