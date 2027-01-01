@@ -1484,9 +1484,9 @@ TEST(HipKernels, Qwen4BatchKernelsMatchPerTokenDecode) {
     }
 
     // Tiled fused HC prefill path (m >= 64) must match generic WMMA up GEMM
-    // followed by the separate gate-mix epilogue.
+    // followed by the separate gate-mix epilogue; m=65 covers the tail row.
     {
-        const size_t mt = 64, n_embd = 2048, n_streams = 4, cols = 256;
+        const size_t mt = 65, n_embd = 2048, n_streams = 4, cols = 256;
         auto dw = q8_weights(n_streams * n_embd, cols);
         std::vector<float> lo(mt * cols), xn(mt * n_streams * n_embd);
         randv(lo); randv(xn);
