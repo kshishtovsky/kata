@@ -3050,6 +3050,21 @@ TEST(HipKernels, QsaSelectTopkMatchesReferenceWithTiesAndBoundaryBlock) {
         std::vector<float> scores(static_cast<size_t>(nq) * stride, 0.0f);
         run_case(nq, pos0, stride, scores);
     }
+    {
+        const int nq = 1, pos0 = 1538, stride = 386;
+        std::vector<float> scores(static_cast<size_t>(nq) * stride, 0.0f);
+        run_case(nq, pos0, stride, scores);
+    }
+    // Boundary above width: n_kv = 1540, zero tail, top 384 + boundary cells.
+    {
+        const int pos0 = 1539, nq = 1, stride = 386;
+        std::vector<float> scores(static_cast<size_t>(nq) * stride, -1.0f);
+        for (int b = 0; b < 385; ++b) scores[b] = small(rng);
+        scores[5] = 1000.0f;
+        scores[17] = 900.0f;
+        scores[385 - 1] = 800.0f;
+        run_case(nq, pos0, stride, scores);
+    }
     // Random scores with frequent ties over several tail lengths.
     {
         const int pos0 = 2198, nq = 4;
@@ -3069,11 +3084,13 @@ TEST(HipKernels, QsaSelectTopkMatchesReferenceWithTiesAndBoundaryBlock) {
         const int pos0 = 2399, nq = 1, stride = 600;
         std::vector<float> scores(static_cast<size_t>(nq) * stride, 10.0f);
         for (int b = 0; b < 600; ++b) {
-            if (b >= 88) scores[b] = 1000.0f + static_cast<float>(b);
+            // Exactly 384 high-score blocks (b >= 216), all above the low tie
+            // blocks at b == 3 / b == 7 that sit on the rank-384 boundary.
+            if (b >= 216) scores[b] = 1000.0f + static_cast<float>(b);
             else if (b == 3 || (tie_variant && b == 7)) scores[b] = 50.0f;
         }
         // Also randomize unrelated low blocks so it is not a degenerate field.
-        for (int b = 0; b < 88; ++b)
+        for (int b = 0; b < 216; ++b)
             if (b != 3 && b != 7) scores[b] = small(rng);
         run_case(nq, pos0, stride, scores);
     }
