@@ -406,6 +406,10 @@ struct Model::Impl {
     DeviceBuffer mtp_exp_gate, mtp_exp_up, mtp_exp_down;
     DeviceBuffer mtp_exp_gate_ptrs, mtp_exp_up_ptrs, mtp_exp_down_ptrs;
     DeviceBuffer mtp_emb, mtp_hn, mtp_e2, mtp_tmp, mtp_R, mtp_win_R, mtp_logits, mtp_head_w;
+    DeviceBuffer mtp_b_emb, mtp_b_hn, mtp_b_dhc, mtp_b_mixed, mtp_b_lo, mtp_b_pack,
+        mtp_b_gate, mtp_b_k, mtp_b_v;
+    size_t mtp_b_cap = 0;
+    std::vector<float> mtp_b_host;
     std::vector<uint32_t> mtp_dvocab;
     size_t mtp_head_n = 0;
     bool mtp_debug = false;
@@ -1376,6 +1380,84 @@ struct Model::Impl {
         gpu_mm(*gpu, tup, kata::HC_STREAMS * n_embd, hc_rank, gate, wup.data(), lo,
                gpu_aq.data());
         gpu->hc_gate_mix(xn, gate, out, n_embd, kata::HC_STREAMS, hc_scale);
+    }
+
+    void ensure_mtp_bridge(size_t cap) {
+        if (cap <= mtp_b_cap) return;
+        const Backend * gpu = gpu_backend();
+        const size_t hc_dim = (size_t)kata::HC_STREAMS * n_embd;
+        mtp_b_emb = gpu->alloc_buffer(cap * n_embd * sizeof(float));
+        mtp_b_hn = gpu->alloc_buffer(4 * cap * n_embd * sizeof(float));
+        mtp_b_dhc = gpu->alloc_buffer(4 * cap * n_embd * sizeof(float));
+        mtp_b_mixed = gpu->alloc_buffer(cap * n_embd * sizeof(float));
+        mtp_b_lo = gpu->alloc_buffer(cap * (hc_rank + kata::HC_STREAMS) * sizeof(float));
+        mtp_b_pack = gpu->alloc_buffer(cap * (hc_rank + kata::HC_STREAMS) * sizeof(float));
+        mtp_b_gate = gpu->alloc_buffer(cap * hc_dim * sizeof(float));
+        mtp_b_k = gpu->alloc_buffer(cap * n_head_kv * head_dim * sizeof(float));
+        mtp_b_v = gpu->alloc_buffer(cap * n_head_kv * head_dim * sizeof(float));
+        mtp_b_cap = cap;
+    }
+
+    // Prompt bridge for the MTP draft KV cache: computes inputs for N tokens
+    // at once with tiled GEMMs instead of re-reading the MTP fc weights per
+    // token (per-token bridge capped 4K prefill at ~2.7K tok/s).
+    void mtp_front_batch(const float * R, const uint32_t * toks, size_t N, size_t cell0) {
+        if (!mtp_ready || N == 0) return;
+        if (N == 1) {
+            mtp_front_one(R, toks[0], cell0);
+            return;
+        }
+        const Backend * gpu = gpu_backend();
+        ensure_mtp_bridge(N);
+        const size_t hc_dim = (size_t)kata::HC_STREAMS * n_embd;
+        const float hc_scale = 1.0f / static_cast<float>(kata::HC_STREAMS);
+        const size_t kv = n_head_kv * head_dim;
+        const size_t n4 = 4 * N;
+        mtp_b_host.resize(N * n_embd);
+        for (size_t i = 0; i < N; ++i) {
+            embed(toks[i]);
+            std::memcpy(mtp_b_host.data() + i * n_embd, x.data(), n_embd * sizeof(float));
+        }
+        mtp_b_emb.upload(mtp_b_host.data(), N * n_embd * sizeof(float));
+        float * emb_buf = static_cast<float *>(mtp_b_emb.data());
+        float * hn = static_cast<float *>(mtp_b_hn.data());
+        float * dhc = static_cast<float *>(mtp_b_dhc.data());
+        float * mixed = static_cast<float *>(mtp_b_mixed.data());
+        float * lo = static_cast<float *>(mtp_b_lo.data());
+        float * pack = static_cast<float *>(mtp_b_pack.data());
+        float * gate = static_cast<float *>(mtp_b_gate.data());
+        float * dk = static_cast<float *>(mtp_b_k.data());
+        float * dv = static_cast<float *>(mtp_b_v.data());
+        void * scratch = gpu_pw_f16.valid() ? gpu_pw_f16.data() : nullptr;
+        // hidden projection over all 4 streams of all N tokens, and embedding
+        // projection replicated over streams (fc_emb is shared across streams).
+        gpu->hc_rms_norm_batch(R, static_cast<const float *>(mtp_hnorm.data()), hn,
+                               n4, n_embd, kata::HC_STREAMS, eps);
+        gpu_gemm_f32(*gpu, 12, n4, n_embd, n_embd, dhc, mtp_fc_hidden.data(), hn, scratch);
+        gpu->rms_norm({emb_buf, static_cast<const float *>(mtp_enorm.data()), hn,
+                       N, n_embd, eps, 0});
+        gpu_gemm_f32(*gpu, 12, N, n_embd, n_embd, mixed, mtp_fc_emb.data(), hn, scratch);
+        gpu->add_broadcast_rows(mixed, dhc, N, n_embd, kata::HC_STREAMS);
+
+        // MTP attn HC mix for N tokens: q8_0 weights through the tiled GEMM.
+        gpu->hc_rms_norm_batch(dhc, static_cast<const float *>(mtp_hc_attn_norm.data()), hn,
+                               n4, n_embd, kata::HC_STREAMS, eps);
+        gpu_gemm_f32(*gpu, mtp_t_attn, N, hc_rank + kata::HC_STREAMS, hc_dim, lo,
+                     mtp_hc_attn_down.data(), hn, scratch);
+        gpu->hc_pack_silu_inject(lo, pack, N, hc_rank + kata::HC_STREAMS, hc_rank, hc_scale);
+        gpu_gemm_f32(*gpu, mtp_t_attn, N, hc_dim, hc_rank, gate, mtp_hc_attn_up.data(), pack,
+                     scratch);
+        gpu->hc_gate_mix_batch(hn, gate, mixed, N, n_embd, kata::HC_STREAMS, hc_scale);
+
+        gpu_gemm_f32(*gpu, mtp_t_attn, N, kv, n_embd, dk, mtp_attn_k.data(), mixed, scratch);
+        gpu_gemm_f32(*gpu, mtp_t_attn, N, kv, n_embd, dv, mtp_attn_v.data(), mixed, scratch);
+        gpu->rms_norm_heads(dk, static_cast<const float *>(mtp_k_norm.data()), dk,
+                            N * n_head_kv, head_dim, eps);
+        gpu->rope_partial_neox_table({static_cast<const float *>(gpu_rope_tab_cos.data()),
+                                      static_cast<const float *>(gpu_rope_tab_sin.data()),
+                                      dk, N, n_head_kv, head_dim, rotary_dim, cell0});
+        gpu->write_kv_batch({mtp_k_cache.data(), mtp_v_cache.data(), cell0, N, n_ctx,
+                             n_head_kv, head_dim, dk, dv, KvDtype::Fp32, nullptr, nullptr});
     }
 
     void mtp_front_one(const float * R, uint32_t token, size_t cell) {
@@ -3888,8 +3970,8 @@ struct Model::Impl {
             if (mtp_ready) {
                 if (off > 0)
                     mtp_front_one(static_cast<const float *>(mtp_R.data()), tokens[off], off - 1);
-                for (size_t i = 0; i + 1 < m; ++i)
-                    mtp_front_one(d_hc_x + i * hc_dim, tokens[off + i + 1], pos0 + i);
+                if (m > 1)
+                    mtp_front_batch(d_hc_x, tokens + off + 1, m - 1, pos0);
                 gpu->copy_d2d(mtp_R.data(), d_hc_x + (m - 1) * hc_dim,
                               hc_dim * sizeof(float));
             }

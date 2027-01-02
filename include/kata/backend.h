@@ -577,6 +577,9 @@ public:
     virtual void hc_gate_mix_batch(const float * xn, const float * gate, float * out,
                                    size_t m, size_t n_embd, size_t n_streams,
                                    float scale) const {}
+    // dst[m][n_streams][cols] += src[m][cols] broadcast over streams.
+    virtual void add_broadcast_rows(const float * src, float * dst, size_t m, size_t cols,
+                                    size_t n_streams) const {}
     // Down output is [m][n_silu] followed by packed [m][n_down-n_silu] inject rows.
     virtual void hc_down_silu_q8_0_batch(const void * w_q8_0, const float * x, float * out,
                                          size_t m, size_t n_down, size_t n_silu, size_t cols,

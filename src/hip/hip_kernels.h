@@ -27,6 +27,8 @@ void silu_mul(hipStream_t stream, const float * gate, const float * up,
               float * out, size_t n);
 
 void vec_add(hipStream_t stream, float * dst, const float * src, size_t n);
+void add_broadcast_rows(hipStream_t stream, const float * src, float * dst, size_t m,
+                        size_t cols, size_t n_streams);
 
 void quantize_q8_K(hipStream_t stream, const float * src, void * dst_q8_K, size_t cols);
 

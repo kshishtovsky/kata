@@ -293,6 +293,17 @@ __global__ void vec_add_kernel(float * __restrict__ dst,
     dst[i] += src[i];
 }
 
+__global__ void add_broadcast_rows_kernel(float * __restrict__ dst,
+                                          const float * __restrict__ src,
+                                          size_t total, size_t cols, size_t n_streams) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const size_t row_span = cols * n_streams;
+    const size_t tok = i / row_span;
+    const size_t c = i - (i / cols) * cols;
+    dst[i] += src[tok * cols + c];
+}
+
 __global__ void quantize_q8_K_kernel(const float * __restrict__ src,
                                      kata::block_q8_K * __restrict__ dst,
                                      size_t nb) {
@@ -2838,6 +2849,16 @@ void vec_add(hipStream_t stream, float * dst, const float * src, size_t n) {
     const unsigned int blocks = static_cast<unsigned int>((n + threads - 1) / threads);
     hipLaunchKernelGGL(vec_add_kernel, dim3(blocks), dim3(threads),
                        0, stream, dst, src, n);
+}
+
+void add_broadcast_rows(hipStream_t stream, const float * src, float * dst, size_t m,
+                        size_t cols, size_t n_streams) {
+    if (m == 0 || cols == 0 || n_streams == 0) return;
+    const size_t total = m * cols * n_streams;
+    const unsigned int threads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + threads - 1) / threads);
+    hipLaunchKernelGGL(add_broadcast_rows_kernel, dim3(blocks), dim3(threads), 0, stream,
+                       dst, src, total, cols, n_streams);
 }
 
 void quantize_q8_K(hipStream_t stream, const float * src, void * dst_q8_K, size_t cols) {

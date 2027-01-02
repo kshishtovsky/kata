@@ -242,6 +242,11 @@ public:
         hip_kernels::vec_add(stream_, a.dst, a.src, a.n);
     }
 
+    void add_broadcast_rows(const float * src, float * dst, size_t m, size_t cols,
+                            size_t n_streams) const override {
+        hip_kernels::add_broadcast_rows(stream_, src, dst, m, cols, n_streams);
+    }
+
     void quantize_q8_K(const float * src, void * dst_q8_K, size_t cols) const override {
         hip_kernels::quantize_q8_K(stream_, src, dst_q8_K, cols);
     }

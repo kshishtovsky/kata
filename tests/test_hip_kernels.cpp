@@ -4923,3 +4923,27 @@ TEST(HipKernels, MultiTokenEpiloguesMatchSingleBitwise) {
         EXPECT_EQ(diffs_xn, 0u);
     }
 }
+
+TEST(HipKernels, AddBroadcastRowsAddsPerTokenSourceToAllStreams) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend";
+    const size_t m = 3, cols = 512, streams = 4;
+    std::vector<float> src(m * cols), dst(m * streams * cols), want;
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<float>(i % 17) * 0.25f - 1.0f;
+    for (size_t i = 0; i < dst.size(); ++i) dst[i] = static_cast<float>(i % 7) * 0.5f;
+    want = dst;
+    for (size_t t = 0; t < m; ++t)
+        for (size_t s = 0; s < streams; ++s)
+            for (size_t c = 0; c < cols; ++c)
+                want[(t * streams + s) * cols + c] += src[t * cols + c];
+    auto dsrc = gpu->alloc_buffer(src.size() * sizeof(float));
+    auto ddst = gpu->alloc_buffer(dst.size() * sizeof(float));
+    dsrc.upload(src.data(), dsrc.bytes());
+    ddst.upload(dst.data(), ddst.bytes());
+    gpu->add_broadcast_rows(static_cast<const float *>(dsrc.data()),
+                            static_cast<float *>(ddst.data()), m, cols, streams);
+    gpu->synchronize();
+    std::vector<float> got(dst.size());
+    ddst.download(got.data(), got.size() * sizeof(float));
+    for (size_t i = 0; i < got.size(); ++i) ASSERT_EQ(got[i], want[i]) << i;
+}
