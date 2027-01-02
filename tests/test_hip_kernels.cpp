@@ -2552,11 +2552,11 @@ TEST(HipKernels, MoePrefillWmmaGateUpDownMatchDoubleReference) {
     if (!gpu) GTEST_SKIP() << "no GPU backend available";
 
     const size_t n_exp = 4, m = 16;
-    // Hot/cold split boundaries: 129 starts the 256-token kernel, 256 is a
-    // full 256 tile, 257 spills into a second token tile, 0 stays empty.
-    const std::vector<uint32_t> counts = {129, 256, 257, 0};
-    const std::vector<uint32_t> offsets = {0, 129, 385, 642};
-    const size_t pairs = 642, max_cnt = 257;
+    // Expert 3 has 70 routed tokens so the M=64 gate/up and down kernels
+    // traverse tok0=0 and tok0=64 (the second 32-token half).
+    const std::vector<uint32_t> counts = {5, 20, 0, 70};
+    const std::vector<uint32_t> offsets = {0, 5, 25, 25};
+    const size_t pairs = 95, max_cnt = 70;
     std::vector<uint32_t> tok(pairs);
     for (size_t i = 0; i < pairs; ++i) tok[i] = static_cast<uint32_t>((i * 5 + 3) % m);
 
