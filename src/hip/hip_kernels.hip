@@ -10455,6 +10455,7 @@ __global__ void moe_prefill_gate_up_typed_kernel(
         wmma_fp32x8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
         wmma_fp32x8 cg[4] = {zero, zero, zero, zero};
         wmma_fp32x8 cu[4] = {zero, zero, zero, zero};
+        const bool small = (cnt - tok0) <= 32;
         const int total_steps = nb * 4;
         for (int step = 0; step < total_steps; ++step) {
             const int bb = step >> 2;
@@ -10518,7 +10519,27 @@ __global__ void moe_prefill_gate_up_typed_kernel(
             }
             __syncthreads();
             const int m_tile = wave * 16;
-            if (!skip_empty_tokens || tok0 + m_tile < cnt) {
+            if (small) {
+                const int tg = wave >> 2;
+                const int jj = wave & 3;
+                const int smt = tg * 16;
+                if (!skip_empty_tokens || tok0 + smt < cnt) {
+                    const int a_row = smt + (lane & 15);
+                    const int b_row = jj * 16 + (lane & 15);
+                    #pragma unroll
+                    for (int kk = 0; kk < 64; kk += 16) {
+                        wmma_fp16x16 af, bf, bu;
+                        #pragma unroll
+                        for (int i = 0; i < 16; ++i) {
+                            af[i] = sa[a_row][kk + i];
+                            bf[i] = sbg[b_row][kk + i];
+                            bu[i] = sbu[b_row][kk + i];
+                        }
+                        cg[0] = wmma_f16_16x16x16(af, bf, cg[0]);
+                        cu[0] = wmma_f16_16x16x16(af, bu, cu[0]);
+                    }
+                }
+            } else if (!skip_empty_tokens || tok0 + m_tile < cnt) {
                 const int a_row = m_tile + (lane & 15);
                 #pragma unroll
                 for (int kk = 0; kk < 64; kk += 16) {
@@ -10542,6 +10563,27 @@ __global__ void moe_prefill_gate_up_typed_kernel(
             __syncthreads();
         }
         const int m_tile = wave * 16;
+        if (small) {
+            const int tg = wave >> 2;
+            const int jj = wave & 3;
+            const int smt = tg * 16;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int m_out = tok0 + smt + 2 * i + (lane >> 4);
+                if (m_out < cnt) {
+                    const int col = row0 + jj * 16 + (lane & 15);
+                    if (col < rows) {
+                        const float g = cg[0][i];
+                        const float v = (g / (1.0f + expf(-g))) * cu[0][i];
+                        if (out_is_f16)
+                            static_cast<_Float16 *>(out_all)[(off + m_out) * rows + col] =
+                                static_cast<_Float16>(v);
+                        else
+                            static_cast<float *>(out_all)[(off + m_out) * rows + col] = v;
+                    }
+                }
+            }
+        } else {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int m_out = tok0 + m_tile + 2 * i + (lane >> 4);
@@ -10560,6 +10602,7 @@ __global__ void moe_prefill_gate_up_typed_kernel(
                     }
                 }
             }
+        }
         }
         __syncthreads();
     }
@@ -10597,6 +10640,7 @@ __global__ void moe_prefill_down_typed_kernel(
         wmma_fp32x8 acc[8];
         #pragma unroll
         for (int nt = 0; nt < 8; ++nt) acc[nt] = {0, 0, 0, 0, 0, 0, 0, 0};
+        const bool small = (cnt - tok0) <= 32;
         const int at_t = tid >> 1;
         const int at_q = tid & 1;
         const int total_steps = nb * 4;
@@ -10643,7 +10687,23 @@ __global__ void moe_prefill_down_typed_kernel(
             }
             __syncthreads();
             const int m_tile = wave * 16;
-            if (!skip_empty_tokens || tok0 + m_tile < cnt) {
+            if (small) {
+                const int b_row = wave * 16 + (lane & 15);
+                #pragma unroll
+                for (int kk = 0; kk < 64; kk += 16) {
+                    wmma_fp16x16 bf;
+                    #pragma unroll
+                    for (int i = 0; i < 16; ++i) bf[i] = sb[b_row][kk + i];
+                    #pragma unroll
+                    for (int tg = 0; tg < 2; ++tg) {
+                        const int a_row = tg * 16 + (lane & 15);
+                        wmma_fp16x16 af;
+                        #pragma unroll
+                        for (int i = 0; i < 16; ++i) af[i] = sa[a_row][kk + i];
+                        acc[tg] = wmma_f16_16x16x16(af, bf, acc[tg]);
+                    }
+                }
+            } else if (!skip_empty_tokens || tok0 + m_tile < cnt) {
                 const int a_row = m_tile + (lane & 15);
                 #pragma unroll
                 for (int kk = 0; kk < 64; kk += 16) {
@@ -10663,6 +10723,16 @@ __global__ void moe_prefill_down_typed_kernel(
             __syncthreads();
         }
         const int m_tile = wave * 16;
+        if (small) {
+            const int col = row0 + wave * 16 + (lane & 15);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int m0 = tok0 + 2 * i + (lane >> 4);
+                if (m0 < cnt && col < rows) out_all[(off + m0) * rows + col] = acc[0][i];
+                const int m1 = tok0 + 16 + 2 * i + (lane >> 4);
+                if (m1 < cnt && col < rows) out_all[(off + m1) * rows + col] = acc[1][i];
+            }
+        } else {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int m_out = tok0 + m_tile + 2 * i + (lane >> 4);
@@ -10673,6 +10743,7 @@ __global__ void moe_prefill_down_typed_kernel(
                     if (col < rows) out_all[(off + m_out) * rows + col] = acc[nt][i];
                 }
             }
+        }
         }
         __syncthreads();
     }
