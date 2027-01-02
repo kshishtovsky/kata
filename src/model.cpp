@@ -532,8 +532,9 @@ struct Model::Impl {
 
         // 1024 measured 253.6 tok/s vs 231.8 at 512 on a 544-token prompt: the
         // per-layer expert buckets get twice as many rows, so the small-m GEMM
-        // penalty is paid on half as many calls.
-        ubatch = std::min<size_t>(n_ctx, 1024);
+        // penalty is paid on half as many calls. Qwen4 prefill trades moe for
+        // attn/gdn at 4096 and gates the large-chunk GDN WMMA path on it.
+        ubatch = std::min<size_t>(n_ctx, is_qwen4exp ? 4096 : 1024);
         dump_pos = cfg.dump_pos;
         if (cfg.ubatch != 0) {
             ubatch = std::max<size_t>(1, cfg.ubatch);
