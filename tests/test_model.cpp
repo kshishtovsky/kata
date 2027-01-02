@@ -532,3 +532,52 @@ TEST(Model, Qwen4VerifyDraftsBeyondQsa2051WindowMatchesSerial) {
     }
 }
 
+// Repeated identical tokens force duplicate experts across verifier rows;
+// the batched MoE grouping must stay deterministic across fresh runs.
+TEST(Model, Qwen4VerifyDraftsRepeatedTokensDeterministic) {
+    const char * qm = std::getenv("KATA_TEST_Q4_MODEL");
+    const char * qp = std::getenv("KATA_TEST_Q4_PLE");
+    if (!qm || !qp) GTEST_SKIP() << "set KATA_TEST_Q4_MODEL and KATA_TEST_Q4_PLE";
+    kata::Config c;
+    c.placement.fixed = kata::Device::Gpu;
+    c.placement.kv = kata::Device::Gpu;
+    c.placement.experts = kata::Device::Gpu;
+    c.placement.experts_on_gpu = 0;
+    c.placement.router = kata::Device::Gpu;
+    c.gpu_kv_dtype = kata::KvDtype::Int4;
+    c.ubatch = 4096;
+    c.gpu_argmax = false;
+    kata::Model m(c);
+    m.load(qm, 4096, qp);
+    auto am = [&](const float * lp) -> uint32_t {
+        uint32_t best = 0;
+        for (size_t i = 1; i < m.n_vocab(); ++i) if (lp[i] > lp[best]) best = static_cast<uint32_t>(i);
+        return best;
+    };
+    std::vector<uint32_t> prompt(2100);
+    for (size_t i = 0; i < prompt.size(); ++i)
+        prompt[i] = static_cast<uint32_t>(1000 + (i % 100));
+    auto run = [&]() {
+        std::vector<uint32_t> out;
+        m.reset();
+        kata::ModelState st;
+        const float * lp = m.prefill(prompt.data(), prompt.size(), st);
+        uint32_t last = am(lp);
+        out.push_back(last);
+        for (int r = 0; r < 8; ++r) {
+            std::vector<uint32_t> drafts(4, last);
+            std::vector<uint32_t> acc;
+            size_t ad = 0;
+            lp = m.verify_drafts(last, st, drafts, acc, &ad);
+            EXPECT_FALSE(acc.empty());
+            if (acc.empty()) break;
+            out.insert(out.end(), acc.begin(), acc.end());
+            last = acc.back();
+        }
+        return out;
+    };
+    const auto a = run();
+    const auto b = run();
+    EXPECT_EQ(a, b);
+}
+
