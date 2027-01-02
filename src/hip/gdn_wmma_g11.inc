@@ -55,6 +55,25 @@ __device__ __forceinline__ GwSel gw_sel(int hi) {
     return hi ? GwSel{0x01000504u, 0x03020706u} : GwSel{0x05040100u, 0x07060302u};
 }
 template <bool Scale>
+__device__ __forceinline__ gw_h16 gw_acc_to_b1(gw_f8 x, GwSel ps) {
+    unsigned wh[8];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const float x0 = (Scale ? x[2 * m] * GW_SC : x[2 * m]);
+        const float x1 = (Scale ? x[2 * m + 1] * GW_SC : x[2 * m + 1]);
+        const gw_h2 ph = {(_Float16)x0, (_Float16)x1};
+        const unsigned oh = __builtin_bit_cast(unsigned, ph);
+#if KATA_HAS_WMMA
+        const unsigned xh = __builtin_amdgcn_permlanex16(oh, oh, 0x76543210u, 0xfedcba98u, false, false);
+#else
+        const unsigned xh = oh;
+#endif
+        wh[2 * m] = __builtin_amdgcn_perm(xh, oh, ps.even);
+        wh[2 * m + 1] = __builtin_amdgcn_perm(xh, oh, ps.odd);
+    }
+    return __builtin_bit_cast(gw_h16, wh);
+}
+template <bool Scale>
 __device__ __forceinline__ void gw_acc_to_b2(gw_f8 x, GwSel ps, gw_h16 &bh, gw_h16 &bl) {
     unsigned wh[8], wl[8];
 #pragma unroll
@@ -124,7 +143,7 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep_kernel(
         const float *ht = h + (ok ? t0 + c : 0) * GW_C;
 #pragma unroll
         for (int j = 0; j < GW_S / 16; ++j) {
-            gw_h16 kah, kal, qah, qal;
+            gw_h16 kah, qah;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const gw_f4 k4 = *reinterpret_cast<const gw_f4 *>(ht + GW_HK * GW_S + qh * GW_S + 16 * j + 4 * i);
@@ -133,19 +152,12 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep_kernel(
                 for (int e = 0; e < 4; ++e) {
                     const float kv = (ok ? k4[e] : 0.0f) * GW_SC;
                     const float qv = (ok ? q4[e] : 0.0f) * GW_SC;
-                    const _Float16 kh = (_Float16)kv, qh_ = (_Float16)qv;
-                    kah[4 * i + e] = kh;
-                    kal[4 * i + e] = (_Float16)(kv - (float)kh);
-                    qah[4 * i + e] = qh_;
-                    qal[4 * i + e] = (_Float16)(qv - (float)qh_);
+                    kah[4 * i + e] = (_Float16)kv;
+                    qah[4 * i + e] = (_Float16)qv;
                 }
             }
             kk = gw_mma(kah, kah, kk);
-            kk = gw_mma(kah, kal, kk);
-            kk = gw_mma(kal, kah, kk);
             qk = gw_mma(qah, kah, qk);
-            qk = gw_mma(qah, kal, qk);
-            qk = gw_mma(qal, kah, qk);
         }
         #pragma unroll
         for (int v = 0; v < 8; ++v) { kk[v] *= GW_INV2; qk[v] *= GW_INV2; }
@@ -169,9 +181,7 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep_kernel(
         const int t = 2 * v + hi;
         sa[w][t * GW_CK + c] = c < t ? sb[w][t] * __expf(sg[w][t] - sg[w][c]) * kk[v] : 0.0f;
         const float pv = (c <= t ? __expf(sg[w][t] - sg[w][c]) * qk[v] : 0.0f) * GW_SC;
-        const _Float16 ph = (_Float16)pv;
-        out[2 * TP_STRIDE + t * GW_CK + c] = ph;
-        out[3 * TP_STRIDE + t * GW_CK + c] = (_Float16)(pv - (float)ph);
+        out[2 * TP_STRIDE + t * GW_CK + c] = (_Float16)pv;
     }
     gw_lds_wait();
     if (l < GW_CK) {
@@ -183,9 +193,7 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep_kernel(
             for (int k = 0; k < t; ++k) v = fmaf(-sa[w][t * GW_CK + k], tc[k], v);
             tc[t] = v;
             const float vs = v * GW_SC;
-            const _Float16 th = (_Float16)vs;
-            out[t * GW_CK + c] = th;
-            out[TP_STRIDE + t * GW_CK + c] = (_Float16)(vs - (float)th);
+            out[t * GW_CK + c] = (_Float16)vs;
         }
     }
 }
@@ -233,8 +241,8 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(
         const float *__restrict__ z, const float *__restrict__ gamma,
         const unsigned *__restrict__ tp, float eps, float *__restrict__ out,
         int64_t T, int64_t zs) {
-    __shared__ __attribute__((aligned(16))) _Float16 skh[GW_CK * GW_KP], skl[GW_CK * GW_KP],
-        sqh[GW_CK * GW_KP], sql[GW_CK * GW_KP], skth[GW_S * GW_CK], sktl[GW_S * GW_CK],
+    __shared__ __attribute__((aligned(16))) _Float16 skh[GW_CK * GW_KP],
+        sqh[GW_CK * GW_KP], skth[GW_S * GW_CK],
         stp[4 * GW_CK * GW_CK];
     __shared__ __attribute__((aligned(16))) float sv[GW_CK * GW_S], so[GW_CK * GW_S],
         sn[GW_CK * GW_NW];
@@ -271,23 +279,18 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(
     };
     for (int64_t t0 = 0; t0 < T; t0 += GW_CK) {
         {
-            gw_h8 kh, kl, qq, ql;
+            gw_h8 kh, qq;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const float kf = (i < 4 ? cur.k0[i] : cur.k1[i - 4]) * GW_SC;
                 const float qf = (i < 4 ? cur.q0[i] : cur.q1[i - 4]) * GW_SC;
                 const _Float16 hk = (_Float16)kf, hq = (_Float16)qf;
                 kh[i] = hk;
-                kl[i] = (_Float16)(kf - (float)hk);
                 qq[i] = hq;
-                ql[i] = (_Float16)(qf - (float)hq);
                 skth[(sr + i) * GW_CK + st] = kh[i];
-                sktl[(sr + i) * GW_CK + st] = kl[i];
             }
             *reinterpret_cast<uint4 *>(&skh[st * GW_KP + sr]) = __builtin_bit_cast(uint4, kh);
-            *reinterpret_cast<uint4 *>(&skl[st * GW_KP + sr]) = __builtin_bit_cast(uint4, kl);
             *reinterpret_cast<uint4 *>(&sqh[st * GW_KP + sr]) = __builtin_bit_cast(uint4, qq);
-            *reinterpret_cast<uint4 *>(&sql[st * GW_KP + sr]) = __builtin_bit_cast(uint4, ql);
             *reinterpret_cast<gw_f4 *>(&sv[st * GW_S + sr]) = cur.v0;
             *reinterpret_cast<gw_f4 *>(&sv[st * GW_S + sr + 4]) = cur.v1;
             unsigned *stpw = reinterpret_cast<unsigned *>(stp);
@@ -319,18 +322,11 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(
         gw_f8 x = {}, qs = {};
 #pragma unroll
         for (int j = 0; j < GW_S / 16; ++j) {
-            gw_h16 bh, bl;
-            gw_acc_to_b2<true>(s[j], ps, bh, bl);
+            const gw_h16 bh = gw_acc_to_b1<true>(s[j], ps);
             const gw_h16 khv = gw_ld(skh + c * GW_KP + 16 * j);
-            const gw_h16 klv = gw_ld(skl + c * GW_KP + 16 * j);
             const gw_h16 qhv = gw_ld(sqh + c * GW_KP + 16 * j);
-            const gw_h16 qlv = gw_ld(sql + c * GW_KP + 16 * j);
             x = gw_mma(khv, bh, x);
-            x = gw_mma(khv, bl, x);
-            x = gw_mma(klv, bh, x);
             qs = gw_mma(qhv, bh, qs);
-            qs = gw_mma(qhv, bl, qs);
-            qs = gw_mma(qlv, bh, qs);
         }
         #pragma unroll
         for (int v = 0; v < 8; ++v) { x[v] *= GW_INV2; qs[v] *= GW_INV2; }
@@ -340,23 +336,17 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(
             const int t = 2 * v + hi;
             y[v] = sb[t] * (sv[t * GW_S + col] - __expf(sg[t]) * x[v]);
         }
-        gw_h16 yh, yl;
-        gw_acc_to_b2<true>(y, ps, yh, yl);
-        const gw_h16 thv = gw_ld(th_ + c * GW_CK), tlv = gw_ld(tl_ + c * GW_CK);
+        const gw_h16 yh = gw_acc_to_b1<true>(y, ps);
+        const gw_h16 thv = gw_ld(th_ + c * GW_CK);
         gw_f8 d = gw_mma(thv, yh, gw_f8{});
-        d = gw_mma(thv, yl, d);
-        d = gw_mma(tlv, yh, d);
         #pragma unroll
         for (int v = 0; v < 8; ++v) d[v] *= GW_INV2;
         gw_f8 o;
 #pragma unroll
         for (int v = 0; v < 8; ++v) o[v] = __expf(sg[2 * v + hi]) * qs[v];
-        gw_h16 dh, dl;
-        gw_acc_to_b2<true>(d, ps, dh, dl);
-        const gw_h16 phv = gw_ld(ph_ + c * GW_CK), plv = gw_ld(pl_ + c * GW_CK);
+        const gw_h16 dh = gw_acc_to_b1<true>(d, ps);
+        const gw_h16 phv = gw_ld(ph_ + c * GW_CK);
         gw_f8 oadd = gw_mma(phv, dh, gw_f8{});
-        oadd = gw_mma(phv, dl, oadd);
-        oadd = gw_mma(plv, dh, oadd);
         #pragma unroll
         for (int v = 0; v < 8; ++v) o[v] += oadd[v] * GW_INV2;
 #pragma unroll
@@ -371,16 +361,12 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(
         gw_f8 dd;
 #pragma unroll
         for (int v = 0; v < 8; ++v) dd[v] = __expf(gl - sg[2 * v + hi]) * d[v];
-        gw_h16 dbh, dbl;
-        gw_acc_to_b2<true>(dd, ps, dbh, dbl);
+        const gw_h16 dbh = gw_acc_to_b1<true>(dd, ps);
         const float eg = __expf(gl);
 #pragma unroll
         for (int j = 0; j < GW_S / 16; ++j) {
             const gw_h16 khv = gw_ld(skth + (16 * j + c) * GW_CK);
-            const gw_h16 klv = gw_ld(sktl + (16 * j + c) * GW_CK);
             gw_f8 upd = gw_mma(khv, dbh, gw_f8{});
-            upd = gw_mma(khv, dbl, upd);
-            upd = gw_mma(klv, dbh, upd);
             #pragma unroll
             for (int v = 0; v < 8; ++v) s[j][v] = s[j][v] * eg + upd[v] * GW_INV2;
         }
