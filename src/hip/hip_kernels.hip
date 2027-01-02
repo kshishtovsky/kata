@@ -11145,6 +11145,78 @@ __global__ void moe_expert_gate_up_multi_kernel(const void * const * wg_ptrs,
     const auto * x = static_cast<const kata::block_q8_K *>(x_q8);
     const int grp = wlane >> 3;
     const int l8 = wlane & 7;
+    if constexpr (MaxP == 2) {
+        if (c < 1 || c > 2) return;
+        if (c == 1) {
+            const uint32_t p0 = pairs[0];
+            const int tok0 = static_cast<int>(p0) / nu;
+            float g0 = 0.0f, u0 = 0.0f;
+            for (int bb = grp; bb < nb; bb += 4) {
+                const kata::block_q8_K & xb0 = x[static_cast<size_t>(tok0) * nb + bb];
+                float pg0 = 0.0f, pu0 = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    const int g = l8 + 8 * k;
+                    IqDecoded8<Type> dwg, dwu;
+                    if (!iq_load8<Type>(wg + bb, g, dwg)) return;
+                    if (!iq_load8<Type>(wu + bb, g, dwu)) return;
+                    const int8_t * xq0 = xb0.qs + g * 8;
+                    pg0 += iq_apply8<Type>(dwg, xq0);
+                    pu0 += iq_apply8<Type>(dwu, xq0);
+                }
+                g0 += pg0 * xb0.d;
+                u0 += pu0 * xb0.d;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                g0 += __shfl_xor_sync(0xffffffffull, g0, off, 32);
+                u0 += __shfl_xor_sync(0xffffffffull, u0, off, 32);
+            }
+            if (wlane == 0) {
+                out_gu[(static_cast<size_t>(p0) * 2) * rows + row] = g0;
+                out_gu[(static_cast<size_t>(p0) * 2 + 1) * rows + row] = u0;
+            }
+            return;
+        }
+        const uint32_t p0 = pairs[0], p1 = pairs[1];
+        const int tok0 = static_cast<int>(p0) / nu;
+        const int tok1 = static_cast<int>(p1) / nu;
+        float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+        for (int bb = grp; bb < nb; bb += 4) {
+            const kata::block_q8_K & xb0 = x[static_cast<size_t>(tok0) * nb + bb];
+            const kata::block_q8_K & xb1 = x[static_cast<size_t>(tok1) * nb + bb];
+            float pg0 = 0.0f, pu0 = 0.0f, pg1 = 0.0f, pu1 = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                const int g = l8 + 8 * k;
+                IqDecoded8<Type> dwg, dwu;
+                if (!iq_load8<Type>(wg + bb, g, dwg)) return;
+                if (!iq_load8<Type>(wu + bb, g, dwu)) return;
+                const int8_t * xq0 = xb0.qs + g * 8;
+                const int8_t * xq1 = xb1.qs + g * 8;
+                pg0 += iq_apply8<Type>(dwg, xq0);
+                pu0 += iq_apply8<Type>(dwu, xq0);
+                pg1 += iq_apply8<Type>(dwg, xq1);
+                pu1 += iq_apply8<Type>(dwu, xq1);
+            }
+            g0 += pg0 * xb0.d;
+            u0 += pu0 * xb0.d;
+            g1 += pg1 * xb1.d;
+            u1 += pu1 * xb1.d;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            g0 += __shfl_xor_sync(0xffffffffull, g0, off, 32);
+            u0 += __shfl_xor_sync(0xffffffffull, u0, off, 32);
+            g1 += __shfl_xor_sync(0xffffffffull, g1, off, 32);
+            u1 += __shfl_xor_sync(0xffffffffull, u1, off, 32);
+        }
+        if (wlane == 0) {
+            out_gu[(static_cast<size_t>(p0) * 2) * rows + row] = g0;
+            out_gu[(static_cast<size_t>(p0) * 2 + 1) * rows + row] = u0;
+            out_gu[(static_cast<size_t>(p1) * 2) * rows + row] = g1;
+            out_gu[(static_cast<size_t>(p1) * 2 + 1) * rows + row] = u1;
+        }
+        return;
+    }
     float accg[MaxP], accu[MaxP];
     for (int p = 0; p < c; ++p) { accg[p] = 0.0f; accu[p] = 0.0f; }
     for (int bb = grp; bb < nb; bb += 4) {
@@ -11209,6 +11281,50 @@ __global__ void moe_expert_down_multi_kernel(const void * const * wd_ptrs,
     using BlkT = typename BlockTypeOf<Type>::T;
     const auto * wd = static_cast<const BlkT *>(wd_ptrs[e]) + static_cast<size_t>(row) * nb;
     const auto * x = static_cast<const kata::block_q8_K *>(x_q8);
+    if constexpr (MaxP == 2) {
+        if (c < 1 || c > 2) return;
+        if (c == 1) {
+            const uint32_t p0 = pairs[0];
+            const kata::block_q8_K * xr0 = x + static_cast<size_t>(p0) * nb;
+            float total0 = 0.0f;
+            for (int b = 0; b < nb; ++b) {
+                IqDecoded8<Type> dw;
+                if (!iq_load8<Type>(wd + b, lane, dw)) return;
+                const kata::block_q8_K & xb0 = xr0[b];
+                float lane_sum0 = iq_apply8<Type>(dw, xb0.qs + lane * 8) * xb0.d;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    lane_sum0 += __shfl_xor_sync(0xffffffffull, lane_sum0, off, 32);
+                total0 += lane_sum0;
+            }
+            if (lane == 0) out_down[static_cast<size_t>(p0) * rows + row] = total0;
+            return;
+        }
+        const uint32_t p0 = pairs[0], p1 = pairs[1];
+        const kata::block_q8_K * xr0 = x + static_cast<size_t>(p0) * nb;
+        const kata::block_q8_K * xr1 = x + static_cast<size_t>(p1) * nb;
+        float total0 = 0.0f, total1 = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            IqDecoded8<Type> dw;
+            if (!iq_load8<Type>(wd + b, lane, dw)) return;
+            const kata::block_q8_K & xb0 = xr0[b];
+            const kata::block_q8_K & xb1 = xr1[b];
+            float lane_sum0 = iq_apply8<Type>(dw, xb0.qs + lane * 8) * xb0.d;
+            float lane_sum1 = iq_apply8<Type>(dw, xb1.qs + lane * 8) * xb1.d;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                lane_sum0 += __shfl_xor_sync(0xffffffffull, lane_sum0, off, 32);
+                lane_sum1 += __shfl_xor_sync(0xffffffffull, lane_sum1, off, 32);
+            }
+            total0 += lane_sum0;
+            total1 += lane_sum1;
+        }
+        if (lane == 0) {
+            out_down[static_cast<size_t>(p0) * rows + row] = total0;
+            out_down[static_cast<size_t>(p1) * rows + row] = total1;
+        }
+        return;
+    }
     float total[MaxP];
     for (int p = 0; p < c; ++p) total[p] = 0.0f;
     for (int b = 0; b < nb; ++b) {
