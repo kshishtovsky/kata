@@ -4330,6 +4330,112 @@ TEST(HipKernels, MoeDecodeWarpRowsMatchesLegacy) {
     }
 }
 
+TEST(HipKernels, MoeMultiSharedExpertGateUpDownMatchesSerial) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu || !gpu->supports_device_moe()) GTEST_SKIP() << "no GPU device-MoE backend";
+    const size_t n_exp = 2, n_used = 1, n_embd = 1024, n_ff = 512, T = 2;
+    std::mt19937 rng(4242);
+    struct Slab { kata::DeviceBuffer data, ptrs; };
+    auto slab_iq2 = [&](size_t rows, size_t cols) {
+        const size_t nb = cols / 256;
+        const size_t slab_bytes = rows * nb * sizeof(kata::block_iq2_xxs);
+        std::vector<uint8_t> bytes(n_exp * slab_bytes);
+        for (size_t i = 0; i < n_exp * rows * nb; ++i) {
+            kata::block_iq2_xxs b;
+            b.d = 0x3c00;
+            for (uint16_t & q : b.qs) q = static_cast<uint16_t>(rng());
+            std::memcpy(bytes.data() + i * sizeof(b), &b, sizeof(b));
+        }
+        auto data = gpu->alloc_buffer(bytes.size());
+        data.upload(bytes.data(), bytes.size());
+        auto ptrs = gpu->alloc_buffer(n_exp * sizeof(void *));
+        uint8_t * base = static_cast<uint8_t *>(data.data());
+        std::vector<const void *> pv(n_exp);
+        for (size_t e = 0; e < n_exp; ++e) pv[e] = base + e * slab_bytes;
+        ptrs.upload(pv.data(), pv.size() * sizeof(void *));
+        return Slab{std::move(data), std::move(ptrs)};
+    };
+    auto g_slab = slab_iq2(n_ff, n_embd);
+    auto u_slab = slab_iq2(n_ff, n_embd);
+    auto d_slab = slab_iq2(n_embd, n_ff);
+    std::vector<float> gate_inp(n_exp * n_embd);
+    for (size_t d = 0; d < n_embd; ++d) {
+        gate_inp[d] = 1.0f;
+        gate_inp[n_embd + d] = -1.0f;
+    }
+    std::vector<float> x(T * n_embd);
+    for (float & v : x) v = 0.25f * static_cast<float>((rng() % 9) - 4);
+    auto d_gate = gpu->alloc_buffer(gate_inp.size() * sizeof(float));
+    auto d_in = gpu->alloc_buffer(x.size() * sizeof(float));
+    auto d_out_m = gpu->alloc_buffer(T * n_embd * sizeof(float));
+    d_gate.upload(gate_inp.data(), gate_inp.size() * sizeof(float));
+    d_in.upload(x.data(), x.size() * sizeof(float));
+
+    auto d_aq = gpu->alloc_buffer((n_embd / 256) * sizeof(kata::block_q8_K));
+    auto d_aq_down = gpu->alloc_buffer((n_ff / 256) * sizeof(kata::block_q8_K));
+    auto d_gu = gpu->alloc_buffer(2 * n_ff * sizeof(float));
+    auto d_down = gpu->alloc_buffer(n_embd * sizeof(float));
+    auto d_scratch = gpu->alloc_buffer(65536);
+    std::vector<float> serial(T * n_embd);
+    for (size_t t = 0; t < T; ++t) {
+        auto d_out_s = gpu->alloc_buffer(n_embd * sizeof(float));
+        kata::MoeGpuLayerArgs a{};
+        a.n_expert = n_exp;
+        a.n_expert_used = n_used;
+        a.n_embd = n_embd;
+        a.n_ff_exp = n_ff;
+        a.t_ge = a.t_ue = a.t_de = 16;
+        a.sigmoid_gate = false;
+        a.quantize_in = true;
+        a.gate_inp = static_cast<const float *>(d_gate.data());
+        a.exp_probs_b = nullptr;
+        a.exp_gate_ptrs = static_cast<const void * const *>(g_slab.ptrs.data());
+        a.exp_up_ptrs = static_cast<const void * const *>(u_slab.ptrs.data());
+        a.exp_down_ptrs = static_cast<const void * const *>(d_slab.ptrs.data());
+        a.d_in = static_cast<const float *>(d_in.data()) + t * n_embd;
+        a.d_out = static_cast<float *>(d_out_s.data());
+        a.d_aq = d_aq.data();
+        a.d_gu = static_cast<float *>(d_gu.data());
+        a.d_down = static_cast<float *>(d_down.data());
+        a.d_aq_down = d_aq_down.data();
+        a.d_scratch = d_scratch.data();
+        a.min_weight = 0.0f;
+        gpu->moe_gpu_layer(a);
+        gpu->synchronize();
+        d_out_s.download(serial.data() + t * n_embd, n_embd * sizeof(float));
+    }
+
+    auto d_aq_rows = gpu->alloc_buffer(T * (n_embd / 256) * sizeof(kata::block_q8_K));
+    auto d_ws = gpu->alloc_buffer(4 * 1024 * 1024);
+    kata::MoeGpuMultiArgs ma{};
+    ma.tokens = T;
+    ma.n_expert = n_exp;
+    ma.n_expert_used = n_used;
+    ma.n_embd = n_embd;
+    ma.n_ff_exp = n_ff;
+    ma.t_ge = ma.t_ue = ma.t_de = 16;
+    ma.sigmoid_gate = false;
+    ma.gate_inp = static_cast<const float *>(d_gate.data());
+    ma.exp_probs_b = nullptr;
+    ma.exp_gate_ptrs = static_cast<const void * const *>(g_slab.ptrs.data());
+    ma.exp_up_ptrs = static_cast<const void * const *>(u_slab.ptrs.data());
+    ma.exp_down_ptrs = static_cast<const void * const *>(d_slab.ptrs.data());
+    ma.d_in = static_cast<const float *>(d_in.data());
+    ma.d_out = static_cast<float *>(d_out_m.data());
+    ma.d_aq = d_aq_rows.data();
+    ma.workspace = d_ws.data();
+    ma.workspace_bytes = 4 * 1024 * 1024;
+    ma.min_weight = 0.0f;
+    ASSERT_TRUE(gpu->moe_gpu_layer_multi(ma));
+    gpu->synchronize();
+    std::vector<float> multi(T * n_embd);
+    d_out_m.download(multi.data(), multi.size() * sizeof(float));
+    for (size_t i = 0; i < multi.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(multi[i]));
+        EXPECT_NEAR(multi[i], serial[i], 5e-4f * std::max(1.0f, std::fabs(serial[i]))) << "i=" << i;
+    }
+}
+
 TEST(HipKernels, MoeGateUpIqPairDequantMatchesLegacy) {
     const kata::Backend * gpu = kata::gpu_backend();
     if (!gpu) GTEST_SKIP() << "no GPU backend available";
