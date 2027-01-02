@@ -11119,7 +11119,7 @@ __global__ void moe_group_experts_multi_kernel(const uint32_t * __restrict__ pai
     }
 }
 
-template <int Type>
+template <int Type, int MaxP>
 __global__ void moe_expert_gate_up_multi_kernel(const void * const * wg_ptrs,
                                                 const void * const * wu_ptrs,
                                                 const uint32_t * __restrict__ unique_ids,
@@ -11137,6 +11137,7 @@ __global__ void moe_expert_gate_up_multi_kernel(const void * const * wg_ptrs,
     if (row >= rows) return;
     const uint32_t e = unique_ids[uid];
     const int c = static_cast<int>(unique_counts[uid]);
+    if (c > MaxP) return;
     const uint32_t * pairs = unique_pairs + uid * 16;
     using BlkT = typename BlockTypeOf<Type>::T;
     const auto * wg = static_cast<const BlkT *>(wg_ptrs[e]) + static_cast<size_t>(row) * nb;
@@ -11144,10 +11145,10 @@ __global__ void moe_expert_gate_up_multi_kernel(const void * const * wg_ptrs,
     const auto * x = static_cast<const kata::block_q8_K *>(x_q8);
     const int grp = wlane >> 3;
     const int l8 = wlane & 7;
-    float accg[16], accu[16];
+    float accg[MaxP], accu[MaxP];
     for (int p = 0; p < c; ++p) { accg[p] = 0.0f; accu[p] = 0.0f; }
     for (int bb = grp; bb < nb; bb += 4) {
-        float partg[16], partu[16];
+        float partg[MaxP], partu[MaxP];
         for (int p = 0; p < c; ++p) { partg[p] = 0.0f; partu[p] = 0.0f; }
         for (int k = 0; k < 4; ++k) {
             const int g = l8 + 8 * k;
@@ -11185,7 +11186,7 @@ __global__ void moe_expert_gate_up_multi_kernel(const void * const * wg_ptrs,
     }
 }
 
-template <int Type>
+template <int Type, int MaxP>
 __global__ void moe_expert_down_multi_kernel(const void * const * wd_ptrs,
                                              const uint32_t * __restrict__ unique_ids,
                                              const uint32_t * __restrict__ unique_counts,
@@ -11203,11 +11204,12 @@ __global__ void moe_expert_down_multi_kernel(const void * const * wd_ptrs,
     if (row >= rows) return;
     const uint32_t e = unique_ids[uid];
     const int c = static_cast<int>(unique_counts[uid]);
+    if (c > MaxP) return;
     const uint32_t * pairs = unique_pairs + uid * 16;
     using BlkT = typename BlockTypeOf<Type>::T;
     const auto * wd = static_cast<const BlkT *>(wd_ptrs[e]) + static_cast<size_t>(row) * nb;
     const auto * x = static_cast<const kata::block_q8_K *>(x_q8);
-    float total[16];
+    float total[MaxP];
     for (int p = 0; p < c; ++p) total[p] = 0.0f;
     for (int b = 0; b < nb; ++b) {
         IqDecoded8<Type> dw;
@@ -11439,40 +11441,50 @@ bool moe_gpu_layer_multi(hipStream_t stream, const kata::MoeGpuMultiArgs & a) {
 
     const unsigned int ux = static_cast<unsigned int>((a.n_ff_exp + 7) / 8);
     const unsigned int uy = static_cast<unsigned int>(max_unique);
-    auto launch_gu = [&](auto tag) {
+    auto launch_gu = [&](auto tag, auto mtag) {
         constexpr int Ty = decltype(tag)::value;
-        hipLaunchKernelGGL((moe_expert_gate_up_multi_kernel<Ty>), dim3(ux, uy), dim3(256),
+        constexpr int MP = decltype(mtag)::value;
+        hipLaunchKernelGGL((moe_expert_gate_up_multi_kernel<Ty, MP>), dim3(ux, uy), dim3(256),
                            0, stream, a.exp_gate_ptrs, a.exp_up_ptrs, unique_ids,
                            unique_counts, unique_pairs, n_unique, a.d_aq, d_gu,
                            static_cast<int>(a.n_ff_exp), nb_in, static_cast<int>(nu));
     };
+    auto launch_gu_t = [&](auto tag) {
+        if (T <= 2) launch_gu(tag, std::integral_constant<int, 2>{});
+        else launch_gu(tag, std::integral_constant<int, 16>{});
+    };
     switch (a.t_ge) {
-        case 16: launch_gu(std::integral_constant<int, 16>{}); break;
-        case 17: launch_gu(std::integral_constant<int, 17>{}); break;
-        case 18: launch_gu(std::integral_constant<int, 18>{}); break;
-        case 21: launch_gu(std::integral_constant<int, 21>{}); break;
-        case 22: launch_gu(std::integral_constant<int, 22>{}); break;
-        case 29: launch_gu(std::integral_constant<int, 29>{}); break;
+        case 16: launch_gu_t(std::integral_constant<int, 16>{}); break;
+        case 17: launch_gu_t(std::integral_constant<int, 17>{}); break;
+        case 18: launch_gu_t(std::integral_constant<int, 18>{}); break;
+        case 21: launch_gu_t(std::integral_constant<int, 21>{}); break;
+        case 22: launch_gu_t(std::integral_constant<int, 22>{}); break;
+        case 29: launch_gu_t(std::integral_constant<int, 29>{}); break;
         default: return false;
     }
     hipLaunchKernelGGL(moe_silu_q8_opt_kernel,
                        dim3(static_cast<unsigned int>(nb_down), static_cast<unsigned int>(n_pairs)),
                        dim3(kata::QK_K), 0, stream, d_gu, d_aqd, a.n_ff_exp, pair_w);
     const unsigned int dx = static_cast<unsigned int>((a.n_embd + 7) / 8);
-    auto launch_down = [&](auto tag) {
+    auto launch_down = [&](auto tag, auto mtag) {
         constexpr int Ty = decltype(tag)::value;
-        hipLaunchKernelGGL((moe_expert_down_multi_kernel<Ty>), dim3(dx, uy), dim3(256),
+        constexpr int MP = decltype(mtag)::value;
+        hipLaunchKernelGGL((moe_expert_down_multi_kernel<Ty, MP>), dim3(dx, uy), dim3(256),
                            0, stream, a.exp_down_ptrs, unique_ids, unique_counts,
                            unique_pairs, n_unique, d_aqd, d_down,
                            static_cast<int>(a.n_embd), nb_down, static_cast<int>(nu));
     };
+    auto launch_down_t = [&](auto tag) {
+        if (T <= 2) launch_down(tag, std::integral_constant<int, 2>{});
+        else launch_down(tag, std::integral_constant<int, 16>{});
+    };
     switch (a.t_de) {
-        case 16: launch_down(std::integral_constant<int, 16>{}); break;
-        case 17: launch_down(std::integral_constant<int, 17>{}); break;
-        case 18: launch_down(std::integral_constant<int, 18>{}); break;
-        case 21: launch_down(std::integral_constant<int, 21>{}); break;
-        case 22: launch_down(std::integral_constant<int, 22>{}); break;
-        case 29: launch_down(std::integral_constant<int, 29>{}); break;
+        case 16: launch_down_t(std::integral_constant<int, 16>{}); break;
+        case 17: launch_down_t(std::integral_constant<int, 17>{}); break;
+        case 18: launch_down_t(std::integral_constant<int, 18>{}); break;
+        case 21: launch_down_t(std::integral_constant<int, 21>{}); break;
+        case 22: launch_down_t(std::integral_constant<int, 22>{}); break;
+        case 29: launch_down_t(std::integral_constant<int, 29>{}); break;
         default: return false;
     }
     const unsigned int sum_blocks = static_cast<unsigned int>((a.n_embd + 255) / 256);
