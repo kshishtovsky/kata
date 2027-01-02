@@ -2950,6 +2950,52 @@ void gemv_f32(hipStream_t stream, size_t rows, size_t cols, float * out,
                        dim3(256), 0, stream, rows, cols, out, w, x);
 }
 
+__global__ void gemv_f32_multi_kernel(size_t rows, size_t cols, size_t tokens,
+                                      float * __restrict__ out, size_t out_stride,
+                                      const float * __restrict__ w,
+                                      const float * __restrict__ x) {
+    const size_t r = blockIdx.x;
+    const size_t t = blockIdx.y;
+    if (r >= rows || t >= tokens) return;
+    const float * wr = w + r * cols;
+    const float * xr = x + t * cols;
+    float sum = 0.0f;
+    if ((cols & 3u) == 0u) {
+        const float4 * wr4 = reinterpret_cast<const float4 *>(wr);
+        const float4 * x4 = reinterpret_cast<const float4 *>(xr);
+        const size_t n4 = cols >> 2;
+        for (size_t c = threadIdx.x; c < n4; c += blockDim.x) {
+            const float4 a = wr4[c];
+            const float4 b = x4[c];
+            sum = fmaf(a.x, b.x, sum);
+            sum = fmaf(a.y, b.y, sum);
+            sum = fmaf(a.z, b.z, sum);
+            sum = fmaf(a.w, b.w, sum);
+        }
+    } else {
+        for (size_t c = threadIdx.x; c < cols; c += blockDim.x) {
+            sum += wr[c] * xr[c];
+        }
+    }
+    __shared__ float sdata[256];
+    sdata[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (threadIdx.x < s) sdata[threadIdx.x] += sdata[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[t * out_stride + r] = sdata[0];
+}
+
+bool gemv_f32_multi(hipStream_t stream, size_t tokens, size_t rows, size_t cols, float * out,
+                    size_t out_stride, const float * w, const float * x) {
+    if (tokens == 0 || rows == 0 || cols == 0) return true;
+    hipLaunchKernelGGL(gemv_f32_multi_kernel,
+                       dim3(static_cast<unsigned int>(rows), static_cast<unsigned int>(tokens)),
+                       dim3(256), 0, stream, rows, cols, tokens, out, out_stride, w, x);
+    return true;
+}
+
 void moe_weighted_sum(hipStream_t stream, size_t count, size_t cols,
                       const float * const * src_ptrs, const float * weights,
                       float * dst, bool add_to_dst) {

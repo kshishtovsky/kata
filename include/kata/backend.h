@@ -688,6 +688,11 @@ public:
     virtual void qsa_sparse_attn(const QsaAttnArgs &) const {}
     virtual void shortconv_prefill(const ShortconvPrefillArgs &) const = 0;
     virtual void gemv_f32(const GemvF32Args &) const = 0;
+    virtual bool gemv_f32_multi(size_t tokens, size_t rows, size_t cols, float * out,
+                                size_t out_stride, const float * w, const float * x) const {
+        (void)tokens; (void)rows; (void)cols; (void)out; (void)out_stride; (void)w; (void)x;
+        return false;
+    }
     virtual void moe_weighted_sum(const MoeWeightedSumArgs &) const = 0;
     [[nodiscard]]     virtual bool supports_device_moe() const { return false; }
     virtual void moe_gpu_layer(const MoeGpuLayerArgs &) const = 0;

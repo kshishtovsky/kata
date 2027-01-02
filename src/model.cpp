@@ -5540,10 +5540,14 @@ struct Model::Impl {
                 ma.workspace_bytes = gpu_verify_moe_bytes;
                 ma.min_weight = cfg.moe_min_weight_value();
                 gpu->moe_gpu_layer_multi(ma);
-                for (size_t t = 0; t < T; ++t)
-                    gpu->gemv_f32({1, n_embd, shexp_logit + t,
-                                   static_cast<const float *>(gl.shexp_gate_inp.data()),
-                                   norm + t * n_embd});
+                if (!gpu->gemv_f32_multi(T, 1, n_embd, shexp_logit, 1,
+                                         static_cast<const float *>(gl.shexp_gate_inp.data()),
+                                         norm)) {
+                    for (size_t t = 0; t < T; ++t)
+                        gpu->gemv_f32({1, n_embd, shexp_logit + t,
+                                       static_cast<const float *>(gl.shexp_gate_inp.data()),
+                                       norm + t * n_embd});
+                }
                 vadd(vt_moe, vtm0);
                 const auto vts0 = vtick();
                 gpu->shexp_gate_up_silu_q8_0_multi(T, n_ff_exp, n_embd, ffn_g,

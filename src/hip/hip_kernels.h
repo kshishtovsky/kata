@@ -57,6 +57,8 @@ void argmax_stage1(hipStream_t stream, const float * logits, size_t n,
 void argmax_stage2(hipStream_t stream, const float * d_bv, const uint32_t * d_bi,
                    size_t n_blocks, uint32_t * d_token);
 
+bool gemv_f32_multi(hipStream_t stream, size_t tokens, size_t rows, size_t cols, float * out,
+                    size_t out_stride, const float * w, const float * x);
 void gemv_f32(hipStream_t stream, size_t rows, size_t cols, float * out,
               const float * w, const float * x);
 

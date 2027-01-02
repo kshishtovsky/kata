@@ -781,6 +781,11 @@ public:
         hip_kernels::gemv_f32(stream_, a.rows, a.cols, a.out, a.w, a.x);
     }
 
+    bool gemv_f32_multi(size_t tokens, size_t rows, size_t cols, float * out,
+                        size_t out_stride, const float * w, const float * x) const override {
+        return hip_kernels::gemv_f32_multi(stream_, tokens, rows, cols, out, out_stride, w, x);
+    }
+
     void moe_weighted_sum(const MoeWeightedSumArgs & a) const override {
         if (a.count > 16) {
             throw std::runtime_error("kata HipBackend: moe_weighted_sum count > 16 not supported");
