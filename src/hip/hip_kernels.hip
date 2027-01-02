@@ -15,6 +15,11 @@ namespace kata::hip_kernels {
 namespace {
 
 __device__ inline float f16_dev(unsigned short h) {
+#if defined(__HIPCC__)
+    _Float16 hf;
+    __builtin_memcpy(&hf, &h, sizeof(h));
+    return static_cast<float>(hf);
+#else
     const unsigned int s = (h & 0x8000u) << 16;
     const unsigned int e = (h >> 10) & 0x1fu;
     unsigned int m = h & 0x03ffu;
@@ -34,6 +39,7 @@ __device__ inline float f16_dev(unsigned short h) {
         bits = s | ((e - 15 + 127) << 23) | (m << 13);
     }
     return __uint_as_float(bits);
+#endif
 }
 
 __device__ inline void scale_min_dev(int j, const unsigned char * q,
