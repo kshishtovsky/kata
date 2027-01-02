@@ -3069,6 +3069,8 @@ struct Model::Impl {
                 gpu->synchronize();
                 dst += std::chrono::duration<double, std::milli>(
                            std::chrono::steady_clock::now() - t0).count();
+            } else if (cfg.prefill_sync_value()) {
+                gpu->synchronize();
             }
         };
 

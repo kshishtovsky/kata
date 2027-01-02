@@ -9758,6 +9758,7 @@ static void launch_moe_down_tiled(hipStream_t stream, const kata::MoePrefillGemm
     const int nb = static_cast<int>(a.cols / 256);
     const unsigned int gy = static_cast<unsigned int>(
         std::min<size_t>(4, std::max<size_t>(1, (a.max_cnt + 63) / 64)));
+        std::min<size_t>(4, std::max<size_t>(1, (a.max_cnt + 127) / 128)));
     hipLaunchKernelGGL((moe_prefill_down_typed_kernel<Type>),
                        dim3(static_cast<unsigned int>((a.rows + 63) / 64), gy,
                             static_cast<unsigned int>(a.n_expert)),
@@ -9827,6 +9828,14 @@ static void launch_gemm_wmma_f32(hipStream_t stream, const void * w, const float
     const int ntiles = (rows + 63) / 64;
     // M128 halves the output-tile count, so size split-K from actual tiles.
     const int base_blocks = m128 ? (mtiles * ntiles) : (((m + 31) / 32) * ntiles);
+        if (!m128 && mtiles * ntiles >= 168) {
+            hipLaunchKernelGGL(gemm_f16_dense_wmma_prefetch_kernel,
+                               dim3(static_cast<unsigned int>(ntiles),
+                                    static_cast<unsigned int>(mtiles)),
+                               dim3(256), 0, stream,
+                               static_cast<const uint8_t *>(w),
+                               static_cast<const float *>(x), out, m, rows, nb);
+            return;
     int split = 1;
     if (base_blocks < 168)
         split = std::min(8, (168 + base_blocks - 1) / base_blocks);

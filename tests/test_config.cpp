@@ -202,7 +202,7 @@ TEST(Config, MoePairDequantDefaultsOnAndEnvCanDisable) {
 TEST(Config, QsaSparseLegacyIsOptInAndDescribed) {
     const kata::Config none = kata::resolve_config(kata::Config());
     EXPECT_FALSE(none.qsa_sparse_legacy_value());
-    EXPECT_EQ(kata::describe(none).find("qsa_sparse"), std::string::npos);
+    EXPECT_EQ(kata::describe(none).find("qsa_sparse=legacy"), std::string::npos);
     EnvGuard g("KATA_QSA_SPARSE_LEGACY", "1");
     const kata::Config leg = kata::resolve_config(kata::Config());
     EXPECT_TRUE(leg.qsa_sparse_legacy_value());
@@ -219,14 +219,24 @@ TEST(Config, QsaSparseFp16IsOptInAndDescribed) {
     EXPECT_NE(kata::describe(fp16).find("qsa_sparse=fp16"), std::string::npos);
 }
 
-TEST(Config, QsaSparseWmmaInt4IsOptInAndDescribed) {
+TEST(Config, QsaSparseWmmaInt4DefaultsOnAndEnvCanDisable) {
     const kata::Config none = kata::resolve_config(kata::Config());
-    EXPECT_FALSE(none.qsa_sparse_wmma_int4_value());
-    EXPECT_EQ(kata::describe(none).find("wmma_int4"), std::string::npos);
-    EnvGuard g("KATA_QSA_SPARSE_WMMA", "1");
-    const kata::Config wmma = kata::resolve_config(kata::Config());
-    EXPECT_TRUE(wmma.qsa_sparse_wmma_int4_value());
-    EXPECT_NE(kata::describe(wmma).find("qsa_sparse=wmma_int4"), std::string::npos);
+    EXPECT_TRUE(none.qsa_sparse_wmma_int4_value());
+    EXPECT_NE(kata::describe(none).find("qsa_sparse=wmma_int4"), std::string::npos);
+    EnvGuard g("KATA_QSA_SPARSE_WMMA", "0");
+    const kata::Config off = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(off.qsa_sparse_wmma_int4_value());
+    EXPECT_EQ(kata::describe(off).find("wmma_int4"), std::string::npos);
+}
+
+TEST(Config, PrefillSyncDefaultsOnAndEnvCanDisable) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_TRUE(none.prefill_sync_value());
+    EXPECT_EQ(kata::describe(none).find("prefill_sync"), std::string::npos);
+    EnvGuard g("KATA_PREFILL_SYNC", "0");
+    const kata::Config off = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(off.prefill_sync_value());
+    EXPECT_NE(kata::describe(off).find("prefill_sync=off"), std::string::npos);
 }
 
 TEST(Config, QsaPreRoundDefaultsOnAndEnvCanDisable) {
