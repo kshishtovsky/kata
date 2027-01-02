@@ -1439,7 +1439,7 @@ struct Model::Impl {
         gpu_gemm_f32(*gpu, 12, N, n_embd, n_embd, mixed, mtp_fc_emb.data(), hn, scratch);
         gpu->add_broadcast_rows(mixed, dhc, N, n_embd, kata::HC_STREAMS);
 
-        // MTP attn HC mix for N tokens: q8_0 weights through the tiled GEMM.
+        // MTP attn HC mix for N tokens: weights use mtp_t_attn through the tiled GEMM.
         gpu->hc_rms_norm_batch(dhc, static_cast<const float *>(mtp_hc_attn_norm.data()), hn,
                                n4, n_embd, kata::HC_STREAMS, eps);
         gpu_gemm_f32(*gpu, mtp_t_attn, N, hc_rank + kata::HC_STREAMS, hc_dim, lo,
