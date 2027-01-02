@@ -3868,11 +3868,12 @@ struct Model::Impl {
                          gpu_t_hc_out_down, gpu_hc_out_up, gpu_hc_out_up_f16,
                          gpu_t_hc_out_up, d_spr, false);
             if (mtp_ready) {
+                if (off > 0)
+                    mtp_front_one(static_cast<const float *>(mtp_R.data()), tokens[off], off - 1);
                 for (size_t i = 0; i + 1 < m; ++i)
                     mtp_front_one(d_hc_x + i * hc_dim, tokens[off + i + 1], pos0 + i);
-                if (off + m == n)
-                    gpu->copy_d2d(mtp_R.data(), d_hc_x + (m - 1) * hc_dim,
-                                  hc_dim * sizeof(float));
+                gpu->copy_d2d(mtp_R.data(), d_hc_x + (m - 1) * hc_dim,
+                              hc_dim * sizeof(float));
             }
             pdump("q4final", gpu_pspr, n_embd);
             st.pos += m;
