@@ -1,0 +1,20 @@
+--- a/src/hip/hip_kernels.hip
++++ b/src/hip/hip_kernels.hip
+@@ -10873,12 +10873,12 @@
+     const size_t key_dim = n_k_heads * head_dim;
+     const size_t conv_dim = 2 * key_dim + n_v_heads * head_dim;
+     const size_t kh = vh % n_k_heads;
+-    __shared__ __align__(16) float sQ[16][132];
+-    __shared__ __align__(16) float sK[16][132];
+-    __shared__ float s_g[16];
+-    if (tid < 16)
++    __shared__ __align__(16) float sQ[8][132];
++    __shared__ __align__(16) float sK[8][132];
++    __shared__ float s_g[8];
++    if (tid < 8)
+         s_g[tid] = (tid < cl) ? g_cum[(vh * n_chunks + ci) * chunk + tid] : 0.0f;
+-    for (size_t idx = tid; idx < 16 * head_dim; idx += 128) {
++    for (size_t idx = tid; idx < 8 * head_dim; idx += 128) {
+         const size_t t = idx / head_dim;
+         const size_t k = idx - t * head_dim;
+         if (t < cl) {

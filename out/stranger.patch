@@ -1,0 +1,115 @@
+--- a/src/hip/hip_kernels.hip
++++ b/src/hip/hip_kernels.hip
+@@ -6711,58 +6711,80 @@
+                                           const float * __restrict__ pooled,
+                                           float * __restrict__ scores, int nq, int pos0,
+                                           int score_stride, int max_blocks) {
+-    const int q = blockIdx.x;
+     const int warp = threadIdx.x >> 5;
+     const int lane = threadIdx.x & 31;
+     const int b0 = (blockIdx.y * 8 + warp) * 4;
+-    if (q >= nq || b0 >= max_blocks) return;
+-    const int pos = pos0 + q;
+-    const int n_vis = (pos + 1) >> 2;
+-    float4 qv[4];
++    const int q0 = static_cast<int>(blockIdx.x) * 2;
++    if (q0 >= nq || b0 >= max_blocks) return;
++    const bool has1 = (q0 + 1 < nq);
++    const int q1 = has1 ? q0 + 1 : q0;
++    const int n_vis0 = (pos0 + q0 + 1) >> 2;
++    const int n_vis1 = (pos0 + q1 + 1) >> 2;
++    float4 qv[2][4];
+     #pragma unroll
+     for (int h = 0; h < kIdxHeads; ++h) {
+-        qv[h] = *reinterpret_cast<const float4 *>(
+-            q_idx + (static_cast<size_t>(q) * kIdxHeads + h) * kIdxDim + lane * 4);
++        qv[0][h] = *reinterpret_cast<const float4 *>(
++            q_idx + (static_cast<size_t>(q0) * kIdxHeads + h) * kIdxDim + lane * 4);
++        qv[1][h] = has1 ? *reinterpret_cast<const float4 *>(
++            q_idx + (static_cast<size_t>(q1) * kIdxHeads + h) * kIdxDim + lane * 4)
++            : float4{0.0f, 0.0f, 0.0f, 0.0f};
+     }
+     float4 pv[4];
+-    bool vis[4];
++    bool vis0[4], vis1[4];
+     #pragma unroll
+     for (int i = 0; i < 4; ++i) {
+         const int b = b0 + i;
+-        vis[i] = (b < max_blocks) && (b < n_vis);
+-        pv[i] = vis[i]
++        const bool inb = (b < max_blocks);
++        vis0[i] = inb && (b < n_vis0);
++        vis1[i] = has1 && inb && (b < n_vis1);
++        pv[i] = (vis0[i] || vis1[i])
+             ? *reinterpret_cast<const float4 *>(
+                   pooled + static_cast<size_t>(b) * kIdxDim + lane * 4)
+             : float4{0.0f, 0.0f, 0.0f, 0.0f};
+     }
+-    float d[4][4];
++    float d[2][4][4];
+     #pragma unroll
+-    for (int i = 0; i < 4; ++i)
++    for (int qq = 0; qq < 2; ++qq)
+         #pragma unroll
+-        for (int h = 0; h < kIdxHeads; ++h)
+-            d[i][h] = pv[i].x * qv[h].x + pv[i].y * qv[h].y +
+-                      pv[i].z * qv[h].z + pv[i].w * qv[h].w;
++        for (int i = 0; i < 4; ++i)
++            #pragma unroll
++            for (int h = 0; h < kIdxHeads; ++h)
++                d[qq][i][h] = pv[i].x * qv[qq][h].x + pv[i].y * qv[qq][h].y +
++                              pv[i].z * qv[qq][h].z + pv[i].w * qv[qq][h].w;
+     #pragma unroll
+     for (int off = 16; off > 0; off >>= 1)
+         #pragma unroll
+-        for (int i = 0; i < 4; ++i)
++        for (int qq = 0; qq < 2; ++qq)
+             #pragma unroll
+-            for (int h = 0; h < kIdxHeads; ++h)
+-                d[i][h] += __shfl_xor_sync(0xffffffffull, d[i][h], off, 32);
++            for (int i = 0; i < 4; ++i)
++                #pragma unroll
++                for (int h = 0; h < kIdxHeads; ++h)
++                    d[qq][i][h] += __shfl_xor_sync(0xffffffffull, d[qq][i][h], off, 32);
+     if (lane == 0) {
+         #pragma unroll
+         for (int i = 0; i < 4; ++i) {
+             const int b = b0 + i;
+             if (b < max_blocks) {
+-                float out = -1e30f;
+-                if (b < n_vis) {
++                float out0 = -1e30f;
++                if (b < n_vis0) {
+                     float sum = 0.0f;
+                     #pragma unroll
+                     for (int h = 0; h < kIdxHeads; ++h)
+-                        sum += fmaxf(d[i][h], 0.0f);
+-                    out = sum;
++                        sum += fmaxf(d[0][i][h], 0.0f);
++                    out0 = sum;
+                 }
+-                scores[static_cast<size_t>(q) * score_stride + b] = out;
++                scores[static_cast<size_t>(q0) * score_stride + b] = out0;
++                if (has1) {
++                    float out1 = -1e30f;
++                    if (b < n_vis1) {
++                        float sum = 0.0f;
++                        #pragma unroll
++                        for (int h = 0; h < kIdxHeads; ++h)
++                            sum += fmaxf(d[1][i][h], 0.0f);
++                        out1 = sum;
++                    }
++                    scores[static_cast<size_t>(q1) * score_stride + b] = out1;
++                }
+             }
+         }
+     }
+@@ -7748,7 +7770,7 @@
+         return;
+     }
+     hipLaunchKernelGGL(qsa::block_scores_warp4_kernel,
+-                       dim3(static_cast<unsigned int>(a.nq),
++                       dim3(static_cast<unsigned int>((a.nq + 1) / 2),
+                             static_cast<unsigned int>((a.max_blocks + 31) / 32)),
+                        dim3(256), 0, stream, a.q_idx, a.pooled, a.scores,
+                        static_cast<int>(a.nq), static_cast<int>(a.pos0),
