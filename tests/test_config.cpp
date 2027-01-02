@@ -100,6 +100,20 @@ TEST(Config, SpecTopkDefaultsToOneAndHonoursEnvironment) {
     EXPECT_TRUE(kata::describe(none).find("spec_topk") == std::string::npos);
 }
 
+TEST(Config, MtpVocabHonoursEnvironmentAndExplicitBeatsIt) {
+    const kata::Config none = kata::resolve_config(kata::Config());
+    EXPECT_TRUE(none.mtp_vocab.empty());
+    EXPECT_EQ(kata::describe(none).find("mtp_vocab"), std::string::npos);
+    EnvGuard g("KATA_MTP_VOCAB", "draft_vocab_cyrillic.bin");
+    const kata::Config env = kata::resolve_config(kata::Config());
+    EXPECT_EQ(env.mtp_vocab, "draft_vocab_cyrillic.bin");
+    EXPECT_NE(kata::describe(env).find("mtp_vocab=draft_vocab_cyrillic.bin"),
+              std::string::npos);
+    kata::Config explicit_c;
+    explicit_c.mtp_vocab = "custom.bin";
+    EXPECT_EQ(kata::resolve_config(explicit_c).mtp_vocab, "custom.bin");
+}
+
 TEST(Config, MoeMinWeightDefaultsOffAndHonoursEnvironment) {
     const kata::Config none = kata::resolve_config(kata::Config());
     EXPECT_FALSE(none.moe_min_weight.has_value());

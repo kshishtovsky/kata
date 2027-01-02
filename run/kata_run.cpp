@@ -159,13 +159,31 @@ int main(int argc, char ** argv) try {
         std::fprintf(stderr, "note: ubatch comes from KATA_UBATCH\n");
     if (!xcfg.kv_int8_min_kv && std::getenv("KATA_KVQ"))
         std::fprintf(stderr, "note: kv int8 comes from KATA_KVQ\n");
+    const kata::Config resolved_early = kata::resolve_config(xcfg);
+    const bool auto_mtp_vocab =
+        !resolved_early.mtp_dir.empty() && resolved_early.mtp_vocab.empty();
     kata::Tokenizer tok;
-    if (serve || has_prompt_text) {
+    if (serve || has_prompt_text || (!toks.empty() && auto_mtp_vocab)) {
         kata::GgufFile tf;
         tf.open(model);
         tok.load(tf);
         if (has_prompt_text && toks.empty()) {
             toks = tok.encode(prompt_text, true, true);
+        }
+        if (auto_mtp_vocab && !toks.empty()) {
+            const std::string text = tok.decode(toks, true);
+            size_t cyr = 0, latin = 0;
+            for (size_t i = 0; i < text.size(); ++i) {
+                const unsigned char c = static_cast<unsigned char>(text[i]);
+                if (c >= 0xD0 && c <= 0xD3 && i + 1 < text.size()) {
+                    ++cyr;
+                    ++i;
+                } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+                    ++latin;
+                }
+            }
+            if (cyr * 10 > (cyr + latin) * 3)
+                xcfg.mtp_vocab = "draft_vocab_cyrillic.bin";
         }
     }
 

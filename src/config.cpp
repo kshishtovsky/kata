@@ -146,6 +146,9 @@ Config resolve_config(const Config & explicit_cfg) {
     if (c.mtp_dir.empty()) {
         if (const char * e = std::getenv("KATA_MTP_DIR")) c.mtp_dir = e;
     }
+    if (c.mtp_vocab.empty()) {
+        if (const char * e = std::getenv("KATA_MTP_VOCAB")) c.mtp_vocab = e;
+    }
     if (c.spec_topk == 0) {
         const size_t k = env_size("KATA_SPEC_TOPK", 1);
         c.spec_topk = k < 1 ? 1 : k;
@@ -170,6 +173,7 @@ std::string describe(const Config & c) {
     }
     if (c.spec_topk != 1) s += " spec_topk=" + std::to_string(c.spec_topk);
     if (!c.mtp_dir.empty()) s += " mtp=on";
+    if (!c.mtp_vocab.empty()) s += " mtp_vocab=" + c.mtp_vocab;
     if (c.ple_seq) s += " ple=seq";
     if (!c.moe_skip_empty_wmma_value()) s += " moe_skip_empty=off";
     if (c.qsa_scores_legacy_value()) s += " qsa_scores=legacy";

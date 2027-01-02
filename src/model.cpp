@@ -1290,12 +1290,13 @@ struct Model::Impl {
         mtp_logits = gpu->alloc_buffer(n_vocab * sizeof(float));
         mtp_debug = std::getenv("KATA_MTP_LOG") != nullptr;
         {
-            std::string path = cfg.mtp_dir + "/draft_vocab_en.bin";
-            FILE * vf = std::fopen(path.c_str(), "rb");
-            if (!vf) {
-                path = cfg.mtp_dir + "/draft_vocab.bin";
+            FILE * vf = nullptr;
+            if (!cfg.mtp_vocab.empty()) {
+                const std::string path = cfg.mtp_dir + "/" + cfg.mtp_vocab;
                 vf = std::fopen(path.c_str(), "rb");
             }
+            if (!vf) vf = std::fopen((cfg.mtp_dir + "/draft_vocab_en.bin").c_str(), "rb");
+            if (!vf) vf = std::fopen((cfg.mtp_dir + "/draft_vocab.bin").c_str(), "rb");
             const GgufTensor * ot = file.find("output.weight");
             if (vf && ot) {
                 std::fseek(vf, 0, SEEK_END);
