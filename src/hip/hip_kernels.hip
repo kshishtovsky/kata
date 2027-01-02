@@ -12349,6 +12349,19 @@ __global__ void gdn_delta_kernel(const float * __restrict__ qkv_conv,
 
     const float dt_b = dt_bias[vh];
     const float a_val = ssm_a[vh];
+    __shared__ float s_g[64], s_b[64];
+    const bool cache_gb = (m <= 64);
+    if (cache_gb) {
+        if (tid == 0) {
+            for (size_t tok = 0; tok < m; ++tok) {
+                const float al = alpha[tok * ab + vh] + dt_b;
+                const float sp = (al > 20.0f) ? al : log1pf(expf(al));
+                s_g[tok] = expf(a_val * sp);
+                s_b[tok] = 1.0f / (1.0f + expf(-beta[tok * ab + vh]));
+            }
+        }
+        __syncthreads();
+    }
     // Two 128-byte cross-wave staging buffers replace the old scalar red[4].
     // Both alternate by token parity: flush token-1's output after token's
     // red-ready barrier while writing token's red2 into the other buffer, so
@@ -12363,10 +12376,16 @@ __global__ void gdn_delta_kernel(const float * __restrict__ qkv_conv,
         const float k_i = (tid < head_dim) ? row[key_dim + kh * head_dim + tid] : 0.0f;
         const float * v_row = row + 2 * key_dim + vh * head_dim;
 
-        const float al = alpha[tok * ab + vh] + dt_b;
-        const float sp = (al > 20.0f) ? al : log1pf(expf(al));
-        const float g = expf(a_val * sp);
-        const float b = 1.0f / (1.0f + expf(-beta[tok * ab + vh]));
+        float g, b;
+        if (cache_gb) {
+            g = s_g[tok];
+            b = s_b[tok];
+        } else {
+            const float al = alpha[tok * ab + vh] + dt_b;
+            const float sp = (al > 20.0f) ? al : log1pf(expf(al));
+            g = expf(a_val * sp);
+            b = 1.0f / (1.0f + expf(-beta[tok * ab + vh]));
+        }
 
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
