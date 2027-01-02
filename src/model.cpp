@@ -3259,14 +3259,17 @@ struct Model::Impl {
                     gpu->gdn_conv_silu(d_bcx, d_hist,
                                        static_cast<const float *>(gl.ssm_conv1d.data()),
                                        d_conv, m, conv_dim, ssm_d_conv - 1, gdn_packed);
-                    gpu->gdn_delta(d_conv, d_ba + ssm_dt_rank, d_ba,
+                   // Large 4K prefill chunks amortize the WMMA scan; decode and small
+                   // chunks keep the scalar path (golden 512/2200 stay scalar).
+                   const bool gdn_wmma_large = cfg.gdn_wmma_for_prefill(m);
+                   gpu->gdn_delta(d_conv, d_ba + ssm_dt_rank, d_ba,
                                    static_cast<const float *>(gl.ssm_dt_bias.data()),
                                    static_cast<const float *>(gl.ssm_a.data()),
                                    d_bcx + conv_dim,
                                    static_cast<const float *>(gl.ssm_norm.data()),
                                    d_state, d_attn, m, ssm_n_group, ssm_dt_rank, ssm_d_state,
                                    eps, true, cfg.gdn_row_tile_value(), cfg.gdn_eg_value(),
-                                   gdn_packed, 2 * ssm_dt_rank, cfg.gdn_wmma_value());
+                                   gdn_packed, 2 * ssm_dt_rank, gdn_wmma_large);
                     gpu_gemm_f32(*gpu, gl.t_ssm_out, m, n_embd, ssm_d_inner, d_spr,
                                  gl.ssm_out.data(), d_attn, dw_f16);
                     ++gdn_idx;

@@ -58,6 +58,10 @@ struct Config {
     // short-prompt greedy tokens vs the scalar recurrence, so off by default).
     std::optional<bool> gdn_wmma;
     bool gdn_wmma_value() const { return gdn_wmma.value_or(false); }
+    // Unset means the large-chunk (m >= 4096) prefill rule; decode stays scalar.
+    bool gdn_wmma_for_prefill(size_t m) const {
+        return gdn_wmma.has_value() ? gdn_wmma_value() : (m >= 4096);
+    }
     // Force qwen4exp prefill back onto the one-token-at-a-time path
     // (KATA_PREFILL_Q4_SEQ). This is the A arm of the batched-graph A/B: the
     // repo rule is one binary, both arms, alternating, median-of-N (EXP-0106),

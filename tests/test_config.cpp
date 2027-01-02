@@ -274,7 +274,9 @@ TEST(Config, PleSeqIsOptInAndDescribed) {
 TEST(Config, GdnWmmaIsOptInAndEnvCanEnable) {
     const kata::Config none = kata::resolve_config(kata::Config());
     EXPECT_FALSE(none.gdn_wmma_value());
-    EXPECT_EQ(kata::describe(none).find("gdn_wmma"), std::string::npos);
+    EXPECT_FALSE(none.gdn_wmma_for_prefill(4095));
+    EXPECT_TRUE(none.gdn_wmma_for_prefill(4096));
+    EXPECT_NE(kata::describe(none).find("gdn_wmma=large"), std::string::npos);
     EnvGuard g("KATA_GDN_WMMA", "1");
     const kata::Config on = kata::resolve_config(kata::Config());
     EXPECT_TRUE(on.gdn_wmma_value());
@@ -282,6 +284,7 @@ TEST(Config, GdnWmmaIsOptInAndEnvCanEnable) {
     kata::Config explicit_off;
     explicit_off.gdn_wmma = false;
     EXPECT_FALSE(kata::resolve_config(explicit_off).gdn_wmma_value());
+    EXPECT_FALSE(kata::resolve_config(explicit_off).gdn_wmma_for_prefill(8192));
 }
 
 TEST(Config, PrefillQ4SeqIsOffByDefaultAndOnWhenAsked) {
