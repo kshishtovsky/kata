@@ -439,44 +439,48 @@ TEST(Model, Qwen4VerifyDraftsBeyondQsa2051WindowMatchesSerial) {
     c.gpu_argmax = false;
     kata::Model m(c);
     m.load(qm, 4096, qp);
-    std::vector<uint32_t> prompt(2100);
-    for (size_t i = 0; i < prompt.size(); ++i)
-        prompt[i] = static_cast<uint32_t>(1000 + (i % 100));
     auto am = [&](const float * lp) -> uint32_t {
         uint32_t best = 0;
         for (size_t i = 1; i < m.n_vocab(); ++i) if (lp[i] > lp[best]) best = static_cast<uint32_t>(i);
         return best;
     };
-    std::vector<uint32_t> serial(16);
-    {
-        kata::ModelState st;
-        const float * lp = m.prefill(prompt.data(), prompt.size(), st);
-        serial[0] = am(lp);
-        for (size_t i = 1; i < serial.size(); ++i) {
-            lp = m.forward(serial[i - 1], st);
-            serial[i] = am(lp);
+    for (size_t plen : {size_t(2048), size_t(2050), size_t(2100)}) {
+        std::vector<uint32_t> prompt(plen);
+        for (size_t i = 0; i < prompt.size(); ++i)
+            prompt[i] = static_cast<uint32_t>(1000 + (i % 100));
+        std::vector<uint32_t> serial(16);
+        {
+            m.reset();
+            kata::ModelState st;
+            const float * lp = m.prefill(prompt.data(), prompt.size(), st);
+            serial[0] = am(lp);
+            for (size_t i = 1; i < serial.size(); ++i) {
+                lp = m.forward(serial[i - 1], st);
+                serial[i] = am(lp);
+            }
         }
+        auto check = [&](const std::vector<uint32_t> & drafts, size_t want_acc) {
+            m.reset();
+            kata::ModelState st;
+            const float * lp = m.prefill(prompt.data(), prompt.size(), st);
+            ASSERT_EQ(am(lp), serial[0]) << "plen=" << plen;
+            std::vector<uint32_t> acc;
+            size_t got_acc = 0;
+            m.verify_drafts(serial[0], st, drafts, acc, &got_acc);
+            EXPECT_EQ(got_acc, want_acc) << "plen=" << plen;
+            ASSERT_EQ(acc.size(), want_acc + 1) << "plen=" << plen;
+            for (size_t i = 0; i < acc.size(); ++i)
+                EXPECT_EQ(acc[i], serial[i + 1]) << "plen=" << plen << " i=" << i;
+            uint32_t cur = acc.back();
+            for (size_t i = 0; i < 6; ++i) {
+                lp = m.forward(cur, st);
+                cur = am(lp);
+                EXPECT_EQ(cur, serial[acc.size() + 1 + i]) << "plen=" << plen << " tail=" << i;
+            }
+        };
+        check({serial[1], serial[2], serial[3], serial[4], serial[5]}, 5);
+        const uint32_t wrong = (serial[3] + 1) % static_cast<uint32_t>(m.n_vocab());
+        check({serial[1], serial[2], wrong, serial[4], serial[5]}, 2);
     }
-    auto check = [&](const std::vector<uint32_t> & drafts, size_t want_acc) {
-        m.reset();
-        kata::ModelState st;
-        const float * lp = m.prefill(prompt.data(), prompt.size(), st);
-        ASSERT_EQ(am(lp), serial[0]);
-        std::vector<uint32_t> acc;
-        size_t got_acc = 0;
-        m.verify_drafts(serial[0], st, drafts, acc, &got_acc);
-        EXPECT_EQ(got_acc, want_acc);
-        ASSERT_EQ(acc.size(), want_acc + 1);
-        for (size_t i = 0; i < acc.size(); ++i) EXPECT_EQ(acc[i], serial[i + 1]);
-        uint32_t cur = acc.back();
-        for (size_t i = 0; i < 6; ++i) {
-            lp = m.forward(cur, st);
-            cur = am(lp);
-            EXPECT_EQ(cur, serial[acc.size() + 1 + i]);
-        }
-    };
-    check({serial[1], serial[2], serial[3], serial[4], serial[5]}, 5);
-    const uint32_t wrong = (serial[3] + 1) % static_cast<uint32_t>(m.n_vocab());
-    check({serial[1], serial[2], wrong, serial[4], serial[5]}, 2);
 }
 

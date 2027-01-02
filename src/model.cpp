@@ -5033,18 +5033,18 @@ struct Model::Impl {
 
             const auto vtb0 = vtick();
             if (L.attn) {
+                const size_t kv_off = (cfg.gpu_kv_dtype == KvDtype::Int4)
+                    ? (attn_idx * n_ctx * (kv_stride >> 1))
+                    : (attn_idx * n_ctx * kv_stride *
+                       (cfg.gpu_kv_dtype == KvDtype::Int8 ? 1 : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4)));
+                void * dk_cache = static_cast<uint8_t *>(gpu_k_cache.data()) + kv_off;
+                void * dv_cache = static_cast<uint8_t *>(gpu_v_cache.data()) + kv_off;
+                const bool has_scales = (cfg.gpu_kv_dtype == KvDtype::Int8 || cfg.gpu_kv_dtype == KvDtype::Int4);
+                void * dks = has_scales ? static_cast<uint16_t *>(gpu_k_scales.data()) + attn_idx * n_ctx * (kv_stride / 32) : nullptr;
+                void * dvs = has_scales ? static_cast<uint16_t *>(gpu_v_scales.data()) + attn_idx * n_ctx * (kv_stride / 32) : nullptr;
                 if (gl.wqkv.valid()) {
                     const size_t row_stride = 2 * qw + 2 * kv_stride;
                     gemm_rows(gl.tq, row_stride, n_embd, wqkv_buf, gl.wqkv.data(), norm);
-                    const size_t kv_off = (cfg.gpu_kv_dtype == KvDtype::Int4)
-                        ? (attn_idx * n_ctx * (kv_stride >> 1))
-                        : (attn_idx * n_ctx * kv_stride *
-                           (cfg.gpu_kv_dtype == KvDtype::Int8 ? 1 : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4)));
-                    void * dk_cache = static_cast<uint8_t *>(gpu_k_cache.data()) + kv_off;
-                    void * dv_cache = static_cast<uint8_t *>(gpu_v_cache.data()) + kv_off;
-                    const bool has_scales = (cfg.gpu_kv_dtype == KvDtype::Int8 || cfg.gpu_kv_dtype == KvDtype::Int4);
-                    void * dks = has_scales ? static_cast<uint16_t *>(gpu_k_scales.data()) + attn_idx * n_ctx * (kv_stride / 32) : nullptr;
-                    void * dvs = has_scales ? static_cast<uint16_t *>(gpu_v_scales.data()) + attn_idx * n_ctx * (kv_stride / 32) : nullptr;
                     for (size_t t = 0; t < T; ++t) {
                         const size_t pos = pos0 + t;
                         const float * row = wqkv_buf + t * row_stride;
@@ -5057,51 +5057,11 @@ struct Model::Impl {
                             static_cast<const float *>(gl.k_norm.data()),
                             n_head, n_head_kv, head_dim, rotary_dim, pos, rope_base, eps,
                             rope_cos, rope_sin);
-                        if (gl.has_idx && qsa_active) {
-                            float * d_idx_k = static_cast<float *>(gpu_idx_k.data());
-                            gpu->qsa_bf16_proj({norm + t * n_embd, gl.idx_k_proj.data(), d_idx_k, 1, 128, n_embd});
-                            gpu->qsa_append_keys({d_idx_k, static_cast<const float *>(gl.idx_k_norm.data()),
-                                                  rope_cos, rope_sin,
-                                                  static_cast<float *>(gl.idx_pooled.data()),
-                                                  static_cast<float *>(gl.idx_tail.data()),
-                                                  1, pos, eps});
-                        }
                         gpu->write_kv({dk_cache, dv_cache, pos, n_ctx, n_head_kv, head_dim,
                                        dk_t, dv_t, nullptr, cfg.gpu_kv_dtype, dks, dvs});
-                        if (gl.has_idx && qsa_active && pos + 1 > 2051) {
-                            float * q_raw = static_cast<float *>(gpu_idx_q_raw.data());
-                            float * q_idx = static_cast<float *>(gpu_idx_q.data());
-                            float * scores = static_cast<float *>(gpu_idx_scores.data());
-                            int32_t * ids = static_cast<int32_t *>(gpu_idx_ids.data());
-                            const size_t max_blocks = (pos + 1) / 4;
-                            gpu->qsa_bf16_proj({norm + t * n_embd, gl.idx_q_proj.data(), q_raw,
-                                                1, 512, n_embd});
-                            gpu->qsa_norm_rope_q({q_raw, static_cast<const float *>(gl.idx_q_norm.data()),
-                                                  rope_cos, rope_sin, q_idx, 1, pos, eps});
-                            gpu->qsa_block_scores({q_idx, static_cast<const float *>(gl.idx_pooled.data()),
-                                                   scores, 1, pos, max_blocks, max_blocks});
-                            gpu->qsa_select_topk({scores, ids, 1, pos, max_blocks, 2051});
-                            gpu->qsa_sparse_attn({dq_t, ids, dk_cache, dv_cache, pattn + t * qw,
-                                                  1, pos, 2051, n_ctx, n_head, n_head_kv, head_dim,
-                                                  scale, cfg.gpu_kv_dtype, dks, dvs,
-                                                  static_cast<float *>(gpu_qsa_attn_scratch.data())});
-                        } else {
-                            gpu->attn_decode({dq_t, dk_cache, dv_cache, pos + 1, n_ctx, n_head,
-                                              n_head_kv, head_dim, scale, pattn + t * qw, nullptr,
-                                              cfg.gpu_kv_dtype, dks, dvs});
-                        }
                     }
                 } else {
                     gemm_rows(gl.tq, 2 * qw, n_embd, wqkv_buf, gl.wq.data(), norm);
-                    const size_t kv_off = (cfg.gpu_kv_dtype == KvDtype::Int4)
-                        ? (attn_idx * n_ctx * (kv_stride >> 1))
-                        : (attn_idx * n_ctx * kv_stride *
-                           (cfg.gpu_kv_dtype == KvDtype::Int8 ? 1 : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4)));
-                    void * dk_cache = static_cast<uint8_t *>(gpu_k_cache.data()) + kv_off;
-                    void * dv_cache = static_cast<uint8_t *>(gpu_v_cache.data()) + kv_off;
-                    const bool has_scales = (cfg.gpu_kv_dtype == KvDtype::Int8 || cfg.gpu_kv_dtype == KvDtype::Int4);
-                    void * dks = has_scales ? static_cast<uint16_t *>(gpu_k_scales.data()) + attn_idx * n_ctx * (kv_stride / 32) : nullptr;
-                    void * dvs = has_scales ? static_cast<uint16_t *>(gpu_v_scales.data()) + attn_idx * n_ctx * (kv_stride / 32) : nullptr;
                     gpu->gemv_bf16_f32_multi(T, kv_stride, n_embd, pk, kv_stride,
                                              gl.wk.data(), norm);
                     gpu->gemv_bf16_f32_multi(T, kv_stride, n_embd, pv, kv_stride,
@@ -5112,45 +5072,54 @@ struct Model::Impl {
                         float * dg_t = phc_gate + t * qw;
                         float * dk_t = pk + t * kv_stride;
                         const float * dv_t = pv + t * kv_stride;
-                        const float * norm_t = norm + t * n_embd;
                         gpu->attn_qkv_prep_decode(wqkv_buf + t * (2 * qw), dq_t, dg_t, dk_t,
                             static_cast<const float *>(gl.q_norm.data()),
                             static_cast<const float *>(gl.k_norm.data()),
                             n_head, n_head_kv, head_dim, rotary_dim, pos, rope_base, eps,
                             rope_cos, rope_sin);
-                        if (gl.has_idx && qsa_active) {
-                            float * d_idx_k = static_cast<float *>(gpu_idx_k.data());
-                            gpu->qsa_bf16_proj({norm_t, gl.idx_k_proj.data(), d_idx_k, 1, 128, n_embd});
-                            gpu->qsa_append_keys({d_idx_k, static_cast<const float *>(gl.idx_k_norm.data()),
-                                                  rope_cos, rope_sin,
-                                                  static_cast<float *>(gl.idx_pooled.data()),
-                                                  static_cast<float *>(gl.idx_tail.data()),
-                                                  1, pos, eps});
-                        }
                         gpu->write_kv({dk_cache, dv_cache, pos, n_ctx, n_head_kv, head_dim,
                                        dk_t, dv_t, nullptr, cfg.gpu_kv_dtype, dks, dvs});
-                        if (gl.has_idx && qsa_active && pos + 1 > 2051) {
-                            float * q_raw = static_cast<float *>(gpu_idx_q_raw.data());
-                            float * q_idx = static_cast<float *>(gpu_idx_q.data());
-                            float * scores = static_cast<float *>(gpu_idx_scores.data());
-                            int32_t * ids = static_cast<int32_t *>(gpu_idx_ids.data());
-                            const size_t max_blocks = (pos + 1) / 4;
-                            gpu->qsa_bf16_proj({norm_t, gl.idx_q_proj.data(), q_raw,
-                                                1, 512, n_embd});
-                            gpu->qsa_norm_rope_q({q_raw, static_cast<const float *>(gl.idx_q_norm.data()),
-                                                  rope_cos, rope_sin, q_idx, 1, pos, eps});
-                            gpu->qsa_block_scores({q_idx, static_cast<const float *>(gl.idx_pooled.data()),
-                                                   scores, 1, pos, max_blocks, max_blocks});
-                            gpu->qsa_select_topk({scores, ids, 1, pos, max_blocks, 2051});
-                            gpu->qsa_sparse_attn({dq_t, ids, dk_cache, dv_cache, pattn + t * qw,
-                                                  1, pos, 2051, n_ctx, n_head, n_head_kv, head_dim,
-                                                  scale, cfg.gpu_kv_dtype, dks, dvs,
-                                                  static_cast<float *>(gpu_qsa_attn_scratch.data())});
-                        } else {
-                            gpu->attn_decode({dq_t, dk_cache, dv_cache, pos + 1, n_ctx, n_head,
-                                              n_head_kv, head_dim, scale, pattn + t * qw, nullptr,
-                                              cfg.gpu_kv_dtype, dks, dvs});
-                        }
+                    }
+                }
+                const bool qsa_verify = gl.has_idx && qsa_active;
+                if (qsa_verify) {
+                    float * d_idx_k = static_cast<float *>(gpu_idx_k.data());
+                    gpu->qsa_bf16_proj({norm, gl.idx_k_proj.data(), d_idx_k, T, 128, n_embd});
+                    gpu->qsa_append_keys({d_idx_k, static_cast<const float *>(gl.idx_k_norm.data()),
+                                          rope_cos, rope_sin,
+                                          static_cast<float *>(gl.idx_pooled.data()),
+                                          static_cast<float *>(gl.idx_tail.data()),
+                                          T, pos0, eps});
+                }
+                const size_t n_dense = qsa_verify
+                    ? (pos0 >= 2051 ? 0 : std::min(T, size_t(2051) - pos0)) : T;
+                for (size_t t = 0; t < n_dense; ++t) {
+                    gpu->attn_decode({qbuf + t * qw, dk_cache, dv_cache, pos0 + t + 1, n_ctx,
+                                      n_head, n_head_kv, head_dim, scale, pattn + t * qw,
+                                      nullptr, cfg.gpu_kv_dtype, dks, dvs});
+                }
+                if (n_dense < T) {
+                    const size_t q_pos0 = pos0 + n_dense;
+                    const size_t n_sparse = T - n_dense;
+                    const size_t max_blocks = (pos0 + T) / 4;
+                    float * q_raw = static_cast<float *>(gpu_idx_q_raw.data());
+                    float * q_idx = static_cast<float *>(gpu_idx_q.data());
+                    float * scores = static_cast<float *>(gpu_idx_scores.data());
+                    int32_t * ids = static_cast<int32_t *>(gpu_idx_ids.data());
+                    gpu->qsa_bf16_proj({norm + n_dense * n_embd, gl.idx_q_proj.data(), q_raw,
+                                        n_sparse, 512, n_embd});
+                    gpu->qsa_norm_rope_q({q_raw, static_cast<const float *>(gl.idx_q_norm.data()),
+                                          rope_cos, rope_sin, q_idx, n_sparse, q_pos0, eps});
+                    gpu->qsa_block_scores({q_idx, static_cast<const float *>(gl.idx_pooled.data()),
+                                           scores, n_sparse, q_pos0, max_blocks, max_blocks});
+                    gpu->qsa_select_topk({scores, ids, n_sparse, q_pos0, max_blocks, 2051});
+                    for (size_t i = 0; i < n_sparse; ++i) {
+                        const size_t t = n_dense + i;
+                        gpu->qsa_sparse_attn({qbuf + t * qw, ids + i * 2051, dk_cache, dv_cache,
+                                              pattn + t * qw, 1, q_pos0 + i, 2051, n_ctx,
+                                              n_head, n_head_kv, head_dim, scale, cfg.gpu_kv_dtype,
+                                              dks, dvs,
+                                              static_cast<float *>(gpu_qsa_attn_scratch.data())});
                     }
                 }
                 gpu->sigmoid_mul(pattn, phc_gate, T * qw);
