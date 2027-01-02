@@ -7961,9 +7961,11 @@ __global__ void sparse_attn_wmma_int4_kernel(const float * __restrict__ q,
     const int width = (pos + 1 < kWidth) ? (pos + 1) : kWidth;
     const int32_t * idrow = ids + static_cast<size_t>(t) * ids_stride;
 
-    __shared__ uint32_t sKraw[TILE][32];
-    __shared__ uint32_t sVraw[TILE][32];
-    __shared__ _Float16 sKsc[TILE][8];
+    // 33-word rows spread the 16 cell rows across banks on the per-lane
+    // K fragment load; stride 32 made all 16 lanes hit one bank.
+    __shared__ uint32_t sKraw[TILE][33];
+    __shared__ uint32_t sVraw[TILE][33];
+    __shared__ _Float16 sKsc[TILE][10];
     __shared__ _Float16 sVsc[TILE][8];
     __shared__ float sPf[16][PFSTRIDE];
     __shared__ float sPart[8][16][16];
@@ -8004,24 +8006,30 @@ __global__ void sparse_attn_wmma_int4_kernel(const float * __restrict__ q,
     const size_t sc_head = static_cast<size_t>(kvh) * n_ctx * (HD >> 5);
     for (int j0 = 0; j0 < width; j0 += TILE) {
         const int nt = (width - j0 < TILE) ? (width - j0) : TILE;
-        for (int idx = tid; idx < TILE * 32; idx += 256) {
-            const int cl = idx >> 5;
-            const int word = idx & 31;
-            uint32_t kv = 0, vv = 0;
-            if (cl < nt) {
-                const int cell = idrow[j0 + cl];
-                const size_t b_off = raw_head + static_cast<size_t>(cell) * (HD >> 1) + word * 4;
-                kv = *reinterpret_cast<const uint32_t *>(
-                    static_cast<const uint8_t *>(k_cache) + b_off);
-                vv = *reinterpret_cast<const uint32_t *>(
-                    static_cast<const uint8_t *>(v_cache) + b_off);
-            }
-            sKraw[cl][word] = kv;
-            sVraw[cl][word] = vv;
-        }
         if (tid < TILE * 8) {
             const int cl = tid >> 3;
-            const int blk = tid & 7;
+            const int w4 = (tid & 7) * 4;
+            uint4 kv = {0, 0, 0, 0}, vv = {0, 0, 0, 0};
+            if (cl < nt) {
+                const int cell = idrow[j0 + cl];
+                const size_t b_off = raw_head + static_cast<size_t>(cell) * (HD >> 1) + w4 * 4;
+                kv = *reinterpret_cast<const uint4 *>(
+                    static_cast<const uint8_t *>(k_cache) + b_off);
+                vv = *reinterpret_cast<const uint4 *>(
+                    static_cast<const uint8_t *>(v_cache) + b_off);
+            }
+            sKraw[cl][w4 + 0] = kv.x;
+            sKraw[cl][w4 + 1] = kv.y;
+            sKraw[cl][w4 + 2] = kv.z;
+            sKraw[cl][w4 + 3] = kv.w;
+            sVraw[cl][w4 + 0] = vv.x;
+            sVraw[cl][w4 + 1] = vv.y;
+            sVraw[cl][w4 + 2] = vv.z;
+            sVraw[cl][w4 + 3] = vv.w;
+        } else {
+            const int s = tid - TILE * 8;
+            const int cl = s >> 3;
+            const int blk = s & 7;
             _Float16 ks = static_cast<_Float16>(0.0f), vs = static_cast<_Float16>(0.0f);
             if (cl < nt) {
                 const int cell = idrow[j0 + cl];
