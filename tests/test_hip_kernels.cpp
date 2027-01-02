@@ -505,6 +505,42 @@ TEST(HipKernels, GemvF32AndMoeWeightedSumMatchCpu) {
     }
 }
 
+TEST(HipKernels, GemvF32MultiMatchesPerToken) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+
+    std::mt19937 rng(1234);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const size_t rows = 4, tokens = 5;
+    for (size_t cols : {size_t(2048), size_t(2051), size_t(317)}) {
+        std::vector<float> w(rows * cols), x(tokens * cols);
+        for (float & v : w) v = dist(rng);
+        for (float & v : x) v = dist(rng);
+        auto dw = gpu->alloc_buffer(w.size() * sizeof(float));
+        auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
+        auto dgot = gpu->alloc_buffer(tokens * rows * sizeof(float));
+        auto dref = gpu->alloc_buffer(tokens * rows * sizeof(float));
+        dw.upload(w.data(), dw.bytes());
+        dx.upload(x.data(), dx.bytes());
+        ASSERT_TRUE(gpu->gemv_f32_multi(tokens, rows, cols,
+                                        static_cast<float *>(dgot.data()), rows,
+                                        static_cast<const float *>(dw.data()),
+                                        static_cast<const float *>(dx.data())));
+        for (size_t t = 0; t < tokens; ++t) {
+            gpu->gemv_f32({rows, cols,
+                           static_cast<float *>(dref.data()) + t * rows,
+                           static_cast<const float *>(dw.data()),
+                           static_cast<const float *>(dx.data()) + t * cols});
+        }
+        gpu->synchronize();
+        std::vector<float> got(tokens * rows), ref(tokens * rows);
+        dgot.download(got.data(), dgot.bytes());
+        dref.download(ref.data(), dref.bytes());
+        EXPECT_EQ(std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)), 0)
+            << "cols=" << cols;
+    }
+}
+
 TEST(HipKernels, GemmQ4KAndQ6KTiled32MatchCpu) {
     const kata::Backend * gpu = kata::gpu_backend();
     if (!gpu) GTEST_SKIP() << "no GPU backend available";
