@@ -6029,6 +6029,23 @@ const float * Model::verify_drafts(uint32_t last_token, ModelState & st,
             if (acc < k_draft) {
                 m.restore_verify_snapshots(st, pos0);
                 st.pos = pos0;
+                // Re-verify the accepted prefix as one batch; T'=1 keeps the
+                // serial forward (batch T=1 costs more than one decode token).
+                if (acc >= 1) {
+                    const size_t pt = acc + 1;
+                    std::vector<uint32_t> targets2(pt);
+                    if (m.verify_q4_gpu_batch(verify_toks.data(), pt, st, targets2.data())) {
+                        m.gpu_verify_logits.download(m.logits.data(), m.n_vocab * sizeof(float),
+                                                     acc * m.n_vocab * sizeof(float));
+                        gpu->synchronize();
+                        const uint32_t tok = targets2[acc];
+                        accepted_out.back() = tok;
+                        st.gpu_argmax_token = tok;
+                        return m.logits.data();
+                    }
+                    m.restore_verify_snapshots(st, pos0);
+                    st.pos = pos0;
+                }
                 const float * lp = nullptr;
                 for (size_t i = 0; i <= acc; ++i) lp = forward(verify_toks[i], st);
                 uint32_t tok = st.gpu_argmax_token;
