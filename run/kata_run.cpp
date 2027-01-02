@@ -225,7 +225,7 @@ int main(int argc, char ** argv) try {
             uint32_t first_tok = smp.sample(logits, m.n_vocab(), history);
             const size_t mtp_k = spec_k > 0 ? spec_k : 4;
             bool mtp_gate = true;
-            size_t mtp_rounds = 0;
+            size_t mtp_rounds = 0, gate_serial_tokens = 0;
             while (actual_gen < gen) {
                 if (first_tok == eos || first_tok == 124895) {
                     std::printf("<eog:%u> ", first_tok); std::fflush(stdout); break;
@@ -235,6 +235,7 @@ int main(int argc, char ** argv) try {
                 ++actual_gen;
                 if (actual_gen >= gen) break;
                 if (!mtp_gate) {
+                    const size_t gate_start = actual_gen;
                     logits = m.forward(first_tok, st);
                     uint32_t next = use_gpu_argmax ? st.gpu_argmax_token
                                                    : smp.sample(logits, m.n_vocab(), history);
@@ -250,15 +251,21 @@ int main(int argc, char ** argv) try {
                         next = use_gpu_argmax ? st.gpu_argmax_token
                                               : smp.sample(logits, m.n_vocab(), history);
                     }
+                    std::fprintf(stderr, "[mtp-gate] serial_tokens=%zu (before=%zu)\n",
+                                 actual_gen - gate_start, gate_start - gate_serial_tokens);
                     break;
                 }
                 std::vector<uint32_t> acc;
                 const size_t k = std::min<size_t>(mtp_k, gen - actual_gen);
                 logits = m.mtp_speculative_step(first_tok, st, k, acc, &spec_drafted, &spec_accepted);
                 ++mtp_rounds;
-                if (mtp_rounds >= 2 && spec_drafted >= 8 &&
-                    spec_accepted * 4 < spec_drafted * 3)
+                if (mtp_rounds >= 2 && spec_drafted >= 16 &&
+                    spec_accepted * 4 < spec_drafted * 3) {
                     mtp_gate = false;
+                    gate_serial_tokens = actual_gen;
+                    std::fprintf(stderr, "[mtp-gate] disable drafted=%zu accepted=%zu\n",
+                                 spec_drafted, spec_accepted);
+                }
                 for (size_t j = 0; j + 1 < acc.size() && actual_gen < gen; ++j) {
                     const uint32_t t = acc[j];
                     if (t == eos || t == 124895) {
