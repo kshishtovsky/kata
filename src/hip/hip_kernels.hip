@@ -7067,8 +7067,8 @@ namespace qsa {
 constexpr int kIdxDim = 128;
 constexpr int kIdxHeads = 4;
 constexpr int kBlock = 4;
-constexpr int kTopK = 1536;
-constexpr int kWidth = kTopK + kBlock - 1;  // 1539
+constexpr int kTopK = 1024;
+constexpr int kWidth = kTopK + kBlock - 1;  // 1027
 constexpr int kRot = 64;
 
 __device__ __forceinline__ float warp_sum(float v) {
