@@ -2807,6 +2807,62 @@ TEST(HipKernels, QsaIndexerF16ProjectionMatchesBf16Kernel) {
     EXPECT_LT(max_rel, 2e-2);
 }
 
+TEST(HipKernels, DequantKQuantF16MatchesCpuReference) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    std::mt19937 rng(991);
+    std::uniform_int_distribution<int> ud(0, 255);
+    constexpr int nb = 4, n = nb * 256;
+    _Float16 dh = static_cast<_Float16>(0.01f);
+    uint16_t db;
+    std::memcpy(&db, &dh, 2);
+    auto check = [&](uint32_t ty, size_t block_size, auto fill_block, auto dequant_cpu) {
+        std::vector<uint8_t> raw(nb * block_size);
+        for (auto & v : raw) v = static_cast<uint8_t>(ud(rng));
+        fill_block(raw);
+        std::vector<float> ref(n);
+        dequant_cpu(reinterpret_cast<const void *>(raw.data()), ref.data());
+        auto dr = gpu->alloc_buffer(raw.size());
+        auto do16 = gpu->alloc_buffer(n * sizeof(uint16_t));
+        dr.upload(raw.data(), raw.size());
+        gpu->dequant_to_f16(ty, dr.data(), do16.data(), n);
+        gpu->synchronize();
+        std::vector<uint16_t> got(n);
+        do16.download(got.data(), got.size() * sizeof(uint16_t));
+        for (int i = 0; i < n; ++i) {
+            _Float16 hv;
+            std::memcpy(&hv, &got[i], 2);
+            const float want = static_cast<float>(static_cast<_Float16>(ref[i]));
+            EXPECT_NEAR(static_cast<float>(hv), want, 1e-4f * std::max(1.0f, std::fabs(want)))
+                << "type=" << ty << " i=" << i;
+        }
+    };
+    check(12, sizeof(kata::block_q4_K), [&](std::vector<uint8_t> & raw) {
+        auto * b = reinterpret_cast<kata::block_q4_K *>(raw.data());
+        for (int i = 0; i < nb; ++i) { b[i].d = db; b[i].dmin = db; }
+    }, [&](const void * p, float * y) {
+        kata::dequantize_row_q4_K(static_cast<const kata::block_q4_K *>(p), y, n);
+    });
+    check(14, sizeof(kata::block_q6_K), [&](std::vector<uint8_t> & raw) {
+        auto * b = reinterpret_cast<kata::block_q6_K *>(raw.data());
+        for (int i = 0; i < nb; ++i) b[i].d = db;
+    }, [&](const void * p, float * y) {
+        kata::dequantize_row_q6_K(static_cast<const kata::block_q6_K *>(p), y, n);
+    });
+    check(13, sizeof(kata::block_q5_K), [&](std::vector<uint8_t> & raw) {
+        auto * b = reinterpret_cast<kata::block_q5_K *>(raw.data());
+        for (int i = 0; i < nb; ++i) { b[i].d = db; b[i].dmin = db; }
+    }, [&](const void * p, float * y) {
+        kata::dequantize_row_q5_K(static_cast<const kata::block_q5_K *>(p), y, n);
+    });
+    check(23, sizeof(kata::block_iq4_xs), [&](std::vector<uint8_t> & raw) {
+        auto * b = reinterpret_cast<kata::block_iq4_xs *>(raw.data());
+        for (int i = 0; i < nb; ++i) b[i].d = db;
+    }, [&](const void * p, float * y) {
+        kata::dequantize_row_iq4_xs(static_cast<const kata::block_iq4_xs *>(p), y, n);
+    });
+}
+
 // The flash group-8 attention prefill kernel must handle partial 4-token tiles,
 // pos0 > 0 and the causal limit for every token, not just the final row.
 TEST(HipKernels, AttnPrefillFlashCoversPartialTilesAndPos0) {

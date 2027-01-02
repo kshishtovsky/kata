@@ -11658,7 +11658,9 @@ void dequant_typed_f16(hipStream_t stream, uint32_t ggml_type, const void * w,
     };
     switch (ggml_type) {
         case 10: launch(std::integral_constant<int, 10>{}); break;
+        case 12: launch(std::integral_constant<int, 12>{}); break;
         case 13: launch(std::integral_constant<int, 13>{}); break;
+        case 14: launch(std::integral_constant<int, 14>{}); break;
         case 16: launch(std::integral_constant<int, 16>{}); break;
         case 17: launch(std::integral_constant<int, 17>{}); break;
         case 18: launch(std::integral_constant<int, 18>{}); break;

@@ -352,6 +352,7 @@ struct Model::Impl {
         DeviceBuffer wq, wk, wv, wqkv, wo, q_norm, k_norm;
         DeviceBuffer conv, in_proj, out_proj;
         DeviceBuffer gdn_qkv, gdn_gate, ssm_conv1d, ssm_dt_bias, ssm_a, ssm_norm, ssm_alpha, ssm_beta, ssm_out;
+        DeviceBuffer gdn_qkv_f16, ssm_out_f16;
         DeviceBuffer hc_attn_norm, hc_attn_down, hc_attn_up;
         DeviceBuffer hc_ffn_norm, hc_ffn_down, hc_ffn_up;
         DeviceBuffer hc_attn_down_f16, hc_ffn_down_f16;
@@ -901,6 +902,19 @@ struct Model::Impl {
                 } else if (L.is_gdn) {
                     if (is_qwen4exp) {
                         gl.gdn_qkv = upload_tensor(*gpu, file, p + "attn_qkv_gate.weight"); gl.t_gdn_qkv = L.t_gdn_qkv;
+                        // Explicit ~1.5 GB budget (20 QKV + 30 ssm_out layers): a 2 GB
+                        // cache left 1.1 GB free and coincided with 4x slower MoE on
+                        // Windows, before placement accounts for any of it.
+                        if (cfg.gdn_predequant_value())
+                        if (const GgufTensor * tq = file.find(p + "attn_qkv_gate.weight");
+                            tq && (tq->type == 12 || tq->type == 13)) {
+                            try {
+                                gl.gdn_qkv_f16 = gpu->alloc_buffer(tq->n_elements * sizeof(uint16_t));
+                            } catch (const std::exception &) {}
+                            if (gl.gdn_qkv_f16.valid())
+                                gpu->dequant_to_f16(tq->type, gl.gdn_qkv.data(),
+                                                    gl.gdn_qkv_f16.data(), tq->n_elements);
+                        }
                         gl.ssm_beta = upload_tensor(*gpu, file, p + "ssm_beta_alpha.weight"); gl.t_ssm_beta = L.t_ssm_beta_alpha;
                     } else {
                         gl.gdn_qkv = upload_tensor(*gpu, file, p + "attn_qkv.weight"); gl.t_gdn_qkv = L.t_gdn_qkv;
@@ -913,6 +927,17 @@ struct Model::Impl {
                     gl.ssm_a = upload_tensor(*gpu, file, p + "ssm_a");
                     gl.ssm_norm = upload_tensor(*gpu, file, p + "ssm_norm.weight");
                     gl.ssm_out = upload_tensor(*gpu, file, p + "ssm_out.weight"); gl.t_ssm_out = L.t_ssm_out;
+                    if (cfg.gdn_predequant_value())
+                    if (const GgufTensor * to = file.find(p + "ssm_out.weight");
+                         to && (to->type == 12 || to->type == 13 || to->type == 14 ||
+                               to->type == 23)) {
+                        try {
+                            gl.ssm_out_f16 = gpu->alloc_buffer(to->n_elements * sizeof(uint16_t));
+                        } catch (const std::exception &) {}
+                        if (gl.ssm_out_f16.valid())
+                            gpu->dequant_to_f16(to->type, gl.ssm_out.data(),
+                                                gl.ssm_out_f16.data(), to->n_elements);
+                    }
                 } else {
                     gl.conv = upload_tensor(*gpu, file, p + "shortconv.conv.weight");
                     gl.in_proj = upload_tensor_repack(*gpu, file, p + "shortconv.in_proj.weight", gl.t_in);
@@ -3270,8 +3295,12 @@ struct Model::Impl {
                     // avoiding four full-row gathers per GDN layer.
                     const size_t gdn_packed = conv_dim + ssm_d_inner;
                     float * d_ba = d_gate;
-                    gpu_gemm_f32(*gpu, gl.t_gdn_qkv, m, conv_dim + ssm_d_inner, n_embd, d_bcx,
-                                 gl.gdn_qkv.data(), d_norm, dw_f16);
+                    if (cfg.gdn_predequant_value() && m >= 4096 && gl.gdn_qkv_f16.valid())
+                        gpu_gemm_f32(*gpu, GGML_TYPE_GPU_F16_DENSE, m, conv_dim + ssm_d_inner,
+                                     n_embd, d_bcx, gl.gdn_qkv_f16.data(), d_norm, dw_f16);
+                    else
+                        gpu_gemm_f32(*gpu, gl.t_gdn_qkv, m, conv_dim + ssm_d_inner, n_embd, d_bcx,
+                                     gl.gdn_qkv.data(), d_norm, dw_f16);
                     gpu_gemm_f32(*gpu, gl.t_ssm_beta, m, 2 * ssm_dt_rank, n_embd, d_ba,
                                  gl.ssm_beta.data(), d_norm, dw_f16);
                     float * d_hist = static_cast<float *>(gpu_gdn_conv_hist.data())
@@ -3292,8 +3321,12 @@ struct Model::Impl {
                                    d_state, d_attn, m, ssm_n_group, ssm_dt_rank, ssm_d_state,
                                    eps, true, cfg.gdn_row_tile_value(), cfg.gdn_eg_value(),
                                    gdn_packed, 2 * ssm_dt_rank, gdn_wmma_large);
-                    gpu_gemm_f32(*gpu, gl.t_ssm_out, m, n_embd, ssm_d_inner, d_spr,
-                                 gl.ssm_out.data(), d_attn, dw_f16);
+                    if (cfg.gdn_predequant_value() && m >= 4096 && gl.ssm_out_f16.valid())
+                        gpu_gemm_f32(*gpu, GGML_TYPE_GPU_F16_DENSE, m, n_embd, ssm_d_inner, d_spr,
+                                     gl.ssm_out_f16.data(), d_attn, dw_f16);
+                    else
+                        gpu_gemm_f32(*gpu, gl.t_ssm_out, m, n_embd, ssm_d_inner, d_spr,
+                                     gl.ssm_out.data(), d_attn, dw_f16);
                     ++gdn_idx;
                     padd(pt_gdn, tmm);
                 } else {

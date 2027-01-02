@@ -85,6 +85,8 @@ struct Config {
     bool dense_attn_wmma_value() const { return dense_attn_wmma.value_or(true); }
     std::optional<bool> qsa_proj_wmma;
     bool qsa_proj_wmma_value() const { return qsa_proj_wmma.value_or(true); }
+    std::optional<bool> gdn_predequant;
+    bool gdn_predequant_value() const { return gdn_predequant.value_or(true); }
     // Round the QSA activation to BF16 once per chunk instead of per output
     // warp (KATA_QSA_PREROUND=0 is the A arm of the A/B).
     std::optional<bool> qsa_pre_round;
