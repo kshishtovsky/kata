@@ -88,6 +88,11 @@ Config resolve_config(const Config & explicit_cfg) {
             c.dense_attn_wmma = std::string(e) != "0";
         }
     }
+    if (!c.qsa_proj_wmma.has_value()) {
+        if (const char * e = std::getenv("KATA_QSA_PROJ_WMMA")) {
+            c.qsa_proj_wmma = std::string(e) != "0";
+        }
+    }
     if (!c.qsa_pre_round.has_value()) {
         if (const char * e = std::getenv("KATA_QSA_PREROUND")) {
             c.qsa_pre_round = std::string(e) != "0";
@@ -161,6 +166,7 @@ std::string describe(const Config & c) {
     if (c.qsa_scores_legacy_value()) s += " qsa_scores=legacy";
     else if (c.qsa_scores_wmma_value()) s += " qsa_scores=wmma";
     if (c.dense_attn_wmma_value()) s += " dense_attn=wmma";
+    if (c.qsa_proj_wmma_value()) s += " qsa_proj=wmma";
     if (!c.gdn_eg_value()) s += " gdn_eg=off";
     if (!c.moe_warp_rows_value()) s += " moe_warp_rows=off";
     if (!c.moe_router_fuse_value()) s += " moe_router_fuse=off";

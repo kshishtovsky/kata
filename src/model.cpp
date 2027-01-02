@@ -374,6 +374,7 @@ struct Model::Impl {
         uint32_t t_ge = 0, t_ue = 0, t_de = 0;
         // QSA indexer + per-layer key state
         DeviceBuffer idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm, idx_pooled, idx_tail;
+        DeviceBuffer idx_q_proj_f16, idx_k_proj_f16;
         DeviceBuffer idx_pooled_snap, idx_tail_snap;
         bool has_idx = false;
     };
@@ -839,6 +840,22 @@ struct Model::Impl {
                         gl.has_idx = true;
                         gl.idx_q_proj = upload_tensor(*gpu, file, p + "indexer.q_proj.weight");
                         gl.idx_k_proj = upload_tensor(*gpu, file, p + "indexer.k_proj.weight");
+                        if (const GgufTensor * tq = file.find(p + "indexer.q_proj.weight");
+                            tq && tq->type == 30) {
+                            const size_t n = tq->n_bytes / 2;
+                            gl.idx_q_proj_f16 = gpu->alloc_buffer(n * sizeof(uint16_t));
+                            if (gl.idx_q_proj_f16.valid())
+                                gpu->dequant_to_f16(30, gl.idx_q_proj.data(),
+                                                    gl.idx_q_proj_f16.data(), n);
+                        }
+                        if (const GgufTensor * tk = file.find(p + "indexer.k_proj.weight");
+                            tk && tk->type == 30) {
+                            const size_t n = tk->n_bytes / 2;
+                            gl.idx_k_proj_f16 = gpu->alloc_buffer(n * sizeof(uint16_t));
+                            if (gl.idx_k_proj_f16.valid())
+                                gpu->dequant_to_f16(30, gl.idx_k_proj.data(),
+                                                    gl.idx_k_proj_f16.data(), n);
+                        }
                         gl.idx_q_norm = upload_tensor(*gpu, file, p + "indexer.q_norm.weight");
                         gl.idx_k_norm = upload_tensor(*gpu, file, p + "indexer.k_norm.weight");
                         const size_t max_blocks = (n_ctx + 3) / 4 + 2;
@@ -3324,10 +3341,17 @@ struct Model::Impl {
                     float * d_idx_x_bf16 = static_cast<float *>(gpu_idx_x_bf16.data());
                     const bool qsa_preround = cfg.qsa_pre_round_value();
                     const float * d_idx_x = qsa_preround ? d_idx_x_bf16 : d_norm;
+                    const bool idx_proj_wmma = cfg.qsa_proj_wmma_value() && m >= 4096 &&
+                                               qsa_preround && gl.idx_q_proj_f16.valid() &&
+                                               gl.idx_k_proj_f16.valid();
                     if (gl.has_idx && qsa_active) {
                         if (qsa_preround)
                             gpu->qsa_bf16_round({d_norm, d_idx_x_bf16, m * n_embd});
-                        gpu->qsa_bf16_proj({d_idx_x, gl.idx_k_proj.data(), d_idx_k, m, 128, n_embd, qsa_preround});
+                        if (idx_proj_wmma)
+                            gpu_gemm_f32(*gpu, GGML_TYPE_GPU_F16_DENSE, m, 128, n_embd, d_idx_k,
+                                         gl.idx_k_proj_f16.data(), d_idx_x, dw_f16);
+                        else
+                            gpu->qsa_bf16_proj({d_idx_x, gl.idx_k_proj.data(), d_idx_k, m, 128, n_embd, qsa_preround});
                         gpu->qsa_append_keys({d_idx_k, static_cast<const float *>(gl.idx_k_norm.data()),
                                               rope_cos, rope_sin,
                                               static_cast<float *>(gl.idx_pooled.data()),
@@ -3364,8 +3388,12 @@ struct Model::Impl {
                         float * q_idx_q = d_idx_q + q_off * 512;
                         float * q_scores = d_scores + q_off * max_blocks;
                         int32_t * q_ids = d_ids + q_off * 2051;
-                        gpu->qsa_bf16_proj({q_idx_x, gl.idx_q_proj.data(), q_idx_q_raw,
-                                            n_qsa, 512, n_embd, qsa_preround});
+                        if (idx_proj_wmma)
+                            gpu_gemm_f32(*gpu, GGML_TYPE_GPU_F16_DENSE, n_qsa, 512, n_embd,
+                                         q_idx_q_raw, gl.idx_q_proj_f16.data(), q_idx_x, dw_f16);
+                        else
+                            gpu->qsa_bf16_proj({q_idx_x, gl.idx_q_proj.data(), q_idx_q_raw,
+                                                n_qsa, 512, n_embd, qsa_preround});
                         gpu->qsa_norm_rope_q({q_idx_q_raw, static_cast<const float *>(gl.idx_q_norm.data()),
                                               rope_cos, rope_sin, q_idx_q, n_qsa, q_pos0, eps});
                         gpu->qsa_block_scores({q_idx_q, static_cast<const float *>(gl.idx_pooled.data()),

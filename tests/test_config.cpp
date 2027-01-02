@@ -264,6 +264,12 @@ TEST(Config, QsaScoresLegacyIsOptInAndDescribed) {
     const kata::Config dense_off = kata::resolve_config(kata::Config());
     EXPECT_FALSE(dense_off.dense_attn_wmma_value());
     EXPECT_EQ(kata::describe(dense_off).find("dense_attn=wmma"), std::string::npos);
+    EXPECT_TRUE(dense_off.qsa_proj_wmma_value());
+    EXPECT_NE(kata::describe(dense_off).find("qsa_proj=wmma"), std::string::npos);
+    EnvGuard poff("KATA_QSA_PROJ_WMMA", "0");
+    const kata::Config proj_off = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(proj_off.qsa_proj_wmma_value());
+    EXPECT_EQ(kata::describe(proj_off).find("qsa_proj=wmma"), std::string::npos);
     EnvGuard g("KATA_QSA_SCORES_LEGACY", "1");
     const kata::Config leg = kata::resolve_config(kata::Config());
     EXPECT_TRUE(leg.qsa_scores_legacy_value());

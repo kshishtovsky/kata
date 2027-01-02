@@ -2761,6 +2761,52 @@ TEST(HipKernels, QsaBlockScoresWmmaMatchesLegacyWithinFp16Tol) {
     }
 }
 
+TEST(HipKernels, QsaIndexerF16ProjectionMatchesBf16Kernel) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    constexpr int m = 64, rows = 32, cols = 256;
+    std::mt19937 rng(3187);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<float> x(m * cols);
+    for (float & v : x) v = dist(rng);
+    std::vector<float> wf(rows * cols);
+    std::vector<uint16_t> wb(rows * cols);
+    for (size_t i = 0; i < wf.size(); ++i) {
+        wf[i] = dist(rng);
+        uint32_t bits;
+        std::memcpy(&bits, &wf[i], 4);
+        bits += 0x8000u + ((bits >> 16) & 1u);   // round-to-nearest-even to BF16
+        wb[i] = static_cast<uint16_t>(bits >> 16);
+    }
+    auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
+    auto dxr = gpu->alloc_buffer(x.size() * sizeof(float));
+    auto dwb = gpu->alloc_buffer(wb.size() * sizeof(uint16_t));
+    auto dwf = gpu->alloc_buffer(wb.size() * sizeof(uint16_t));
+    auto dob = gpu->alloc_buffer(rows * m * sizeof(float));
+    auto dof = gpu->alloc_buffer(rows * m * sizeof(float));
+    auto dscr = gpu->alloc_buffer((rows * cols + m * cols) * sizeof(uint16_t));
+    dx.upload(x.data(), x.size() * sizeof(float));
+    dwb.upload(wb.data(), wb.size() * sizeof(uint16_t));
+    gpu->qsa_bf16_round({static_cast<const float *>(dx.data()),
+                         static_cast<float *>(dxr.data()), x.size()});
+    gpu->dequant_to_f16(30, dwb.data(), dwf.data(), wb.size());
+    gpu->qsa_bf16_proj({static_cast<const float *>(dxr.data()), dwb.data(),
+                        static_cast<float *>(dob.data()), m, rows, cols, true});
+    gpu->gemm_typed_f32(60, {static_cast<size_t>(m), static_cast<size_t>(rows),
+                             static_cast<size_t>(cols), static_cast<float *>(dof.data()),
+                             dwf.data(), dxr.data(), dscr.data()});
+    gpu->synchronize();
+    std::vector<float> ob(m * rows), of(m * rows);
+    dob.download(ob.data(), ob.size() * sizeof(float));
+    dof.download(of.data(), of.size() * sizeof(float));
+    double max_rel = 0.0;
+    for (size_t i = 0; i < ob.size(); ++i) {
+        const double d = std::fabs(double(of[i]) - double(ob[i]));
+        max_rel = std::max(max_rel, d / std::max(1.0, std::fabs(double(ob[i]))));
+    }
+    EXPECT_LT(max_rel, 2e-2);
+}
+
 // The flash group-8 attention prefill kernel must handle partial 4-token tiles,
 // pos0 > 0 and the causal limit for every token, not just the final row.
 TEST(HipKernels, AttnPrefillFlashCoversPartialTilesAndPos0) {
