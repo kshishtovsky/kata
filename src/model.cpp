@@ -412,6 +412,7 @@ struct Model::Impl {
     DeviceBuffer gpu_pbcx, gpu_pspr, gpu_pffn_g, gpu_pffn_u, gpu_pffn_out, gpu_paq;
     DeviceBuffer gpu_pmoe_logits, gpu_pmoe_tok, gpu_pmoe_pair_idx, gpu_pmoe_pair_w;
     DeviceBuffer gpu_pmoe_offsets, gpu_pmoe_counts, gpu_pmoe_head, gpu_pw_f16;
+    DeviceBuffer gpu_pmoe_x_f16;
     DeviceBuffer gpu_pmoe_active;
     DeviceBuffer gpu_pmoe_aq_in, gpu_pmoe_g, gpu_pmoe_u, gpu_pmoe_aq_d, gpu_pmoe_down;
         DeviceBuffer gpu_idx_k, gpu_idx_q_raw, gpu_idx_q, gpu_idx_scores, gpu_idx_ids;
@@ -1258,6 +1259,9 @@ struct Model::Impl {
             gpu_pmoe_active = gpu->alloc_buffer(sizeof(uint32_t));
             gpu_pmoe_g = gpu->alloc_buffer(max_pairs * n_ff_exp * sizeof(float));
             gpu_pmoe_down = gpu->alloc_buffer(max_pairs * n_embd * sizeof(float));
+            if (is_qwen4exp) {
+                gpu_pmoe_x_f16 = gpu->alloc_buffer(cap * n_embd * sizeof(uint16_t));
+            }
             if (!is_qwen4exp) {
                 gpu_pmoe_aq_in = gpu->alloc_buffer(max_pairs * (n_embd / QK_K) * sizeof(block_q8_K));
                 gpu_pmoe_u = gpu->alloc_buffer(max_pairs * n_ff_exp * sizeof(float));
@@ -3339,9 +3343,12 @@ struct Model::Impl {
                         ? ((pos0 < 2048) ? std::min(m, size_t(2048) - pos0) : 0)
                         : m;
                     if (n_dense > 0) {
+                        // Dense WMMA changes short-prompt PPL (doc2048 +0.68%),
+                        // so keep it on the same 4K large-chunk rule as GDN WMMA.
+                        const bool dense_wmma = cfg.dense_attn_wmma_value() && m >= 4096;
                         gpu->attn_prefill({d_q, dk_cache, dv_cache, pos0, n_dense, n_ctx, n_head,
                                            n_head_kv, head_dim, scale, d_attn, cfg.gpu_kv_dtype,
-                                           dks, dvs});
+                                           dks, dvs, dense_wmma});
                     }
                     const size_t n_qsa = m - n_dense;
                     if (n_qsa > 0) {
@@ -3363,7 +3370,8 @@ struct Model::Impl {
                                               rope_cos, rope_sin, q_idx_q, n_qsa, q_pos0, eps});
                         gpu->qsa_block_scores({q_idx_q, static_cast<const float *>(gl.idx_pooled.data()),
                                                q_scores, n_qsa, q_pos0, max_blocks, max_blocks,
-                                               cfg.qsa_scores_legacy_value()});
+                                               cfg.qsa_scores_legacy_value(),
+                                               cfg.qsa_scores_wmma_value()});
                         gpu->qsa_select_topk({q_scores, q_ids, n_qsa, q_pos0, max_blocks, 2051});
                         gpu->qsa_sparse_attn({d_q + q_off * qw, q_ids, dk_cache, dv_cache,
                                               d_attn + q_off * qw, n_qsa, q_pos0, 2051,
@@ -3415,15 +3423,16 @@ struct Model::Impl {
                          static_cast<uint32_t *>(gpu_pmoe_head.data()),
                          !sigmoid_gate, cfg.moe_min_weight_value(),
                          static_cast<uint32_t *>(gpu_pmoe_active.data())});
+                    gpu->dequant_to_f16(0, d_norm, gpu_pmoe_x_f16.data(), m * n_embd);
                     gpu->moe_prefill_gate_up_silu(
                         {gl.t_ge, n_expert, m, n_ff_exp, n_embd,
                          static_cast<void *>(gpu_pmoe_g.data()),
                          static_cast<const void * const *>(gl.exp_gate_ptrs.data()),
                          static_cast<const void * const *>(gl.exp_up_ptrs.data()),
-                         d_norm,
+                         gpu_pmoe_x_f16.data(),
                          static_cast<const uint32_t *>(gpu_pmoe_tok.data()),
                          static_cast<const uint32_t *>(gpu_pmoe_offsets.data()),
-                         static_cast<const uint32_t *>(gpu_pmoe_counts.data()), false, false,
+                         static_cast<const uint32_t *>(gpu_pmoe_counts.data()), true, true,
                          cfg.moe_skip_empty_wmma_value(), cfg.moe_pair_dequant_value()});
                     gpu->moe_prefill_gemm(
                         {gl.t_de, n_expert, m, n_embd, n_ff_exp,
@@ -3431,7 +3440,7 @@ struct Model::Impl {
                          static_cast<const void * const *>(gl.exp_down_ptrs.data()),
                          gpu_pmoe_g.data(),
                          static_cast<const uint32_t *>(gpu_pmoe_offsets.data()),
-                         static_cast<const uint32_t *>(gpu_pmoe_counts.data()), true, false,
+                         static_cast<const uint32_t *>(gpu_pmoe_counts.data()), false, true,
                          nullptr, cfg.moe_skip_empty_wmma_value()});
                     gpu->moe_scatter_add(
                         static_cast<const float *>(gpu_pmoe_down.data()), d_spr,

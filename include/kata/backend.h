@@ -150,6 +150,7 @@ struct AttnPrefillArgs {
     KvDtype kv_dtype = KvDtype::Fp32;
     const void * k_scales = nullptr;
     const void * v_scales = nullptr;
+    bool wmma = false;
 };
 
 // ---- Qwen4 QSA (full-attention indexer + sparse attention, block 4, top-k 2048) ----
@@ -209,6 +210,7 @@ struct QsaScoreArgs {
     size_t score_stride;
     size_t max_blocks;
     bool legacy = false;
+    bool wmma = false;
 };
 
 struct QsaSelectArgs {

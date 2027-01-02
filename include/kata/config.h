@@ -54,8 +54,8 @@ struct Config {
     // A/B beat 32 by ~7.5% on the delta stage), 8 baseline, or 32.
     std::optional<size_t> gdn_row_tile;
     size_t gdn_row_tile_value() const { return gdn_row_tile.value_or(16); }
-    // Qwen4 GDN prefill WMMA scan (opt-in: KATA_GDN_WMMA=1; changes some
-    // short-prompt greedy tokens vs the scalar recurrence, so off by default).
+    // Qwen4 GDN prefill WMMA scan: unset = large-chunk prefill (m >= 4096),
+    // KATA_GDN_WMMA=1 forces on, =0 forces scalar.
     std::optional<bool> gdn_wmma;
     bool gdn_wmma_value() const { return gdn_wmma.value_or(false); }
     // Unset means the large-chunk (m >= 4096) prefill rule; decode stays scalar.
@@ -79,6 +79,10 @@ struct Config {
     // as the A arm of the multi-block warp A/B.
     std::optional<bool> qsa_scores_legacy;
     bool qsa_scores_legacy_value() const { return qsa_scores_legacy.value_or(false); }
+    std::optional<bool> qsa_scores_wmma;
+    bool qsa_scores_wmma_value() const { return qsa_scores_wmma.value_or(true); }
+    std::optional<bool> dense_attn_wmma;
+    bool dense_attn_wmma_value() const { return dense_attn_wmma.value_or(true); }
     // Round the QSA activation to BF16 once per chunk instead of per output
     // warp (KATA_QSA_PREROUND=0 is the A arm of the A/B).
     std::optional<bool> qsa_pre_round;

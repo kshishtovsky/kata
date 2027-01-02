@@ -252,7 +252,18 @@ TEST(Config, QsaPreRoundDefaultsOnAndEnvCanDisable) {
 TEST(Config, QsaScoresLegacyIsOptInAndDescribed) {
     const kata::Config none = kata::resolve_config(kata::Config());
     EXPECT_FALSE(none.qsa_scores_legacy_value());
-    EXPECT_EQ(kata::describe(none).find("qsa_scores"), std::string::npos);
+    EXPECT_TRUE(none.qsa_scores_wmma_value());
+    EXPECT_NE(kata::describe(none).find("qsa_scores=wmma"), std::string::npos);
+    EnvGuard woff("KATA_QSA_SCORES_WMMA", "0");
+    const kata::Config wmma_off = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(wmma_off.qsa_scores_wmma_value());
+    EXPECT_EQ(kata::describe(wmma_off).find("qsa_scores=wmma"), std::string::npos);
+    EXPECT_TRUE(wmma_off.dense_attn_wmma_value());
+    EXPECT_NE(kata::describe(wmma_off).find("dense_attn=wmma"), std::string::npos);
+    EnvGuard doff("KATA_DENSE_ATTN_WMMA", "0");
+    const kata::Config dense_off = kata::resolve_config(kata::Config());
+    EXPECT_FALSE(dense_off.dense_attn_wmma_value());
+    EXPECT_EQ(kata::describe(dense_off).find("dense_attn=wmma"), std::string::npos);
     EnvGuard g("KATA_QSA_SCORES_LEGACY", "1");
     const kata::Config leg = kata::resolve_config(kata::Config());
     EXPECT_TRUE(leg.qsa_scores_legacy_value());
@@ -271,7 +282,7 @@ TEST(Config, PleSeqIsOptInAndDescribed) {
 
 // The batched qwen4exp prefill needs a same-binary A arm to compare against
 // (EXP-0106 addendum): A/B means one executable, both arms alternating.
-TEST(Config, GdnWmmaIsOptInAndEnvCanEnable) {
+TEST(Config, GdnWmmaLargeChunkDefaultAndEnvOverride) {
     const kata::Config none = kata::resolve_config(kata::Config());
     EXPECT_FALSE(none.gdn_wmma_value());
     EXPECT_FALSE(none.gdn_wmma_for_prefill(4095));

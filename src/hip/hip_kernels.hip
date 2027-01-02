@@ -7404,6 +7404,90 @@ __global__ void block_scores_warp4_kernel(const float * __restrict__ q_idx,
     }
 }
 
+#if KATA_WMMA_ARCH
+// Matrix-core block scorer: 4 queries (4 heads each = 16 WMMA rows) x 64
+// blocks per CTA, K=128. FP16 inputs, FP32 accumulation; scores rounded once
+// to FP16 operands (opt-out KATA_QSA_SCORES_WMMA=0).
+__global__ void block_scores_wmma_kernel(const float * __restrict__ q_idx,
+                                         const float * __restrict__ pooled,
+                                         float * __restrict__ scores, int nq, int pos0,
+                                         int score_stride, int max_blocks) {
+    constexpr int QPER = 4;
+    constexpr int BPER = 64;
+    constexpr int SPAD = 136;
+    __shared__ __align__(16) _Float16 sA[16][SPAD];
+    __shared__ __align__(16) _Float16 sB[BPER][SPAD];
+    const int tid = threadIdx.x;   // 128 = 4 warps
+    const int q0 = static_cast<int>(blockIdx.x) * QPER;
+    const int b0 = static_cast<int>(blockIdx.y) * BPER;
+    if (q0 >= nq || b0 >= max_blocks) return;
+    const int qlast = (q0 + QPER - 1 < nq) ? (q0 + QPER - 1) : (nq - 1);
+    const int n_vis_max = (pos0 + qlast + 1) >> 2;
+    // A: 16 rows (query-local*4 + head) x 128.
+    for (int i = tid; i < 16 * 32; i += 128) {
+        const int row = i >> 5;
+        const int c4 = (i & 31) * 4;
+        const int q = q0 + (row >> 2);
+        const int h = row & 3;
+        float4 v = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (q < nq) {
+            v = *reinterpret_cast<const float4 *>(
+                q_idx + (static_cast<size_t>(q) * 4 + h) * 128 + c4);
+        }
+        const _Float16 hv[4] = {static_cast<_Float16>(v.x), static_cast<_Float16>(v.y),
+                                static_cast<_Float16>(v.z), static_cast<_Float16>(v.w)};
+        __builtin_memcpy(&sA[row][c4], hv, sizeof(hv));
+    }
+    // B: 64 blocks x 128; invisible blocks stay zero.
+    for (int i = tid; i < BPER * 32; i += 128) {
+        const int row = i >> 5;
+        const int c4 = (i & 31) * 4;
+        const int b = b0 + row;
+        float4 v = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (b < max_blocks && b < n_vis_max) {
+            v = *reinterpret_cast<const float4 *>(
+                pooled + static_cast<size_t>(b) * 128 + c4);
+        }
+        const _Float16 hv[4] = {static_cast<_Float16>(v.x), static_cast<_Float16>(v.y),
+                                static_cast<_Float16>(v.z), static_cast<_Float16>(v.w)};
+        __builtin_memcpy(&sB[row][c4], hv, sizeof(hv));
+    }
+    __syncthreads();
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int brow = warp * 16 + (lane & 15);
+    wmma_fp32x8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    #pragma unroll
+    for (int k = 0; k < 128; k += 16) {
+        wmma_fp16x16 af, bf;
+        __builtin_memcpy(&af, &sA[lane & 15][k], sizeof(af));
+        __builtin_memcpy(&bf, &sB[brow][k], sizeof(bf));
+        acc = wmma_f16_16x16x16(af, bf, acc);
+    }
+    float part[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        part[i] = __shfl_xor_sync(0xffffffffull, acc[i], 16);
+    if (lane < 16) {
+        const int b = b0 + warp * 16 + lane;
+        if (b < max_blocks) {
+            #pragma unroll
+            for (int ql = 0; ql < QPER; ++ql) {
+                const int q = q0 + ql;
+                if (q >= nq) continue;
+                const int n_vis = (pos0 + q + 1) >> 2;
+                float s = -1e30f;
+                if (b < n_vis) {
+                    s = fmaxf(acc[2 * ql], 0.0f) + fmaxf(acc[2 * ql + 1], 0.0f) +
+                        fmaxf(part[2 * ql], 0.0f) + fmaxf(part[2 * ql + 1], 0.0f);
+                }
+                scores[static_cast<size_t>(q) * score_stride + b] = s;
+            }
+        }
+    }
+}
+#endif
+
 __device__ __forceinline__ uint32_t sort_key(float f) {
     const uint32_t b = __float_as_uint(f);
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
@@ -7938,6 +8022,7 @@ __device__ __forceinline__ _Float16 f16_from_q4_nibble(int nib) {
 // block scale is folded after each warp's QK partial (softmax reduction) and
 // into the P fragment before PV, so each product is two WMMA ops instead of
 // three and K/V need no lo component or per-value scale multiply.
+template <bool Dense>
 __global__ void sparse_attn_wmma_int4_kernel(const float * __restrict__ q,
                                              const int32_t * __restrict__ ids,
                                              const void * __restrict__ k_cache,
@@ -7958,8 +8043,9 @@ __global__ void sparse_attn_wmma_int4_kernel(const float * __restrict__ q,
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int pos = pos0 + t;
-    const int width = (pos + 1 < kWidth) ? (pos + 1) : kWidth;
-    const int32_t * idrow = ids + static_cast<size_t>(t) * ids_stride;
+    const int width = Dense ? (pos + 1)
+                            : ((pos + 1 < kWidth) ? (pos + 1) : kWidth);
+    const int32_t * idrow = Dense ? nullptr : ids + static_cast<size_t>(t) * ids_stride;
 
     // 33-word rows spread the 16 cell rows across banks on the per-lane
     // K fragment load; stride 32 made all 16 lanes hit one bank.
@@ -8011,7 +8097,7 @@ __global__ void sparse_attn_wmma_int4_kernel(const float * __restrict__ q,
             const int w4 = (tid & 7) * 4;
             uint4 kv = {0, 0, 0, 0}, vv = {0, 0, 0, 0};
             if (cl < nt) {
-                const int cell = idrow[j0 + cl];
+                const int cell = Dense ? (j0 + cl) : idrow[j0 + cl];
                 const size_t b_off = raw_head + static_cast<size_t>(cell) * (HD >> 1) + w4 * 4;
                 kv = *reinterpret_cast<const uint4 *>(
                     static_cast<const uint8_t *>(k_cache) + b_off);
@@ -8032,7 +8118,7 @@ __global__ void sparse_attn_wmma_int4_kernel(const float * __restrict__ q,
             const int blk = s & 7;
             _Float16 ks = static_cast<_Float16>(0.0f), vs = static_cast<_Float16>(0.0f);
             if (cl < nt) {
-                const int cell = idrow[j0 + cl];
+                const int cell = Dense ? (j0 + cl) : idrow[j0 + cl];
                 const size_t sidx = sc_head + static_cast<size_t>(cell) * 8 + blk;
                 ks = static_cast<const _Float16 *>(k_scales)[sidx];
                 vs = static_cast<const _Float16 *>(v_scales)[sidx];
@@ -8377,6 +8463,17 @@ void qsa_append_keys(hipStream_t stream, const kata::QsaAppendKeysArgs & a) {
 
 void qsa_block_scores(hipStream_t stream, const kata::QsaScoreArgs & a) {
     if (a.nq == 0 || a.max_blocks == 0) return;
+#if KATA_WMMA_ARCH
+    if (a.wmma && !a.legacy) {
+        hipLaunchKernelGGL(qsa::block_scores_wmma_kernel,
+                           dim3(static_cast<unsigned int>((a.nq + 3) / 4),
+                                static_cast<unsigned int>((a.max_blocks + 63) / 64)),
+                           dim3(128), 0, stream, a.q_idx, a.pooled, a.scores,
+                           static_cast<int>(a.nq), static_cast<int>(a.pos0),
+                           static_cast<int>(a.score_stride), static_cast<int>(a.max_blocks));
+        return;
+    }
+#endif
     if (a.legacy) {
         hipLaunchKernelGGL(qsa::block_scores_kernel,
                            dim3(static_cast<unsigned int>(a.nq),
@@ -8461,7 +8558,7 @@ void qsa_sparse_attn(hipStream_t stream, const kata::QsaAttnArgs & a) {
                                a.scale);
         } else if constexpr (DT == kata::KvDtype::Int4) {
             if (a.wmma_int4_sparse) {
-                hipLaunchKernelGGL(qsa::sparse_attn_wmma_int4_kernel, grid, dim3(256), 0, stream,
+                hipLaunchKernelGGL(qsa::sparse_attn_wmma_int4_kernel<false>, grid, dim3(256), 0, stream,
                                    a.q, a.ids, a.k_cache, a.v_cache, a.k_scales, a.v_scales,
                                    a.out, static_cast<int>(a.nq), static_cast<int>(a.pos0),
                                    static_cast<int>(a.ids_stride), static_cast<int>(a.n_ctx),
@@ -8515,6 +8612,20 @@ void attn_prefill(hipStream_t stream, const kata::AttnPrefillArgs & a) {
                                a.pos0, a.m, a.n_ctx, a.n_heads, a.n_kv_heads,
                                a.head_dim, a.scale, a.out);
         } else {
+#if KATA_WMMA_ARCH
+            if (a.wmma && a.m >= 1024) {
+                hipLaunchKernelGGL((qsa::sparse_attn_wmma_int4_kernel<true>),
+                                   dim3(static_cast<unsigned int>(a.n_kv_heads),
+                                        static_cast<unsigned int>(a.m)),
+                                   dim3(256), 0, stream,
+                                   a.q, nullptr, a.k_cache, a.v_cache, a.k_scales, a.v_scales,
+                                   a.out, static_cast<int>(a.m), static_cast<int>(a.pos0),
+                                   0, static_cast<int>(a.n_ctx), static_cast<int>(a.n_heads),
+                                   static_cast<int>(a.n_kv_heads), static_cast<int>(a.head_dim),
+                                   a.scale);
+                return;
+            }
+#endif
             hipLaunchKernelGGL((attn_prefill_flash_group8_kernel<kata::KvDtype::Int4>),
                                grid, dim3(256), 0, stream,
                                a.q, a.k_cache, a.v_cache, a.k_scales, a.v_scales,
@@ -10313,13 +10424,14 @@ template <int Type>
 __global__ void moe_prefill_gate_up_typed_kernel(
         int rows, int nb, int cols, int mb_bytes,
         const void * const * gate_ptrs, const void * const * up_ptrs,
-        const float * __restrict__ x_all, float * __restrict__ out_all,
+        const void * __restrict__ x_all, void * __restrict__ out_all,
         const uint32_t * __restrict__ d_tok,
         const uint32_t * __restrict__ d_offsets,
-        const uint32_t * __restrict__ d_counts, int skip_empty_tokens, int pair_dequant) {
+        const uint32_t * __restrict__ d_counts, int skip_empty_tokens,
+        int pair_dequant, int x_is_f16, int out_is_f16) {
     // 256 threads, 64-row x 128-token tile, K=64 per barrier: halves B
     // dequant work and barriers per token vs the 64-token tile.
-    __shared__ _Float16 sa[128][72];
+    __shared__ __align__(16) _Float16 sa[128][72];
     __shared__ _Float16 sbg[64][72];
     __shared__ _Float16 sbu[64][72];
     const int tid = threadIdx.x;   // 0..255, 8 warps
@@ -10355,14 +10467,23 @@ __global__ void moe_prefill_gate_up_typed_kernel(
                 _Float16 * d = &sa[at_t][at_q * 32];
                 if (at < cnt) {
                     const size_t src = static_cast<size_t>(d_tok[off + at]);
-                    const float * xp = x_all + src * cols + kbase + at_q * 32;
-                    #pragma unroll
-                    for (int u = 0; u < 8; ++u) {
-                        const float4 v = *reinterpret_cast<const float4 *>(xp + u * 4);
-                        d[u * 4 + 0] = static_cast<_Float16>(v.x);
-                        d[u * 4 + 1] = static_cast<_Float16>(v.y);
-                        d[u * 4 + 2] = static_cast<_Float16>(v.z);
-                        d[u * 4 + 3] = static_cast<_Float16>(v.w);
+                    const size_t xoff = src * cols + kbase + at_q * 32;
+                    if (x_is_f16) {
+                        const uint4 * sp = reinterpret_cast<const uint4 *>(
+                            static_cast<const _Float16 *>(x_all) + xoff);
+                        uint4 * dp = reinterpret_cast<uint4 *>(d);
+                        #pragma unroll
+                        for (int u = 0; u < 4; ++u) dp[u] = sp[u];
+                    } else {
+                        const float * xp = static_cast<const float *>(x_all) + xoff;
+                        #pragma unroll
+                        for (int u = 0; u < 8; ++u) {
+                            const float4 v = *reinterpret_cast<const float4 *>(xp + u * 4);
+                            d[u * 4 + 0] = static_cast<_Float16>(v.x);
+                            d[u * 4 + 1] = static_cast<_Float16>(v.y);
+                            d[u * 4 + 2] = static_cast<_Float16>(v.z);
+                            d[u * 4 + 3] = static_cast<_Float16>(v.w);
+                        }
                     }
                 } else {
                     #pragma unroll
@@ -10431,8 +10552,12 @@ __global__ void moe_prefill_gate_up_typed_kernel(
                     const int col = row0 + j * 16 + (lane & 15);
                     if (col < rows) {
                         const float g = cg[j][i];
-                        out_all[(off + m_out) * rows + col] =
-                            (g / (1.0f + expf(-g))) * cu[j][i];
+                        const float v = (g / (1.0f + expf(-g))) * cu[j][i];
+                        if (out_is_f16)
+                            static_cast<_Float16 *>(out_all)[(off + m_out) * rows + col] =
+                                static_cast<_Float16>(v);
+                        else
+                            static_cast<float *>(out_all)[(off + m_out) * rows + col] = v;
                     }
                 }
             }
@@ -10445,9 +10570,9 @@ template <int Type>
 __global__ void moe_prefill_down_typed_kernel(
         int rows, int nb, int cols, int mb_bytes,
         const void * const * w_ptrs,
-        const float * __restrict__ x_all, float * __restrict__ out_all,
+        const void * __restrict__ x_all, float * __restrict__ out_all,
         const uint32_t * __restrict__ d_offsets,
-        const uint32_t * __restrict__ d_counts, int skip_empty_tokens) {
+        const uint32_t * __restrict__ d_counts, int skip_empty_tokens, int x_is_f16) {
     // 128-token x 128-row tile: matches the gate/up token pairing so each
     // expert's down weights are dequantized once per 128 routed tokens.
     __shared__ __align__(16) _Float16 sa[128][72];
@@ -10466,7 +10591,8 @@ __global__ void moe_prefill_down_typed_kernel(
     const size_t roff = static_cast<size_t>(row0 + (valid_r ? r : 0));
     const uint8_t * wbase = static_cast<const uint8_t *>(w_ptrs[e]) + roff * nb * mb_bytes;
     const size_t off = d_offsets[e];
-    const float * xe = x_all + off * cols;
+    const float * xe = static_cast<const float *>(x_all) + off * cols;
+    const _Float16 * xe16 = static_cast<const _Float16 *>(x_all) + off * cols;
     for (int tok0 = static_cast<int>(blockIdx.y) * 128; tok0 < cnt;
          tok0 += static_cast<int>(gridDim.y) * 128) {
         wmma_fp32x8 acc[8];
@@ -10482,15 +10608,23 @@ __global__ void moe_prefill_down_typed_kernel(
             {
                 _Float16 * d = &sa[at_t][at_q * 32];
                 if (tok0 + at_t < cnt) {
-                    const float * xp = xe + static_cast<size_t>(tok0 + at_t) * cols +
-                                       kbase + at_q * 32;
-                    #pragma unroll
-                    for (int u = 0; u < 8; ++u) {
-                        const float4 v = *reinterpret_cast<const float4 *>(xp + u * 4);
-                        d[u * 4 + 0] = static_cast<_Float16>(v.x);
-                        d[u * 4 + 1] = static_cast<_Float16>(v.y);
-                        d[u * 4 + 2] = static_cast<_Float16>(v.z);
-                        d[u * 4 + 3] = static_cast<_Float16>(v.w);
+                    const size_t xoff = static_cast<size_t>(tok0 + at_t) * cols +
+                                        kbase + at_q * 32;
+                    if (x_is_f16) {
+                        const uint4 * sp = reinterpret_cast<const uint4 *>(xe16 + xoff);
+                        uint4 * dp = reinterpret_cast<uint4 *>(d);
+                        #pragma unroll
+                        for (int u = 0; u < 4; ++u) dp[u] = sp[u];
+                    } else {
+                        const float * xp = xe + xoff;
+                        #pragma unroll
+                        for (int u = 0; u < 8; ++u) {
+                            const float4 v = *reinterpret_cast<const float4 *>(xp + u * 4);
+                            d[u * 4 + 0] = static_cast<_Float16>(v.x);
+                            d[u * 4 + 1] = static_cast<_Float16>(v.y);
+                            d[u * 4 + 2] = static_cast<_Float16>(v.z);
+                            d[u * 4 + 3] = static_cast<_Float16>(v.w);
+                        }
                     }
                 } else {
                     #pragma unroll
@@ -10654,11 +10788,10 @@ static void launch_moe_gate_up_tiled(hipStream_t stream,
                             static_cast<unsigned int>(a.n_expert)),
                        dim3(256), 0, stream,
                        static_cast<int>(a.rows), nb, static_cast<int>(a.cols), mb,
-                       a.gate_ptrs, a.up_ptrs,
-                       static_cast<const float *>(a.x_all),
-                       static_cast<float *>(a.out_all),
+                       a.gate_ptrs, a.up_ptrs, a.x_all, a.out_all,
                        a.d_tok, a.d_offsets, a.d_counts,
-                       a.skip_empty_tokens ? 1 : 0, a.pair_dequant ? 1 : 0);
+                       a.skip_empty_tokens ? 1 : 0, a.pair_dequant ? 1 : 0,
+                       a.x_is_f16 ? 1 : 0, a.out_is_f16 ? 1 : 0);
 }
 
 template <int Type>
@@ -10672,9 +10805,9 @@ static void launch_moe_down_tiled(hipStream_t stream, const kata::MoePrefillGemm
                             static_cast<unsigned int>(a.n_expert)),
                        dim3(256), 0, stream,
                        static_cast<int>(a.rows), nb, static_cast<int>(a.cols), mb,
-                       a.w_ptrs, static_cast<const float *>(a.x_all),
+                       a.w_ptrs, a.x_all,
                        a.out_all, a.d_offsets, a.d_counts,
-                       a.skip_empty_tokens ? 1 : 0);
+                       a.skip_empty_tokens ? 1 : 0, a.x_is_f16 ? 1 : 0);
 }
 
 __global__ void moe_router_multi_f32_kernel(const float * __restrict__ gate_inp,
@@ -11213,7 +11346,8 @@ bool moe_gpu_layer_multi(hipStream_t stream, const kata::MoeGpuMultiArgs & a) {
 }
 
 bool moe_prefill_gate_up_tiled_f32(hipStream_t stream, const kata::MoePrefillGateUpArgs & a) {
-    if (a.x_is_f16 || a.out_is_f16) return false;
+    if ((a.x_is_f16 || a.out_is_f16) && a.x_is_f16 != a.out_is_f16) return false;
+    if (a.w_type == 12 && (a.x_is_f16 || a.out_is_f16)) return false;
     const int mb = macro_block_bytes(a.w_type);
     if (mb == 0 || a.n_expert == 0 || a.rows == 0 || (a.cols % 256) != 0) return false;
     switch (a.w_type) {
@@ -11236,7 +11370,12 @@ bool moe_prefill_gate_up_tiled_f32(hipStream_t stream, const kata::MoePrefillGat
 }
 
 bool moe_prefill_gemm_tiled_f32(hipStream_t stream, const kata::MoePrefillGemmArgs & a) {
-    if (!a.x_is_f32) return false;
+    if (!a.x_is_f32 && !a.x_is_f16) return false;
+    if (a.x_is_f16) {
+        if (a.w_type != 16 && a.w_type != 17 && a.w_type != 18 &&
+            a.w_type != 21 && a.w_type != 22 && a.w_type != 29)
+            return false;
+    }
     const int mb = macro_block_bytes(a.w_type);
     if (mb == 0 || a.n_expert == 0 || a.rows == 0 || (a.cols % 256) != 0) return false;
     const int rpb = 1;
@@ -11493,6 +11632,12 @@ void dequant_typed_f16(hipStream_t stream, uint32_t ggml_type, const void * w,
     const size_t n = rows * cols;
     if (n == 0) return;
     auto * dst = static_cast<_Float16 *>(out_f16);
+    if (ggml_type == 0) {
+        const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
+        hipLaunchKernelGGL(float_to_f16_kernel, dim3(blocks), dim3(256), 0, stream,
+                           static_cast<const float *>(w), dst, n);
+        return;
+    }
     if (ggml_type == 8) {
         const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
         hipLaunchKernelGGL((dequant_q8_0_kernel<_Float16>), dim3(blocks), dim3(256), 0, stream,

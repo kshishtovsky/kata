@@ -2686,6 +2686,79 @@ TEST(HipKernels, MoePrefillWmmaGateUpDownMatchDoubleReference) {
             }
         }
     }
+    // FP16 activation/output gate/up path: input conversion happens once and
+    // the output is rounded once, matching the f32 path's down-kernel input.
+    {
+        std::vector<_Float16> xh(x.size());
+        for (size_t i = 0; i < x.size(); ++i) xh[i] = static_cast<_Float16>(x[i]);
+        auto dxh = gpu->alloc_buffer(xh.size() * sizeof(_Float16));
+        dxh.upload(xh.data(), xh.size() * sizeof(_Float16));
+        auto dout_h = gpu->alloc_buffer(pairs * rows_gu * sizeof(_Float16));
+        gpu->moe_prefill_gate_up_silu(
+            {30, n_exp, max_cnt, rows_gu, cols_gu,
+             static_cast<void *>(dout_h.data()),
+             static_cast<const void * const *>(g_slab.ptrs.data()),
+             static_cast<const void * const *>(u_slab.ptrs.data()),
+             static_cast<const void *>(dxh.data()),
+             static_cast<const uint32_t *>(d_tok.data()),
+             static_cast<const uint32_t *>(d_offs.data()),
+             static_cast<const uint32_t *>(d_cnts.data()), true, true, true});
+        gpu->synchronize();
+        std::vector<_Float16> got_h(pairs * rows_gu);
+        dout_h.download(got_h.data(), got_h.size() * sizeof(_Float16));
+        for (size_t i = 0; i < got_h.size(); ++i)
+            EXPECT_EQ(got_h[i], static_cast<_Float16>(got_gu[i])) << "i=" << i;
+    }
+}
+
+TEST(HipKernels, QsaBlockScoresWmmaMatchesLegacyWithinFp16Tol) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    constexpr int nq = 9, H = 4, D = 128;
+    const int pos0 = 193, max_blocks = 70, stride = 80;
+    std::mt19937 rng(9917);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    std::vector<float> q(static_cast<size_t>(nq) * H * D);
+    std::vector<float> pooled(static_cast<size_t>(max_blocks) * D);
+    for (float & v : q) v = dist(rng);
+    for (float & v : pooled) v = dist(rng);
+    auto dq = gpu->alloc_buffer(q.size() * sizeof(float));
+    auto dp = gpu->alloc_buffer(pooled.size() * sizeof(float));
+    dq.upload(q.data(), q.size() * sizeof(float));
+    dp.upload(pooled.data(), pooled.size() * sizeof(float));
+    const std::vector<float> sentinel(static_cast<size_t>(nq) * stride, 12345.0f);
+    auto dl = gpu->alloc_buffer(sentinel.size() * sizeof(float));
+    auto dw = gpu->alloc_buffer(sentinel.size() * sizeof(float));
+    dl.upload(sentinel.data(), sentinel.size() * sizeof(float));
+    dw.upload(sentinel.data(), sentinel.size() * sizeof(float));
+    gpu->qsa_block_scores({static_cast<const float *>(dq.data()),
+                           static_cast<const float *>(dp.data()),
+                           static_cast<float *>(dl.data()), nq, pos0,
+                           static_cast<size_t>(stride), static_cast<size_t>(max_blocks),
+                           true, false});
+    gpu->qsa_block_scores({static_cast<const float *>(dq.data()),
+                           static_cast<const float *>(dp.data()),
+                           static_cast<float *>(dw.data()), nq, pos0,
+                           static_cast<size_t>(stride), static_cast<size_t>(max_blocks),
+                           false, true});
+    gpu->synchronize();
+    std::vector<float> leg(sentinel.size()), wm(sentinel.size());
+    dl.download(leg.data(), leg.size() * sizeof(float));
+    dw.download(wm.data(), wm.size() * sizeof(float));
+    for (int qq = 0; qq < nq; ++qq) {
+        const int n_vis = (pos0 + qq + 1) / 4;
+        for (int b = 0; b < stride; ++b) {
+            const size_t i = static_cast<size_t>(qq) * stride + b;
+            if (b < max_blocks && b < n_vis) {
+                EXPECT_NEAR(wm[i], leg[i], 4e-2f * std::max(1.0f, std::fabs(leg[i])))
+                    << "q=" << qq << " b=" << b;
+            } else if (b < max_blocks) {
+                EXPECT_EQ(wm[i], -1e30f) << "q=" << qq << " b=" << b;
+            } else {
+                EXPECT_EQ(wm[i], 12345.0f) << "stride tail q=" << qq << " b=" << b;
+            }
+        }
+    }
 }
 
 // The flash group-8 attention prefill kernel must handle partial 4-token tiles,
@@ -2751,6 +2824,56 @@ TEST(HipKernels, AttnPrefillFlashCoversPartialTilesAndPos0) {
         }
         if (::testing::Test::HasFailure()) return;
     }
+}
+
+TEST(HipKernels, AttnPrefillDenseWmmaInt4MatchesScalar) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    constexpr size_t n_heads = 16, n_kv_heads = 2, head_dim = 256;
+    const size_t m = 1024, n_ctx = 1024, kv_stride = n_kv_heads * head_dim;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    std::mt19937 rng(77123);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<float> q(m * n_heads * head_dim);
+    std::vector<float> sk(m * kv_stride), sv(m * kv_stride);
+    for (float & v : q) v = dist(rng);
+    for (float & v : sk) v = dist(rng);
+    for (float & v : sv) v = dist(rng);
+    auto dq = gpu->alloc_buffer(q.size() * sizeof(float));
+    auto dsk = gpu->alloc_buffer(sk.size() * sizeof(float));
+    auto dsv = gpu->alloc_buffer(sv.size() * sizeof(float));
+    dq.upload(q.data(), q.size() * sizeof(float));
+    dsk.upload(sk.data(), sk.size() * sizeof(float));
+    dsv.upload(sv.data(), sv.size() * sizeof(float));
+    auto dk = gpu->alloc_buffer(n_kv_heads * n_ctx * (head_dim / 2));
+    auto dv = gpu->alloc_buffer(n_kv_heads * n_ctx * (head_dim / 2));
+    auto dks = gpu->alloc_buffer(n_kv_heads * n_ctx * (head_dim / 32) * 2);
+    auto dvs = gpu->alloc_buffer(n_kv_heads * n_ctx * (head_dim / 32) * 2);
+    gpu->write_kv_batch({dk.data(), dv.data(), 0, m, n_ctx, n_kv_heads, head_dim,
+                         static_cast<const float *>(dsk.data()),
+                         static_cast<const float *>(dsv.data()),
+                         kata::KvDtype::Int4, dks.data(), dvs.data()});
+    auto dout_s = gpu->alloc_buffer(q.size() * sizeof(float));
+    auto dout_w = gpu->alloc_buffer(q.size() * sizeof(float));
+    gpu->attn_prefill({static_cast<const float *>(dq.data()), dk.data(), dv.data(),
+                       0, m, n_ctx, n_heads, n_kv_heads, head_dim, scale,
+                       static_cast<float *>(dout_s.data()), kata::KvDtype::Int4,
+                       dks.data(), dvs.data(), false});
+    gpu->attn_prefill({static_cast<const float *>(dq.data()), dk.data(), dv.data(),
+                       0, m, n_ctx, n_heads, n_kv_heads, head_dim, scale,
+                       static_cast<float *>(dout_w.data()), kata::KvDtype::Int4,
+                       dks.data(), dvs.data(), true});
+    gpu->synchronize();
+    std::vector<float> got_s(q.size()), got_w(q.size());
+    dout_s.download(got_s.data(), got_s.size() * sizeof(float));
+    dout_w.download(got_w.data(), got_w.size() * sizeof(float));
+    double max_abs = 0.0, max_rel = 0.0;
+    for (size_t i = 0; i < got_s.size(); ++i) {
+        const double d = std::fabs(double(got_w[i]) - double(got_s[i]));
+        max_abs = std::max(max_abs, d);
+        max_rel = std::max(max_rel, d / std::max(1.0, std::fabs(double(got_s[i]))));
+    }
+    EXPECT_LT(max_rel, 2e-2) << "max_abs=" << max_abs;
 }
 
 namespace qsa_ref {
