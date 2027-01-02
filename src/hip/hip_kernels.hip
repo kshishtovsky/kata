@@ -9386,7 +9386,9 @@ __device__ __forceinline__ bool iq_dot8_q8(const void * blk_ptr, int group32,
 template <int Type>
 struct BlockTypeOf;
 template <> struct BlockTypeOf<10> { using T = kata::block_q2_K; };
+template <> struct BlockTypeOf<12> { using T = kata::block_q4_K; };
 template <> struct BlockTypeOf<13> { using T = kata::block_q5_K; };
+template <> struct BlockTypeOf<14> { using T = kata::block_q6_K; };
 template <> struct BlockTypeOf<16> { using T = kata::block_iq2_xxs; };
 template <> struct BlockTypeOf<17> { using T = kata::block_iq2_xs; };
 template <> struct BlockTypeOf<18> { using T = kata::block_iq3_xxs; };
