@@ -5457,6 +5457,7 @@ struct Model::Impl {
                 if (n_dense < T) {
                     const size_t q_pos0 = pos0 + n_dense;
                     const size_t n_sparse = T - n_dense;
+                    const size_t max_blocks = (pos0 + T) / 4;
                     float * q_raw = static_cast<float *>(gpu_idx_q_raw.data());
                     float * q_idx = static_cast<float *>(gpu_idx_q.data());
                     float * scores = static_cast<float *>(gpu_idx_scores.data());
@@ -5465,19 +5466,13 @@ struct Model::Impl {
                                         n_sparse, 512, n_embd});
                     gpu->qsa_norm_rope_q({q_raw, static_cast<const float *>(gl.idx_q_norm.data()),
                                           rope_cos, rope_sin, q_idx, n_sparse, q_pos0, eps});
+                    gpu->qsa_block_scores({q_idx, static_cast<const float *>(gl.idx_pooled.data()),
+                                           scores, n_sparse, q_pos0, max_blocks, max_blocks});
+                    gpu->qsa_select_topk({scores, ids, n_sparse, q_pos0, max_blocks, 2051});
                     for (size_t i = 0; i < n_sparse; ++i) {
                         const size_t t = n_dense + i;
-                        const size_t pos = q_pos0 + i;
-                        // Serial decode advances the QSA block pool one token at
-                        // a time; using the batch-end block count let earlier
-                        // rows attend to future blocks.
-                        const size_t mb = (pos + 1) / 4;
-                        gpu->qsa_block_scores({q_idx + i * 512,
-                                               static_cast<const float *>(gl.idx_pooled.data()),
-                                               scores, 1, pos, mb, mb});
-                        gpu->qsa_select_topk({scores, ids, 1, pos, mb, 2051});
-                        gpu->qsa_sparse_attn({qbuf + t * qw, ids, dk_cache, dv_cache,
-                                              pattn + t * qw, 1, pos, 2051, n_ctx,
+                        gpu->qsa_sparse_attn({qbuf + t * qw, ids + i * 2051, dk_cache, dv_cache,
+                                              pattn + t * qw, 1, q_pos0 + i, 2051, n_ctx,
                                               n_head, n_head_kv, head_dim, scale, cfg.gpu_kv_dtype,
                                               dks, dvs,
                                               static_cast<float *>(gpu_qsa_attn_scratch.data())});
