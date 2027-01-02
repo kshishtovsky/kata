@@ -687,6 +687,19 @@ struct Model::Impl {
         return dst;
     }
 
+    // Large prefill-only copies must leave WDDM headroom; crossing the
+    // ~1.5 GB free-VRAM floor turns the MoE prefill stage ~4x slower
+    // (EXP-0111 Addendum 127/180). Skip the copy when it would breach it.
+    static bool vram_prefill_copy_ok(const Backend & gpu, size_t bytes) {
+        const DeviceCaps caps = gpu.device_caps();
+        if (!caps.available || caps.free_vram_bytes == 0) return true;
+        // ubatch=4096 prefill buffers alone take ~2.4 GB; keep at least
+        // 4 GiB free after the copies so ensure_gpu_prefill_buffers cannot
+        // push the device into WDDM thrash.
+        constexpr size_t kReserve = size_t(4096) << 20;
+        return caps.free_vram_bytes > bytes + kReserve;
+    }
+
     static DeviceBuffer upload_q8_0_as_f16(const Backend & gpu, const GgufFile & f,
                                             const std::string & name, const DeviceBuffer & src) {
         const GgufTensor * t = f.find(name);
@@ -928,16 +941,8 @@ struct Model::Impl {
                         // Explicit ~1.5 GB budget (20 QKV + 30 ssm_out layers): a 2 GB
                         // cache left 1.1 GB free and coincided with 4x slower MoE on
                         // Windows, before placement accounts for any of it.
-                        if (cfg.gdn_predequant_value())
-                        if (const GgufTensor * tq = file.find(p + "attn_qkv_gate.weight");
-                            tq && (tq->type == 12 || tq->type == 13)) {
-                            try {
-                                gl.gdn_qkv_f16 = gpu->alloc_buffer(tq->n_elements * sizeof(uint16_t));
-                            } catch (const std::exception &) {}
-                            if (gl.gdn_qkv_f16.valid())
-                                gpu->dequant_to_f16(tq->type, gl.gdn_qkv.data(),
-                                                    gl.gdn_qkv_f16.data(), tq->n_elements);
-                        }
+                        // GDN predequant buffers are allocated after all weights and MTP are
+                        // resident (alloc_gdn_predequant), when the VRAM budget is final.
                         gl.ssm_beta = upload_tensor(*gpu, file, p + "ssm_beta_alpha.weight"); gl.t_ssm_beta = L.t_ssm_beta_alpha;
                     } else {
                         gl.gdn_qkv = upload_tensor(*gpu, file, p + "attn_qkv.weight"); gl.t_gdn_qkv = L.t_gdn_qkv;
@@ -950,17 +955,6 @@ struct Model::Impl {
                     gl.ssm_a = upload_tensor(*gpu, file, p + "ssm_a");
                     gl.ssm_norm = upload_tensor(*gpu, file, p + "ssm_norm.weight");
                     gl.ssm_out = upload_tensor(*gpu, file, p + "ssm_out.weight"); gl.t_ssm_out = L.t_ssm_out;
-                    if (cfg.gdn_predequant_value())
-                    if (const GgufTensor * to = file.find(p + "ssm_out.weight");
-                         to && (to->type == 12 || to->type == 13 || to->type == 14 ||
-                               to->type == 23)) {
-                        try {
-                            gl.ssm_out_f16 = gpu->alloc_buffer(to->n_elements * sizeof(uint16_t));
-                        } catch (const std::exception &) {}
-                        if (gl.ssm_out_f16.valid())
-                            gpu->dequant_to_f16(to->type, gl.ssm_out.data(),
-                                                gl.ssm_out_f16.data(), to->n_elements);
-                    }
                 } else {
                     gl.conv = upload_tensor(*gpu, file, p + "shortconv.conv.weight");
                     gl.in_proj = upload_tensor_repack(*gpu, file, p + "shortconv.in_proj.weight", gl.t_in);
@@ -1213,6 +1207,51 @@ struct Model::Impl {
                     all_moe_on_gpu = false;
                     break;
                 }
+            }
+        }
+    }
+
+    // Prefill-only FP16 copies of GDN projections. They buy ~5% prefill
+    // speedup, but on Windows/WDDM a large extra allocation that leaves less
+    // than ~2 GB free turns the MoE prefill stage ~4x slower (EXP-0111
+    // Addendum 127/180). Allocate all-or-nothing once the final resident set
+    // (weights + KV + MTP) is known.
+    void alloc_gdn_predequant() {
+        const Backend * gpu = gpu_backend();
+        if (!gpu || !is_qwen4exp || !cfg.gdn_predequant_value()) return;
+        size_t total = 0;
+        for (size_t il = 0; il < n_layer; ++il) {
+            if (!layers[il].is_gdn) continue;
+            const std::string p = "blk." + std::to_string(il) + ".";
+            if (const GgufTensor * tq = file.find(p + "attn_qkv_gate.weight");
+                tq && (tq->type == 12 || tq->type == 13))
+                total += tq->n_elements * sizeof(uint16_t);
+            if (const GgufTensor * to = file.find(p + "ssm_out.weight");
+                to && (to->type == 12 || to->type == 13 || to->type == 14 || to->type == 23))
+                total += to->n_elements * sizeof(uint16_t);
+        }
+        if (total == 0 || !vram_prefill_copy_ok(*gpu, total)) return;
+        for (size_t il = 0; il < n_layer; ++il) {
+            if (!layers[il].is_gdn) continue;
+            GpuLayer & gl = gpu_layers[il];
+            const std::string p = "blk." + std::to_string(il) + ".";
+            if (const GgufTensor * tq = file.find(p + "attn_qkv_gate.weight");
+                tq && (tq->type == 12 || tq->type == 13)) {
+                try {
+                    gl.gdn_qkv_f16 = gpu->alloc_buffer(tq->n_elements * sizeof(uint16_t));
+                } catch (const std::exception &) {}
+                if (gl.gdn_qkv_f16.valid())
+                    gpu->dequant_to_f16(tq->type, gl.gdn_qkv.data(),
+                                        gl.gdn_qkv_f16.data(), tq->n_elements);
+            }
+            if (const GgufTensor * to = file.find(p + "ssm_out.weight");
+                to && (to->type == 12 || to->type == 13 || to->type == 14 || to->type == 23)) {
+                try {
+                    gl.ssm_out_f16 = gpu->alloc_buffer(to->n_elements * sizeof(uint16_t));
+                } catch (const std::exception &) {}
+                if (gl.ssm_out_f16.valid())
+                    gpu->dequant_to_f16(to->type, gl.ssm_out.data(),
+                                        gl.ssm_out_f16.data(), to->n_elements);
             }
         }
     }
@@ -6239,6 +6278,7 @@ void Model::load(const std::string & path, size_t n_ctx, const std::string & ple
     m.alloc();
     m.alloc_gpu();
     m.load_mtp();
+    m.alloc_gdn_predequant();
     n_vocab_ = m.n_vocab;
     n_embd_ = m.n_embd;
     n_layer_ = m.n_layer;
