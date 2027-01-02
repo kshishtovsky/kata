@@ -8292,22 +8292,24 @@ __global__ void sparse_attn_wmma_int4_kernel(const float * __restrict__ q,
     }
 }
 
-// Decode-only split-K over selected cells: one block per (query head, split),
-// 4 waves per block, same partial layout as attn_decode_reduce_kernel.
+// GQA-grouped sparse decode split-K: one block per (kv head, split), 8 warps
+// = the 8 query heads of that kv head. K/V for each selected cell is loaded
+// and dequantized once into shared memory and reused by all 8 heads.
 template <kata::KvDtype DType>
-__global__ void sparse_decode_splitk_kernel(
+__global__ void sparse_decode_gqa_splitk_kernel(
         const float * __restrict__ q, const int32_t * __restrict__ ids,
         const void * __restrict__ k_cache, const void * __restrict__ v_cache,
         const void * __restrict__ k_scales, const void * __restrict__ v_scales,
         float * __restrict__ split_scratch, int pos0, int n_ctx, int n_heads,
         int n_kv_heads, int head_dim, float scale, int n_splits) {
-    const int qh = blockIdx.x;
+    const int kvh = blockIdx.x;
     const int split = blockIdx.y;
-    if (qh >= n_heads) return;
-    const int kvh = qh / (n_heads / n_kv_heads);
     const int tid = threadIdx.x;
-    const int wave = tid >> 5;
+    const int warp = tid >> 5;             // query head in the group (0..7)
     const int lane = tid & 31;
+    const int group = n_heads / n_kv_heads;
+    if (kvh >= n_kv_heads || warp >= group) return;
+    const int qh = kvh * group + warp;
     const size_t stride = static_cast<size_t>(head_dim + 2);
     float * dst = split_scratch + (static_cast<size_t>(qh) * 128 + split) * stride;
     const int n_kv = pos0 + 1;
@@ -8315,7 +8317,7 @@ __global__ void sparse_decode_splitk_kernel(
     const int chunk = (width + n_splits - 1) / n_splits;
     const int t_start = split * chunk;
     if (t_start >= width) {
-        if (tid == 0) { dst[0] = -1e30f; dst[1] = 0.0f; }
+        if (lane == 0) { dst[0] = -1e30f; dst[1] = 0.0f; }
         return;
     }
     const int t_end = (t_start + chunk < width) ? (t_start + chunk) : width;
@@ -8328,71 +8330,82 @@ __global__ void sparse_decode_splitk_kernel(
         qr[0] = a.x * sl2; qr[1] = a.y * sl2; qr[2] = a.z * sl2; qr[3] = a.w * sl2;
         qr[4] = b.x * sl2; qr[5] = b.y * sl2; qr[6] = b.z * sl2; qr[7] = b.w * sl2;
     }
+    __shared__ float sk[256];
+    __shared__ float sv[256];
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     float mmax = -1e30f, lsum = 0.0f;
     const size_t head_off = static_cast<size_t>(kvh) * n_ctx * head_dim;
     const int n_blk = head_dim >> 5;
     const size_t s_head_off = static_cast<size_t>(kvh) * n_ctx * n_blk;
-    for (int j = t_start + wave; j < t_end; j += 4) {
+    const size_t bstride = static_cast<size_t>(head_dim >> 1);
+    const size_t k_b_off = static_cast<size_t>(kvh) * n_ctx * bstride +
+                           static_cast<size_t>(lane) * 4;
+    for (int j = t_start; j < t_end; ++j) {
         const int cell = ids[j];
-        const size_t off = head_off + static_cast<size_t>(cell) * head_dim + lane * 8;
-        float kf[8], vf[8];
-        if constexpr (DType == kata::KvDtype::Fp16) {
-            const uint4 kp = *reinterpret_cast<const uint4 *>(
-                static_cast<const _Float16 *>(k_cache) + off);
-            const uint4 vp = *reinterpret_cast<const uint4 *>(
-                static_cast<const _Float16 *>(v_cache) + off);
-            const _Float16 * kh = reinterpret_cast<const _Float16 *>(&kp);
-            const _Float16 * vh = reinterpret_cast<const _Float16 *>(&vp);
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                kf[i] = static_cast<float>(kh[i]);
-                vf[i] = static_cast<float>(vh[i]);
+        if (warp == 0) {
+            const size_t off = head_off + static_cast<size_t>(cell) * head_dim + lane * 8;
+            float kf[8], vf[8];
+            if constexpr (DType == kata::KvDtype::Fp16) {
+                const uint4 kp = *reinterpret_cast<const uint4 *>(
+                    static_cast<const _Float16 *>(k_cache) + off);
+                const uint4 vp = *reinterpret_cast<const uint4 *>(
+                    static_cast<const _Float16 *>(v_cache) + off);
+                const _Float16 * kh = reinterpret_cast<const _Float16 *>(&kp);
+                const _Float16 * vh = reinterpret_cast<const _Float16 *>(&vp);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    kf[i] = static_cast<float>(kh[i]);
+                    vf[i] = static_cast<float>(vh[i]);
+                }
+            } else if constexpr (DType == kata::KvDtype::Fp32) {
+                const float * kp = static_cast<const float *>(k_cache) + off;
+                const float * vp = static_cast<const float *>(v_cache) + off;
+                const float4 a = *reinterpret_cast<const float4 *>(kp);
+                const float4 b = *reinterpret_cast<const float4 *>(kp + 4);
+                const float4 c = *reinterpret_cast<const float4 *>(vp);
+                const float4 d = *reinterpret_cast<const float4 *>(vp + 4);
+                kf[0] = a.x; kf[1] = a.y; kf[2] = a.z; kf[3] = a.w;
+                kf[4] = b.x; kf[5] = b.y; kf[6] = b.z; kf[7] = b.w;
+                vf[0] = c.x; vf[1] = c.y; vf[2] = c.z; vf[3] = c.w;
+                vf[4] = d.x; vf[5] = d.y; vf[6] = d.z; vf[7] = d.w;
+            } else if constexpr (DType == kata::KvDtype::Int8) {
+                const int8_t * kh = static_cast<const int8_t *>(k_cache) + off;
+                const int8_t * vh = static_cast<const int8_t *>(v_cache) + off;
+                const size_t sidx = s_head_off + static_cast<size_t>(cell) * n_blk + (lane >> 2);
+                const float ks = static_cast<float>(static_cast<const _Float16 *>(k_scales)[sidx]);
+                const float vs = static_cast<float>(static_cast<const _Float16 *>(v_scales)[sidx]);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    kf[i] = static_cast<float>(kh[i]) * ks;
+                    vf[i] = static_cast<float>(vh[i]) * vs;
+                }
+            } else {
+                const size_t b_off = k_b_off + static_cast<size_t>(cell) * bstride;
+                const uint32_t kb = *reinterpret_cast<const uint32_t *>(
+                    static_cast<const uint8_t *>(k_cache) + b_off);
+                const uint32_t vb = *reinterpret_cast<const uint32_t *>(
+                    static_cast<const uint8_t *>(v_cache) + b_off);
+                const size_t sidx = s_head_off + static_cast<size_t>(cell) * n_blk + (lane >> 2);
+                const float ks = static_cast<float>(static_cast<const _Float16 *>(k_scales)[sidx]);
+                const float vs = static_cast<float>(static_cast<const _Float16 *>(v_scales)[sidx]);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int kq = static_cast<int>((kb >> (4 * i)) & 0x0Fu) - 8;
+                    const int vq = static_cast<int>((vb >> (4 * i)) & 0x0Fu) - 8;
+                    kf[i] = static_cast<float>(kq) * ks;
+                    vf[i] = static_cast<float>(vq) * vs;
+                }
             }
-        } else if constexpr (DType == kata::KvDtype::Fp32) {
-            const float * kp = static_cast<const float *>(k_cache) + off;
-            const float * vp = static_cast<const float *>(v_cache) + off;
-            const float4 a = *reinterpret_cast<const float4 *>(kp);
-            const float4 b = *reinterpret_cast<const float4 *>(kp + 4);
-            const float4 c = *reinterpret_cast<const float4 *>(vp);
-            const float4 d = *reinterpret_cast<const float4 *>(vp + 4);
-            kf[0] = a.x; kf[1] = a.y; kf[2] = a.z; kf[3] = a.w;
-            kf[4] = b.x; kf[5] = b.y; kf[6] = b.z; kf[7] = b.w;
-            vf[0] = c.x; vf[1] = c.y; vf[2] = c.z; vf[3] = c.w;
-            vf[4] = d.x; vf[5] = d.y; vf[6] = d.z; vf[7] = d.w;
-        } else if constexpr (DType == kata::KvDtype::Int8) {
-            const int8_t * kh = static_cast<const int8_t *>(k_cache) + off;
-            const int8_t * vh = static_cast<const int8_t *>(v_cache) + off;
-            const size_t sidx = s_head_off + static_cast<size_t>(cell) * n_blk + (lane >> 2);
-            const float ks = static_cast<float>(static_cast<const _Float16 *>(k_scales)[sidx]);
-            const float vs = static_cast<float>(static_cast<const _Float16 *>(v_scales)[sidx]);
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                kf[i] = static_cast<float>(kh[i]) * ks;
-                vf[i] = static_cast<float>(vh[i]) * vs;
-            }
-        } else {
-            const size_t bstride = static_cast<size_t>(head_dim >> 1);
-            const size_t b_off = static_cast<size_t>(kvh) * n_ctx * bstride +
-                                 static_cast<size_t>(cell) * bstride + static_cast<size_t>(lane) * 4;
-            const uint32_t kb = *reinterpret_cast<const uint32_t *>(
-                static_cast<const uint8_t *>(k_cache) + b_off);
-            const uint32_t vb = *reinterpret_cast<const uint32_t *>(
-                static_cast<const uint8_t *>(v_cache) + b_off);
-            const size_t sidx = s_head_off + static_cast<size_t>(cell) * n_blk + (lane >> 2);
-            const float ks = static_cast<float>(static_cast<const _Float16 *>(k_scales)[sidx]);
-            const float vs = static_cast<float>(static_cast<const _Float16 *>(v_scales)[sidx]);
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int kq = static_cast<int>((kb >> (4 * i)) & 0x0Fu) - 8;
-                const int vq = static_cast<int>((vb >> (4 * i)) & 0x0Fu) - 8;
-                kf[i] = static_cast<float>(kq) * ks;
-                vf[i] = static_cast<float>(vq) * vs;
+                sk[lane * 8 + i] = kf[i];
+                sv[lane * 8 + i] = vf[i];
             }
         }
+        __syncthreads();
         float dot = 0.0f;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) dot = fmaf(qr[i], kf[i], dot);
+        for (int i = 0; i < 8; ++i) dot = fmaf(qr[i], sk[lane * 8 + i], dot);
         dot = warp_sum(dot);
         const float mn = fmaxf(mmax, dot);
         const float alpha = (lsum > 0.0f) ? exp2f(mmax - mn) : 0.0f;
@@ -8400,35 +8413,14 @@ __global__ void sparse_decode_splitk_kernel(
         lsum = lsum * alpha + p;
         mmax = mn;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) acc[i] = fmaf(p, vf[i], acc[i] * alpha);
+        for (int i = 0; i < 8; ++i) acc[i] = fmaf(p, sv[lane * 8 + i], acc[i] * alpha);
+        __syncthreads();
     }
-    __shared__ float sm[4];
-    __shared__ float sl[4];
-    __shared__ float sa[4][256];
-    if (lane == 0) { sm[wave] = mmax; sl[wave] = lsum; }
+    if (lane == 0) { dst[0] = mmax; dst[1] = lsum; }
     #pragma unroll
-    for (int i = 0; i < 8; ++i) sa[wave][lane * 8 + i] = acc[i];
-    __syncthreads();
-    if (wave == 0) {
-        float mt = -1e30f;
-        for (int w = 0; w < 4; ++w)
-            if (sl[w] > 0.0f && sm[w] > mt) mt = sm[w];
-        float lt = 0.0f;
-        float a_out[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (int w = 0; w < 4; ++w) {
-            const float lw = sl[w];
-            if (lw > 0.0f) {
-                const float aw = exp2f(sm[w] - mt);
-                lt += lw * aw;
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) a_out[i] += sa[w][lane * 8 + i] * aw;
-            }
-        }
-        if (lane == 0) { dst[0] = mt; dst[1] = lt; }
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) dst[2 + lane * 8 + i] = a_out[i];
-    }
+    for (int i = 0; i < 8; ++i) dst[2 + lane * 8 + i] = acc[i];
 }
+
 }  // namespace qsa
 
 __global__ void bf16_round_f32_kernel(const float * __restrict__ x,
@@ -8572,18 +8564,19 @@ void qsa_select_topk(hipStream_t stream, const kata::QsaSelectArgs & a) {
 
 void qsa_sparse_attn(hipStream_t stream, const kata::QsaAttnArgs & a) {
     if (a.nq == 0 || a.head_dim != 256 || a.n_head != a.n_kv_heads * 8) return;
-    if (a.nq == 1 && a.split_scratch != nullptr && a.n_head == 16 && a.n_kv_heads == 2) {
+    if (a.nq == 1 && a.split_scratch != nullptr && a.n_head == 16 && a.n_kv_heads == 2 &&
+        a.head_dim == 256) {
         int width = static_cast<int>(a.pos0) + 1;
         if (width > qsa::kWidth) width = qsa::kWidth;
-        int n_splits = (width + 63) / 64;
-        if (n_splits > 32) n_splits = 32;
+        int n_splits = (width + 15) / 16;
+        if (n_splits > 128) n_splits = 128;
         if (n_splits < 1) n_splits = 1;
         auto launch_split = [&](auto tag) {
             constexpr kata::KvDtype DT = decltype(tag)::value;
-            hipLaunchKernelGGL((qsa::sparse_decode_splitk_kernel<DT>),
-                               dim3(static_cast<unsigned int>(a.n_head),
+            hipLaunchKernelGGL((qsa::sparse_decode_gqa_splitk_kernel<DT>),
+                               dim3(static_cast<unsigned int>(a.n_kv_heads),
                                     static_cast<unsigned int>(n_splits)),
-                               dim3(128), 0, stream, a.q, a.ids, a.k_cache, a.v_cache,
+                               dim3(256), 0, stream, a.q, a.ids, a.k_cache, a.v_cache,
                                a.k_scales, a.v_scales, a.split_scratch,
                                static_cast<int>(a.pos0), static_cast<int>(a.n_ctx),
                                static_cast<int>(a.n_head), static_cast<int>(a.n_kv_heads),
@@ -8970,9 +8963,37 @@ __device__ __forceinline__ uint64_t iq_sign_mask64(uint32_t s) {
     return x * 0xFFULL;
 }
 
+#if defined(__HIPCC__)
+// Exact byte negation for IQ grid words: every grid byte is in [0x01..0x3e],
+// so two's-complement (b ^ 0xff) + 1 never carries across bytes. v_perm_b32
+// builds the 4-byte mask in two instructions vs the 64-bit SWAR expansion.
+__device__ __forceinline__ uint32_t iq_sign_negate4(uint32_t g, uint32_t s4) {
+    const uint32_t t = __umul24(s4 & 0xFu, 0x00204081u) & 0x01010101u;
+    const uint32_t m = __builtin_amdgcn_perm(0u, 0x0000FF00u, t);
+    return (g ^ m) + t;
+}
+__device__ __forceinline__ uint32_t iq_ksigns8(uint32_t v) {
+    v &= 0x7Fu;
+    return v | ((__builtin_popcount(v) & 1u) << 7);
+}
+#else
+__device__ __forceinline__ uint32_t iq_ksigns8(uint32_t v) {
+    v &= 0x7Fu;
+    uint32_t p = 0;
+    for (int i = 0; i < 7; ++i) p ^= (v >> i) & 1u;
+    return v | (p << 7);
+}
+#endif
+
 __device__ __forceinline__ uint64_t iq_signed_grid(uint64_t grid, uint32_t signs) {
+#if defined(__HIPCC__)
+    const uint32_t lo = iq_sign_negate4(static_cast<uint32_t>(grid), signs);
+    const uint32_t hi = iq_sign_negate4(static_cast<uint32_t>(grid >> 32), signs >> 4);
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+#else
     const uint64_t mask = iq_sign_mask64(signs);
     return (grid ^ mask) + (mask & 0x0101010101010101ULL);
+#endif
 }
 
 template <int Type>
@@ -9080,7 +9101,7 @@ __device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group3
         const uint32_t aux1 = static_cast<uint32_t>(qp[2]) | (static_cast<uint32_t>(qp[3]) << 16);
         const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
         const uint64_t grid = kata::iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
-        const uint8_t signs = kata::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+        const uint8_t signs = iq_ksigns8((aux1 >> (7 * l)) & 127u);
         const uint64_t sg = iq_signed_grid(grid, signs);
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -9093,7 +9114,7 @@ __device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group3
         const float db = d * (0.5f + static_cast<float>((l < 2) ? (sc & 0x0F) : (sc >> 4))) * 0.25f;
         const uint16_t q = blk.qs[4 * ib32 + l];
         const uint64_t grid = kata::iq2xs_grid[q & 511u];
-        const uint8_t signs = kata::ksigns_iq2xs[q >> 9];
+        const uint8_t signs = iq_ksigns8(q >> 9);
         const uint64_t sg = iq_signed_grid(grid, signs);
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -9120,7 +9141,7 @@ __device__ __forceinline__ void dequant_8_elems(const void * blk_ptr, int group3
         const uint32_t aux = static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8) |
                              (static_cast<uint32_t>(sp[2]) << 16) | (static_cast<uint32_t>(sp[3]) << 24);
         const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
-        const uint8_t signs = kata::ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+        const uint8_t signs = iq_ksigns8((aux >> (7 * l)) & 127u);
         const uint32_t g1 = kata::iq3xxs_grid[blk.qs[8 * ib32 + 2 * l + 0]];
         const uint32_t g2 = kata::iq3xxs_grid[blk.qs[8 * ib32 + 2 * l + 1]];
         const uint64_t sg = iq_signed_grid(static_cast<uint64_t>(g1) | (static_cast<uint64_t>(g2) << 32), signs);
@@ -9197,7 +9218,7 @@ __device__ __forceinline__ void dequant_16_elems(const void * blk_ptr, int group
         for (int j = 0; j < 2; ++j) {
             const int l = l0 + j;
             const uint64_t grid = kata::iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
-            const uint8_t signs = kata::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+            const uint8_t signs = iq_ksigns8((aux1 >> (7 * l)) & 127u);
             const uint64_t sg = iq_signed_grid(grid, signs);
             #pragma unroll
             for (int k = 0; k < 8; ++k)
@@ -9214,7 +9235,7 @@ __device__ __forceinline__ void dequant_16_elems(const void * blk_ptr, int group
             const int l = l0 + j;
             const uint16_t q = blk.qs[4 * ib32 + l];
             const uint64_t grid = kata::iq2xs_grid[q & 511u];
-            const uint64_t sg = iq_signed_grid(grid, kata::ksigns_iq2xs[q >> 9]);
+            const uint64_t sg = iq_signed_grid(grid, iq_ksigns8(q >> 9));
             #pragma unroll
             for (int k = 0; k < 8; ++k)
                 out[j * 8 + k] =
@@ -9252,7 +9273,7 @@ __device__ __forceinline__ void dequant_16_elems(const void * blk_ptr, int group
             const uint32_t g2 = kata::iq3xxs_grid[blk.qs[8 * ib32 + 2 * l + 1]];
             const uint64_t sg = iq_signed_grid(
                 static_cast<uint64_t>(g1) | (static_cast<uint64_t>(g2) << 32),
-                kata::ksigns_iq2xs[(aux >> (7 * l)) & 127u]);
+                iq_ksigns8((aux >> (7 * l)) & 127u));
             #pragma unroll
             for (int k = 0; k < 8; ++k)
                 out[j * 8 + k] =
@@ -9327,7 +9348,7 @@ __device__ __forceinline__ bool iq_load8(const void * blk_ptr, int group32,
             const uint32_t aux1 = static_cast<uint32_t>(q64 >> 32);
             db = f16_dev(dh) * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
             grid = kata::iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
-            signs = kata::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+            signs = iq_ksigns8((aux1 >> (7 * l)) & 127u);
         } else if constexpr (Type == 17) {
             const auto & blk = *static_cast<const kata::block_iq2_xs *>(blk_ptr);
             const int ib32 = group32 >> 2;
@@ -9336,7 +9357,7 @@ __device__ __forceinline__ bool iq_load8(const void * blk_ptr, int group32,
             db = f16_dev(blk.d) * (0.5f + static_cast<float>((l < 2) ? (sc & 0x0F) : (sc >> 4))) * 0.25f;
             const uint16_t q = blk.qs[4 * ib32 + l];
             grid = kata::iq2xs_grid[q & 511u];
-            signs = kata::ksigns_iq2xs[q >> 9];
+            signs = iq_ksigns8(q >> 9);
         } else if constexpr (Type == 22) {
             const auto & blk = *static_cast<const kata::block_iq2_s *>(blk_ptr);
             const int ib32 = group32 >> 2;
@@ -9355,7 +9376,7 @@ __device__ __forceinline__ bool iq_load8(const void * blk_ptr, int group32,
             const uint32_t aux = static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8) |
                                  (static_cast<uint32_t>(sp[2]) << 16) | (static_cast<uint32_t>(sp[3]) << 24);
             db = f16_dev(blk.d) * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
-            signs = kata::ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+            signs = iq_ksigns8((aux >> (7 * l)) & 127u);
             const uint32_t g1 = kata::iq3xxs_grid[blk.qs[8 * ib32 + 2 * l + 0]];
             const uint32_t g2 = kata::iq3xxs_grid[blk.qs[8 * ib32 + 2 * l + 1]];
             grid = static_cast<uint64_t>(g1) | (static_cast<uint64_t>(g2) << 32);
@@ -9389,8 +9410,7 @@ __device__ __forceinline__ bool iq_load8(const void * blk_ptr, int group32,
             const uint32_t g2 = kata::iq3s_grid[qp1 | ((static_cast<uint32_t>(qhb) << (7 - 2 * l)) & 256u)];
             grid = static_cast<uint64_t>(g1) | (static_cast<uint64_t>(g2) << 32);
         }
-        const uint64_t mask = iq_sign_mask64(signs);
-        out.sg = (grid ^ mask) + (mask & 0x0101010101010101ULL);
+        out.sg = iq_signed_grid(grid, signs);
         out.db = db;
         return true;
     } else if constexpr (Type == 29) {
