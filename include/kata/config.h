@@ -47,8 +47,8 @@ struct Config {
     size_t spec_topk = 0;
     // Non-empty enables the qwen4 MTP draft layer (blk.40 in the main GGUF).
     std::string mtp_dir;
-    // Draft vocab file under mtp_dir; empty keeps legacy en/default order.
-    std::string mtp_vocab;
+    // Draft vocab file under mtp_dir; nullopt keeps legacy en/default order.
+    std::optional<std::string> mtp_vocab;
     // GPU MoE adaptive gating (EXP-0110): drop top-k experts whose normalized
     // router weight is below this epsilon, renormalize the rest. nullopt = unset
     // (environment may supply it); 0 is an explicit off that beats the env.

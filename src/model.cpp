@@ -1291,8 +1291,8 @@ struct Model::Impl {
         mtp_debug = std::getenv("KATA_MTP_LOG") != nullptr;
         {
             FILE * vf = nullptr;
-            if (!cfg.mtp_vocab.empty()) {
-                const std::string path = cfg.mtp_dir + "/" + cfg.mtp_vocab;
+            if (cfg.mtp_vocab.has_value() && !cfg.mtp_vocab->empty()) {
+                const std::string path = cfg.mtp_dir + "/" + *cfg.mtp_vocab;
                 vf = std::fopen(path.c_str(), "rb");
             }
             if (!vf) vf = std::fopen((cfg.mtp_dir + "/draft_vocab_en.bin").c_str(), "rb");

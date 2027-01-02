@@ -161,7 +161,7 @@ int main(int argc, char ** argv) try {
         std::fprintf(stderr, "note: kv int8 comes from KATA_KVQ\n");
     const kata::Config resolved_early = kata::resolve_config(xcfg);
     const bool auto_mtp_vocab =
-        !resolved_early.mtp_dir.empty() && resolved_early.mtp_vocab.empty();
+        !resolved_early.mtp_dir.empty() && !resolved_early.mtp_vocab.has_value();
     kata::Tokenizer tok;
     if (serve || has_prompt_text || (!toks.empty() && auto_mtp_vocab)) {
         kata::GgufFile tf;
@@ -171,21 +171,31 @@ int main(int argc, char ** argv) try {
             toks = tok.encode(prompt_text, true, true);
         }
         if (auto_mtp_vocab && !toks.empty()) {
-            const std::string text = tok.decode(toks, true);
+            const size_t n = std::min<size_t>(toks.size(), 2048);
+            const std::string text = tok.decode(std::vector<uint32_t>(toks.begin(), toks.begin() + n), true);
             size_t cyr = 0, latin = 0;
             for (size_t i = 0; i < text.size(); ++i) {
                 const unsigned char c = static_cast<unsigned char>(text[i]);
-                if (c >= 0xD0 && c <= 0xD3 && i + 1 < text.size()) {
+                if (c >= 0xD0 && c <= 0xD1 && i + 1 < text.size()) {
                     ++cyr;
                     ++i;
                 } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
                     ++latin;
                 }
             }
-            if (cyr * 10 > (cyr + latin) * 3)
-                xcfg.mtp_vocab = "draft_vocab_cyrillic.bin";
+            if (cyr * 10 > (cyr + latin) * 3) {
+                const std::string vpath = resolved_early.mtp_dir + "/draft_vocab_cyrillic.bin";
+                FILE * vf = std::fopen(vpath.c_str(), "rb");
+                if (vf) {
+                    std::fclose(vf);
+                    xcfg.mtp_vocab = std::string("draft_vocab_cyrillic.bin");
+                }
+            }
         }
     }
+    const size_t default_mtp_k =
+        (xcfg.mtp_vocab.has_value() &&
+         *xcfg.mtp_vocab == "draft_vocab_cyrillic.bin") ? 1 : 4;
 
     // GPU argmax skips the 1 MB logits D2H, valid only for pure greedy
     // sampling (no repeat penalty, no logits dump).
@@ -241,7 +251,7 @@ int main(int argc, char ** argv) try {
         const auto g0 = std::chrono::steady_clock::now();
         if (m.mtp_active() && cfg.temp == 0.0f && !lookup_active) {
             uint32_t first_tok = smp.sample(logits, m.n_vocab(), history);
-            const size_t mtp_k = spec_k > 0 ? spec_k : 4;
+            const size_t mtp_k = spec_k > 0 ? spec_k : default_mtp_k;
             bool mtp_gate = true;
             size_t mtp_rounds = 0, gate_serial_tokens = 0;
             while (actual_gen < gen) {
@@ -360,7 +370,8 @@ int main(int argc, char ** argv) try {
                         cur = kata::resolve_config(xcfg).gpu_argmax ? st.gpu_argmax_token : smp.sample(logits, m.n_vocab(), history);
                         continue;
                     }
-                    const size_t k = std::min<size_t>(spec_k > 0 ? spec_k : 4, gen - actual_gen);
+                    const size_t k = std::min<size_t>(spec_k > 0 ? spec_k : default_mtp_k,
+                                                       gen - actual_gen);
                     logits = m.mtp_speculative_step(cur, st, k, acc, &spec_drafted, &spec_accepted);
                 } else {
                     spec_drafted += drafts.size();
