@@ -492,7 +492,7 @@ TEST(Model, Qwen4VerifyDraftsBeyondQsa2051WindowMatchesSerial) {
         for (size_t i = 1; i < m.n_vocab(); ++i) if (lp[i] > lp[best]) best = static_cast<uint32_t>(i);
         return best;
     };
-    for (size_t plen : {size_t(2048), size_t(2050), size_t(2100)}) {
+    for (size_t plen : {size_t(2048), size_t(2050), size_t(2100), size_t(2235)}) {
         std::vector<uint32_t> prompt(plen);
         for (size_t i = 0; i < prompt.size(); ++i)
             prompt[i] = static_cast<uint32_t>(1000 + (i % 100));
