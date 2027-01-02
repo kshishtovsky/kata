@@ -56,13 +56,14 @@ struct Config {
     // A/B beat 32 by ~7.5% on the delta stage), 8 baseline, or 32.
     std::optional<size_t> gdn_row_tile;
     size_t gdn_row_tile_value() const { return gdn_row_tile.value_or(16); }
-    // Qwen4 GDN prefill WMMA scan: unset = large-chunk prefill (m >= 4096),
+    // Qwen4 GDN prefill WMMA scan: unset = prefill chunks m >= 512,
     // KATA_GDN_WMMA=1 forces on, =0 forces scalar.
     std::optional<bool> gdn_wmma;
     bool gdn_wmma_value() const { return gdn_wmma.value_or(false); }
-    // Unset means the large-chunk (m >= 4096) prefill rule; decode stays scalar.
+    // Unset means the m >= 512 prefill rule (PPL gated at 512/2048 chunks);
+    // decode stays scalar.
     bool gdn_wmma_for_prefill(size_t m) const {
-        return gdn_wmma.has_value() ? gdn_wmma_value() : (m >= 4096);
+        return gdn_wmma.has_value() ? gdn_wmma_value() : (m >= 512);
     }
     // Force qwen4exp prefill back onto the one-token-at-a-time path
     // (KATA_PREFILL_Q4_SEQ). This is the A arm of the batched-graph A/B: the

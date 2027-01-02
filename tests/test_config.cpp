@@ -297,8 +297,8 @@ TEST(Config, PleSeqIsOptInAndDescribed) {
 TEST(Config, GdnWmmaLargeChunkDefaultAndEnvOverride) {
     const kata::Config none = kata::resolve_config(kata::Config());
     EXPECT_FALSE(none.gdn_wmma_value());
-    EXPECT_FALSE(none.gdn_wmma_for_prefill(4095));
-    EXPECT_TRUE(none.gdn_wmma_for_prefill(4096));
+    EXPECT_FALSE(none.gdn_wmma_for_prefill(511));
+    EXPECT_TRUE(none.gdn_wmma_for_prefill(512));
     EXPECT_NE(kata::describe(none).find("gdn_wmma=large"), std::string::npos);
     EnvGuard g("KATA_GDN_WMMA", "1");
     const kata::Config on = kata::resolve_config(kata::Config());
