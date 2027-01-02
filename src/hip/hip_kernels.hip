@@ -1552,24 +1552,23 @@ __global__ void gemv_q5_K_dev_ptrs_kernel(const void * const * w_ptrs,
         unsigned char sc0, m0, sc1, m1;
         scale_min_dev(2 * lane + 0, blk.scales, &sc0, &m0);
         scale_min_dev(2 * lane + 1, blk.scales, &sc1, &m1);
-        const uint8_t * qs = blk.qs + 32 * lane;
+        const uint4 v0 = *reinterpret_cast<const uint4 *>(blk.qs + 32 * lane);
+        const uint4 v1 = *reinterpret_cast<const uint4 *>(blk.qs + 32 * lane + 16);
+        const unsigned int * qw0 = reinterpret_cast<const unsigned int *>(&v0);
+        const unsigned int * qw1 = reinterpret_cast<const unsigned int *>(&v1);
+        const unsigned int * qhw = reinterpret_cast<const unsigned int *>(blk.qh);
         const int j = 64 * lane;
-        const uint8_t u1 = static_cast<uint8_t>(1u << (2 * lane));
-        const uint8_t u2 = static_cast<uint8_t>(1u << (2 * lane + 1));
+        const int sh1 = 2 * lane, sh2 = sh1 + 1;
         int a0 = 0, a1 = 0;
         #pragma unroll
         for (int wi = 0; wi < 8; ++wi) {
+            const unsigned int qw = wi < 4 ? qw0[wi] : qw1[wi - 4];
+            const unsigned int qh = qhw[wi];
+            const unsigned int h0 = ((qh >> sh1) & 0x01010101u) << 4;
+            const unsigned int h1 = ((qh >> sh2) & 0x01010101u) << 4;
+            const unsigned int w0 = (qw & 0x0F0F0F0Fu) | h0;
+            const unsigned int w1 = ((qw >> 4) & 0x0F0F0F0Fu) | h1;
             const int l = wi * 4;
-            unsigned int w0 = 0, w1 = 0;
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint8_t qb = qs[l + k];
-                const uint8_t hb = blk.qh[l + k];
-                const unsigned int lo = (qb & 0x0Fu) | ((hb & u1) ? 16u : 0u);
-                const unsigned int hi = (qb >> 4) | ((hb & u2) ? 16u : 0u);
-                w0 |= lo << (8 * k);
-                w1 |= hi << (8 * k);
-            }
             const int y0 = *reinterpret_cast<const int *>(ab.qs + j + l);
             const int y1 = *reinterpret_cast<const int *>(ab.qs + j + 32 + l);
             a0 = sdot4_dev(static_cast<int>(w0), y0, a0);
@@ -1604,24 +1603,23 @@ __global__ void gemv_q5_K_wave32_kernel(GemvPtrBatch16 batch, int rows, int nb, 
         unsigned char sc0, m0, sc1, m1;
         scale_min_dev(2 * lane + 0, blk.scales, &sc0, &m0);
         scale_min_dev(2 * lane + 1, blk.scales, &sc1, &m1);
-        const uint8_t * qs = blk.qs + 32 * lane;
+        const uint4 v0 = *reinterpret_cast<const uint4 *>(blk.qs + 32 * lane);
+        const uint4 v1 = *reinterpret_cast<const uint4 *>(blk.qs + 32 * lane + 16);
+        const unsigned int * qw0 = reinterpret_cast<const unsigned int *>(&v0);
+        const unsigned int * qw1 = reinterpret_cast<const unsigned int *>(&v1);
+        const unsigned int * qhw = reinterpret_cast<const unsigned int *>(blk.qh);
         const int j = 64 * lane;
-        const uint8_t u1 = static_cast<uint8_t>(1u << (2 * lane));
-        const uint8_t u2 = static_cast<uint8_t>(1u << (2 * lane + 1));
+        const int sh1 = 2 * lane, sh2 = sh1 + 1;
         int a0 = 0, a1 = 0;
         #pragma unroll
         for (int wi = 0; wi < 8; ++wi) {
+            const unsigned int qw = wi < 4 ? qw0[wi] : qw1[wi - 4];
+            const unsigned int qh = qhw[wi];
+            const unsigned int h0 = ((qh >> sh1) & 0x01010101u) << 4;
+            const unsigned int h1 = ((qh >> sh2) & 0x01010101u) << 4;
+            const unsigned int w0 = (qw & 0x0F0F0F0Fu) | h0;
+            const unsigned int w1 = ((qw >> 4) & 0x0F0F0F0Fu) | h1;
             const int l = wi * 4;
-            unsigned int w0 = 0, w1 = 0;
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint8_t qb = qs[l + k];
-                const uint8_t hb = blk.qh[l + k];
-                const unsigned int lo = (qb & 0x0Fu) | ((hb & u1) ? 16u : 0u);
-                const unsigned int hi = (qb >> 4) | ((hb & u2) ? 16u : 0u);
-                w0 |= lo << (8 * k);
-                w1 |= hi << (8 * k);
-            }
             const int y0 = *reinterpret_cast<const int *>(ab.qs + j + l);
             const int y1 = *reinterpret_cast<const int *>(ab.qs + j + 32 + l);
             a0 = sdot4_dev(static_cast<int>(w0), y0, a0);
@@ -1656,24 +1654,23 @@ __global__ void gemv_q5_K_ptrs_kernel(GemvPtrBatch16 batch, int rows, int nb, in
         unsigned char sc0, m0, sc1, m1;
         scale_min_dev(2 * lane + 0, blk.scales, &sc0, &m0);
         scale_min_dev(2 * lane + 1, blk.scales, &sc1, &m1);
-        const uint8_t * qs = blk.qs + 32 * lane;
+        const uint4 v0 = *reinterpret_cast<const uint4 *>(blk.qs + 32 * lane);
+        const uint4 v1 = *reinterpret_cast<const uint4 *>(blk.qs + 32 * lane + 16);
+        const unsigned int * qw0 = reinterpret_cast<const unsigned int *>(&v0);
+        const unsigned int * qw1 = reinterpret_cast<const unsigned int *>(&v1);
+        const unsigned int * qhw = reinterpret_cast<const unsigned int *>(blk.qh);
         const int j = 64 * lane;
-        const uint8_t u1 = static_cast<uint8_t>(1u << (2 * lane));
-        const uint8_t u2 = static_cast<uint8_t>(1u << (2 * lane + 1));
+        const int sh1 = 2 * lane, sh2 = sh1 + 1;
         int a0 = 0, a1 = 0;
         #pragma unroll
         for (int wi = 0; wi < 8; ++wi) {
+            const unsigned int qw = wi < 4 ? qw0[wi] : qw1[wi - 4];
+            const unsigned int qh = qhw[wi];
+            const unsigned int h0 = ((qh >> sh1) & 0x01010101u) << 4;
+            const unsigned int h1 = ((qh >> sh2) & 0x01010101u) << 4;
+            const unsigned int w0 = (qw & 0x0F0F0F0Fu) | h0;
+            const unsigned int w1 = ((qw >> 4) & 0x0F0F0F0Fu) | h1;
             const int l = wi * 4;
-            unsigned int w0 = 0, w1 = 0;
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint8_t qb = qs[l + k];
-                const uint8_t hb = blk.qh[l + k];
-                const unsigned int lo = (qb & 0x0Fu) | ((hb & u1) ? 16u : 0u);
-                const unsigned int hi = (qb >> 4) | ((hb & u2) ? 16u : 0u);
-                w0 |= lo << (8 * k);
-                w1 |= hi << (8 * k);
-            }
             const int y0 = *reinterpret_cast<const int *>(ab.qs + j + l);
             const int y1 = *reinterpret_cast<const int *>(ab.qs + j + 32 + l);
             a0 = sdot4_dev(static_cast<int>(w0), y0, a0);
