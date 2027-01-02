@@ -1248,11 +1248,13 @@ struct Model::Impl {
             gpu_pmoe_counts = gpu->alloc_buffer(n_expert * sizeof(uint32_t));
             gpu_pmoe_head = gpu->alloc_buffer(n_expert * sizeof(uint32_t));
             gpu_pmoe_active = gpu->alloc_buffer(sizeof(uint32_t));
-            gpu_pmoe_aq_in = gpu->alloc_buffer(max_pairs * (n_embd / QK_K) * sizeof(block_q8_K));
             gpu_pmoe_g = gpu->alloc_buffer(max_pairs * n_ff_exp * sizeof(float));
-            gpu_pmoe_u = gpu->alloc_buffer(max_pairs * n_ff_exp * sizeof(float));
-            gpu_pmoe_aq_d = gpu->alloc_buffer(max_pairs * (n_ff_exp / QK_K) * sizeof(block_q8_K));
             gpu_pmoe_down = gpu->alloc_buffer(max_pairs * n_embd * sizeof(float));
+            if (!is_qwen4exp) {
+                gpu_pmoe_aq_in = gpu->alloc_buffer(max_pairs * (n_embd / QK_K) * sizeof(block_q8_K));
+                gpu_pmoe_u = gpu->alloc_buffer(max_pairs * n_ff_exp * sizeof(float));
+                gpu_pmoe_aq_d = gpu->alloc_buffer(max_pairs * (n_ff_exp / QK_K) * sizeof(block_q8_K));
+            }
         }
         gpu_prefill_cap = cap;
     }
