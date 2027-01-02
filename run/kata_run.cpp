@@ -316,7 +316,8 @@ int main(int argc, char ** argv) try {
                 } else {
                     spec_drafted += drafts.size();
                     logits = m.verify_drafts(cur, st, drafts, acc, &spec_accepted);
-                    if (drafts.size() >= 2 && (acc.size() < 2 || (acc.size() - 1) * 2 < drafts.size()))
+                    if (drafts.size() < 4 ||
+                        (drafts.size() >= 2 && (acc.size() < 2 || (acc.size() - 1) * 2 < drafts.size())))
                         lookup_active = false;
                 }
                 for (size_t j = 0; j + 1 < acc.size() && actual_gen < gen; ++j) {
