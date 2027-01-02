@@ -203,6 +203,21 @@ void rope_partial_neox_table(hipStream_t stream, const kata::RopePartialNeoxTabl
 void qsa_norm_rope_q(hipStream_t stream, const kata::QsaNormRopeArgs & a);
 void qsa_append_keys(hipStream_t stream, const kata::QsaAppendKeysArgs & a);
 void qsa_block_scores(hipStream_t stream, const kata::QsaScoreArgs & a);
+bool moe_gpu_layer_multi(hipStream_t stream, const kata::MoeGpuMultiArgs & a);
+void hc_combine_rms_multi(hipStream_t stream, const float * block_out,
+                          const float * inject_base, float * hc_x, const float * norm_w,
+                          float * xn, size_t tokens, size_t n_embd, size_t n_streams,
+                          float scale, float eps, size_t inject_stride, size_t inject_off);
+bool gemv_bf16_f32_multi(hipStream_t stream, size_t tokens, size_t rows, size_t cols,
+                         float * out, size_t out_stride, const void * w, const float * x);
+void gdn_decode_multi(hipStream_t stream, size_t tokens,
+                      const float * qkv, size_t qkv_stride, float * conv_hist,
+                      const float * conv_w, float * qkv_conv,
+                      const float * alpha, const float * beta, const float * dt_bias,
+                      const float * ssm_a, const float * z, const float * ssm_norm,
+                      float * state, float * out, size_t n_k_heads, size_t n_v_heads,
+                      size_t head_dim, size_t d_conv, float eps, size_t ab_stride,
+                      size_t z_stride);
 void qsa_select_topk(hipStream_t stream, const kata::QsaSelectArgs & a);
 void qsa_sparse_attn(hipStream_t stream, const kata::QsaAttnArgs & a);
 void shortconv_prefill(hipStream_t stream, const kata::ShortconvPrefillArgs & a);
@@ -224,6 +239,26 @@ void gemv_iq4_xs_q8_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t
 
 void gemv_q6_K_q8_K_ptrs(hipStream_t stream, size_t count, size_t rows, size_t cols,
                          const GemvPtrBatch16 & batch);
+
+bool gemv_q4_K_q8_K_multi(hipStream_t stream, size_t tokens, size_t rows, size_t cols,
+                          float * out, const void * w, const void * x_q8);
+bool gemv_q5_K_q8_K_multi(hipStream_t stream, size_t tokens, size_t rows, size_t cols,
+                          float * out, const void * w, const void * x_q8);
+bool gemv_iq4_xs_q8_K_multi(hipStream_t stream, size_t tokens, size_t rows, size_t cols,
+                            float * out, const void * w, const void * x_q8);
+bool gemv_q6_K_q8_K_multi(hipStream_t stream, size_t tokens, size_t rows, size_t cols,
+                          float * out, const void * w, const void * x_q8);
+bool hc_down_silu_q8_0_multi(hipStream_t stream, size_t tokens, size_t n_down, size_t n_silu,
+                             size_t cols, float * out, const void * w_q8_0, const float * x,
+                             float scale);
+bool hc_up_gate_mix_q8_0_multi(hipStream_t stream, size_t tokens, size_t n_embd, size_t n_streams,
+                               size_t cols, size_t lo_stride, float * out, const void * w_q8_0,
+                               const float * lo, const float * xn, float scale);
+bool shexp_gate_up_silu_q8_0_multi(hipStream_t stream, size_t tokens, size_t n_ff, size_t cols,
+                                   float * out, const void * w_q8_0, const float * x);
+bool shexp_down_add_q8_0_multi(hipStream_t stream, size_t tokens, size_t rows, size_t cols,
+                               float * dst, const void * w_q8_0, const float * x,
+                               const float * d_logit);
 
 void repack_q4_K(hipStream_t stream, const void * src, void * dst, size_t n_blocks);
 void repack_q6_K(hipStream_t stream, const void * src, void * dst, size_t n_blocks);

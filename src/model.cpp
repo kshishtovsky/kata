@@ -374,6 +374,7 @@ struct Model::Impl {
         uint32_t t_ge = 0, t_ue = 0, t_de = 0;
         // QSA indexer + per-layer key state
         DeviceBuffer idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm, idx_pooled, idx_tail;
+        DeviceBuffer idx_pooled_snap, idx_tail_snap;
         bool has_idx = false;
     };
     uint32_t gpu_t_tok_embd = 0;
@@ -416,6 +417,12 @@ struct Model::Impl {
         DeviceBuffer gpu_idx_k, gpu_idx_q_raw, gpu_idx_q, gpu_idx_scores, gpu_idx_ids;
         DeviceBuffer gpu_idx_x_bf16;
     DeviceBuffer gpu_qsa_attn_scratch;
+    DeviceBuffer gpu_verify_logits, gpu_verify_targets;
+    DeviceBuffer gpu_verify_moe;
+    size_t gpu_verify_moe_bytes = 0;
+    DeviceBuffer verify_gdn_snap, verify_hist_snap, verify_ple_snap;
+    size_t verify_qsa_pool_bytes = 0;
+    std::vector<uint32_t> verify_ple_ring_snap;
     DeviceBuffer gpu_rope_tab_cos, gpu_rope_tab_sin;
     size_t n_qsa_layers = 0;
     bool qsa_state_ok = false;
@@ -2672,7 +2679,7 @@ struct Model::Impl {
             size_t attn_idx = 0;
             size_t gdn_idx = 0;
             const size_t hist_tok_stride = n_layer * d_conv * n_embd;
-            float * d_hist_ring = (all_logits_out && gpu_conv_ring.valid())
+            float * d_hist_ring = ((all_logits_out || all_argmax_out) && gpu_conv_ring.valid())
                 ? static_cast<float *>(gpu_conv_ring.data()) + off * hist_tok_stride
                 : nullptr;
             auto is_q4k_q6k = [](uint32_t t) {
@@ -4727,6 +4734,510 @@ struct Model::Impl {
         return logits.data();
     }
 
+    // Decode-exact batched forward for lookup/MTP verification: T tokens in one
+    // weight-reading pass. Returns false (without touching state) when the shape
+    // is outside the decode-exact subset, so the caller falls back to serial.
+    bool verify_q4_gpu_batch(const uint32_t * toks, size_t T, ModelState & st,
+                             uint32_t * targets) {
+        const Backend * gpu = gpu_backend();
+        if (!gpu || !is_qwen4exp || T < 2 || T > 12) return false;
+        if (placement.resolved.fixed != Device::Gpu || placement.resolved.kv != Device::Gpu ||
+            placement.resolved.experts != Device::Gpu || placement.resolved.router != Device::Gpu ||
+            !all_moe_on_gpu) return false;
+        const size_t pos0 = st.pos;
+        if (pos0 + T > n_ctx) return false;
+        if (n_ple_layers > 1) return false;
+        if (px.size() < T * n_embd) return false;
+        bool qsa_active = qsa_active_at(st);
+        if (qsa_active && pos0 + T > 2051) return false;
+        ensure_gpu_prefill_buffers(T);
+        if (!gpu_phc_x.valid() || !gpu_phc_xn.valid() || !gpu_phc_lo.valid() ||
+            !gpu_pnorm.valid() || !gpu_pbcx.valid() || !gpu_pspr.valid() ||
+            !gpu_pq.valid() || !gpu_pk.valid() || !gpu_pv.valid() || !gpu_pattn.valid() ||
+            !gpu_pwqkv.valid() || !gpu_pffn_g.valid() || !gpu_pshexp_logit.valid() ||
+            !gpu_pgdn_conv.valid())
+            return false;
+        if (n_ple_layers == 1 && (!ple_tail_ready(0) || !gpu_pple_emb.valid() ||
+                                  !gpu_pple_key.valid() || !gpu_pple_val.valid() ||
+                                  !gpu_pple_x.valid()))
+            return false;
+        for (size_t il = 0; il < n_layer; ++il) {
+            const Layer & L = layers[il];
+            const GpuLayer & gl = gpu_layers[il];
+            if (!L.attn && !gl.gdn_qkv.valid()) return false;
+            if (gl.t_hc_attn_down != 8 || gl.t_hc_attn_up != 8 ||
+                gl.t_hc_ffn_down != 8 || gl.t_hc_ffn_up != 8) return false;
+            if (L.moe && (!gl.shexp_gu.valid() || gl.t_shexp_g != 8 || gl.t_shexp_d != 8))
+                return false;
+            if (L.moe) {
+                auto exp_ok = [](uint32_t t) {
+                    return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29;
+                };
+                if (!cfg.moe_warp_rows_value() || n_embd % 256 != 0 || n_ff_exp % 256 != 0 ||
+                    n_embd / 256 < 4 || n_embd / 256 > 8 || gl.t_ge != gl.t_ue ||
+                    !exp_ok(gl.t_ge) || !exp_ok(gl.t_de))
+                    return false;
+            }
+            if (L.attn && gl.has_idx && !qsa_active) return false;
+            if (gl.gdn_qkv.valid() && gl.t_ssm_beta != 30) return false;
+            if (L.attn && (!gl.wqkv.valid() && (gl.tk != 30 || gl.tv != 30))) return false;
+            if (n_ple_layers == 1 && (ple_t_key[0] != 30 || ple_t_value[0] != 30)) return false;
+        }
+        const size_t hc_dim = (size_t)kata::HC_STREAMS * n_embd;
+        const size_t kv_stride = n_head_kv * head_dim;
+        const size_t qw = n_head * head_dim;
+        const size_t conv_dim = 2 * ssm_n_group * ssm_d_state + ssm_d_inner;
+        const float hc_scale = 1.0f / static_cast<float>(kata::HC_STREAMS);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        const size_t qkv_stride = conv_dim + ssm_d_inner;
+        const size_t spr_stride = conv_dim + 2 * ssm_dt_rank;
+        if (qw > hc_dim) return false;
+        if (!gpu_verify_logits.valid()) {
+            gpu_verify_logits = gpu->alloc_buffer(12 * n_vocab * sizeof(float));
+            gpu_verify_targets = gpu->alloc_buffer(12 * sizeof(uint32_t));
+        }
+        {
+            const size_t npairs = 12 * n_expert_used;
+            const size_t max_unique = std::min(n_expert, npairs);
+            auto al = [](size_t n) { return (n + 255) & ~size_t(255); };
+            size_t need = 0;
+            auto add = [&](size_t bytes) { need = al(need + bytes); };
+            add(12 * n_expert * sizeof(float));
+            add(npairs * sizeof(uint32_t));
+            add(npairs * sizeof(float));
+            add(max_unique * sizeof(uint32_t));
+            add(max_unique * sizeof(uint32_t));
+            add(max_unique * 16 * sizeof(uint32_t));
+            add(sizeof(uint32_t));
+            add(npairs * 2 * n_ff_exp * sizeof(float));
+            add(npairs * (n_ff_exp / QK_K) * sizeof(block_q8_K));
+            add(npairs * n_embd * sizeof(float));
+            if (gpu_verify_moe_bytes < need) {
+                gpu_verify_moe = gpu->alloc_buffer(need);
+                gpu_verify_moe_bytes = need;
+            }
+        }
+        {
+            const size_t state_bytes = n_gdn * ssm_dt_rank * ssm_d_state * ssm_d_state * sizeof(float);
+            const size_t hist_bytes = n_gdn * (ssm_d_conv - 1) * conv_dim * sizeof(float);
+            const size_t ple_bytes = (n_ple_layers == 1 && gpu_ple_hist.valid())
+                ? (size_t)3 * ple_ngram * hc_dim * sizeof(float) : 0;
+            if (!verify_gdn_snap.valid()) {
+                if (state_bytes) verify_gdn_snap = gpu->alloc_buffer(state_bytes);
+                if (hist_bytes) verify_hist_snap = gpu->alloc_buffer(hist_bytes);
+                if (ple_bytes) verify_ple_snap = gpu->alloc_buffer(ple_bytes);
+            }
+            if (state_bytes) gpu->copy_d2d(verify_gdn_snap.data(), gpu_gdn_state.data(), state_bytes);
+            if (hist_bytes) gpu->copy_d2d(verify_hist_snap.data(), gpu_gdn_conv_hist.data(), hist_bytes);
+            if (ple_bytes) gpu->copy_d2d(verify_ple_snap.data(), gpu_ple_hist.data(), ple_bytes);
+            verify_ple_ring_snap = ple_ring;
+            if (qsa_active) {
+                const size_t max_blocks = (n_ctx + 3) / 4 + 2;
+                const size_t used_blocks = std::min(max_blocks, (pos0 + T + 3) / 4 + 2);
+                const size_t alloc_blocks = std::min(max_blocks, (size_t(2051) + 3) / 4 + 2);
+                verify_qsa_pool_bytes = used_blocks * 128 * sizeof(float);
+                const size_t tail_bytes = 4 * 128 * sizeof(float);
+                for (size_t il = 0; il < n_layer; ++il) {
+                    GpuLayer & gl = gpu_layers[il];
+                    if (!gl.has_idx) continue;
+                    if (!gl.idx_pooled_snap.valid()) {
+                        gl.idx_pooled_snap = gpu->alloc_buffer(alloc_blocks * 128 * sizeof(float));
+                        gl.idx_tail_snap = gpu->alloc_buffer(tail_bytes);
+                    }
+                    gpu->copy_d2d(gl.idx_pooled_snap.data(), gl.idx_pooled.data(),
+                                  verify_qsa_pool_bytes);
+                    gpu->copy_d2d(gl.idx_tail_snap.data(), gl.idx_tail.data(), tail_bytes);
+                }
+            }
+        }
+
+        auto * phc_x = static_cast<float *>(gpu_phc_x.data());
+        auto * phc_xn = static_cast<float *>(gpu_phc_xn.data());
+        auto * phc_lo = static_cast<float *>(gpu_phc_lo.data());
+        auto * phc_gate = static_cast<float *>(gpu_phc_gate.data());
+        auto * norm = static_cast<float *>(gpu_pnorm.data());
+        auto * bcx = static_cast<float *>(gpu_pbcx.data());
+        auto * spr = static_cast<float *>(gpu_pspr.data());
+        auto * qbuf = static_cast<float *>(gpu_pq.data());
+        auto * pk = static_cast<float *>(gpu_pk.data());
+        auto * pv = static_cast<float *>(gpu_pv.data());
+        auto * pattn = static_cast<float *>(gpu_pattn.data());
+        auto * wqkv_buf = static_cast<float *>(gpu_pwqkv.data());
+        auto * ffn_g = static_cast<float *>(gpu_pffn_g.data());
+        auto * shexp_logit = static_cast<float *>(gpu_pshexp_logit.data());
+        auto * logits_multi = static_cast<float *>(gpu_verify_logits.data());
+        void * daq = gpu_paq.data();
+        const float * rope_cos = static_cast<const float *>(gpu_rope_tab_cos.data());
+        const float * rope_sin = static_cast<const float *>(gpu_rope_tab_sin.data());
+        const bool vprof = prof;
+        double vt_ple = 0, vt_hc = 0, vt_attn = 0, vt_gdn = 0, vt_moe = 0,
+               vt_shexp = 0, vt_comb = 0, vt_final = 0, vt_lm = 0;
+        const auto v_all0 = std::chrono::steady_clock::now();
+        auto vtick = [&]() {
+            if (vprof) gpu->synchronize();
+            return vprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        };
+        auto vadd = [&](double & dst, std::chrono::steady_clock::time_point t0) {
+            if (vprof) {
+                gpu->synchronize();
+                dst += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+            }
+        };
+
+        auto gemm_rows = [&](uint32_t ty, size_t rows, size_t cols, float * out,
+                             const void * w, const float * x) {
+            if (T >= 2 && T <= 12 && (ty == 12 || ty == 13 || ty == 14 || ty == 23)) {
+                gpu->quantize_q8_K_rows(x, daq, T, cols);
+                if (gpu->gemv_q8_K_multi(ty, T, rows, cols, out, w, daq)) return;
+            }
+            for (size_t t = 0; t < T; ++t)
+                gpu_mm(*gpu, ty, rows, cols, out + t * rows, w, x + t * cols, daq);
+        };
+
+        embed_rows(toks, T);
+        gpu_px.upload(px.data(), T * n_embd * sizeof(float));
+        gpu->hc_init_streams(static_cast<const float *>(gpu_px.data()), phc_x, T, n_embd,
+                             kata::HC_STREAMS);
+
+        if (n_ple_layers == 1) {
+            const size_t embw = ple_head_dim * ple_n_heads;
+            ple_gather_batch(toks, T, pple_emb);
+            gpu_pple_emb.upload(pple_emb.data(), T * embw * sizeof(float));
+        }
+
+        auto hc_mix_multi = [&](const DeviceBuffer & w_norm, const DeviceBuffer & w_down,
+                                uint32_t t_down, const DeviceBuffer & w_up, uint32_t t_up,
+                                float * d_out, bool want_inject, bool pre_normed) {
+            if (!pre_normed) {
+                gpu->hc_rms_norm_batch(
+                    phc_x, static_cast<const float *>(w_norm.data()), phc_xn,
+                    T * kata::HC_STREAMS, n_embd, kata::HC_STREAMS, eps);
+            }
+            const size_t n_down = want_inject ? (hc_rank + kata::HC_STREAMS) : hc_rank;
+            (void)t_down; (void)t_up;
+            gpu->hc_down_silu_q8_0_multi(T, n_down, hc_rank, hc_dim, phc_lo, w_down.data(),
+                                         phc_xn, hc_scale);
+            gpu->hc_up_gate_mix_q8_0_multi(T, n_embd, kata::HC_STREAMS, hc_rank, n_down,
+                                           d_out, w_up.data(), phc_lo, phc_xn, hc_scale);
+        };
+        auto combine_rms = [&](const float * block_out, const float * inject_stride_base,
+                               size_t inject_off, const float * norm_w) {
+            gpu->hc_combine_rms_multi(block_out, inject_stride_base, phc_x, norm_w, phc_xn,
+                                      T, n_embd, kata::HC_STREAMS, hc_scale, eps,
+                                      hc_rank + kata::HC_STREAMS, inject_off);
+        };
+
+        size_t attn_idx = 0, gdn_idx = 0;
+        bool hc_norm_ready = false;
+        for (size_t il = 0; il < n_layer; ++il) {
+            const Layer & L = layers[il];
+            const GpuLayer & gl = gpu_layers[il];
+            if (n_ple_layers == 1 && (size_t)ple_layers[0] == il) {
+                const auto vtp = vtick();
+                hc_norm_ready = false;
+                const size_t embw = ple_head_dim * ple_n_heads;
+                gpu->gemv_bf16_f32_multi(T, hc_dim, embw, static_cast<float *>(gpu_pple_key.data()),
+                                         hc_dim, gpu_ple_key[0].data(),
+                                         static_cast<const float *>(gpu_pple_emb.data()));
+                gpu->gemv_bf16_f32_multi(T, n_embd, embw, static_cast<float *>(gpu_pple_val.data()),
+                                         n_embd, gpu_ple_value[0].data(),
+                                         static_cast<const float *>(gpu_pple_emb.data()));
+                auto a = ple_tail_args(0, phc_x, static_cast<const float *>(gpu_pple_key.data()),
+                                       static_cast<const float *>(gpu_pple_val.data()),
+                                       static_cast<float *>(gpu_pple_x.data()),
+                                       static_cast<float *>(gpu_pple_gate.data()), T);
+                gpu->ple_tail_batch(a);
+                vadd(vt_ple, vtp);
+            }
+
+            const auto vth0 = vtick();
+            hc_mix_multi(gl.hc_attn_norm, gl.hc_attn_down, gl.t_hc_attn_down,
+                         gl.hc_attn_up, gl.t_hc_attn_up, norm, true, hc_norm_ready);
+            hc_norm_ready = false;
+            vadd(vt_hc, vth0);
+            float * block_out = phc_gate;
+
+            const auto vtb0 = vtick();
+            if (L.attn) {
+                if (gl.wqkv.valid()) {
+                    const size_t row_stride = 2 * qw + 2 * kv_stride;
+                    gemm_rows(gl.tq, row_stride, n_embd, wqkv_buf, gl.wqkv.data(), norm);
+                    const size_t kv_off = (cfg.gpu_kv_dtype == KvDtype::Int4)
+                        ? (attn_idx * n_ctx * (kv_stride >> 1))
+                        : (attn_idx * n_ctx * kv_stride *
+                           (cfg.gpu_kv_dtype == KvDtype::Int8 ? 1 : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4)));
+                    void * dk_cache = static_cast<uint8_t *>(gpu_k_cache.data()) + kv_off;
+                    void * dv_cache = static_cast<uint8_t *>(gpu_v_cache.data()) + kv_off;
+                    const bool has_scales = (cfg.gpu_kv_dtype == KvDtype::Int8 || cfg.gpu_kv_dtype == KvDtype::Int4);
+                    void * dks = has_scales ? static_cast<uint16_t *>(gpu_k_scales.data()) + attn_idx * n_ctx * (kv_stride / 32) : nullptr;
+                    void * dvs = has_scales ? static_cast<uint16_t *>(gpu_v_scales.data()) + attn_idx * n_ctx * (kv_stride / 32) : nullptr;
+                    for (size_t t = 0; t < T; ++t) {
+                        const size_t pos = pos0 + t;
+                        const float * row = wqkv_buf + t * row_stride;
+                        float * dq_t = qbuf + t * qw;
+                        float * dg_t = phc_gate + t * qw;
+                        float * dk_t = const_cast<float *>(row) + 2 * qw;
+                        const float * dv_t = row + 2 * qw + kv_stride;
+                        gpu->attn_qkv_prep_decode(row, dq_t, dg_t, dk_t,
+                            static_cast<const float *>(gl.q_norm.data()),
+                            static_cast<const float *>(gl.k_norm.data()),
+                            n_head, n_head_kv, head_dim, rotary_dim, pos, rope_base, eps,
+                            rope_cos, rope_sin);
+                        if (gl.has_idx && qsa_active) {
+                            float * d_idx_k = static_cast<float *>(gpu_idx_k.data());
+                            gpu->qsa_bf16_proj({norm + t * n_embd, gl.idx_k_proj.data(), d_idx_k, 1, 128, n_embd});
+                            gpu->qsa_append_keys({d_idx_k, static_cast<const float *>(gl.idx_k_norm.data()),
+                                                  rope_cos, rope_sin,
+                                                  static_cast<float *>(gl.idx_pooled.data()),
+                                                  static_cast<float *>(gl.idx_tail.data()),
+                                                  1, pos, eps});
+                        }
+                        gpu->write_kv({dk_cache, dv_cache, pos, n_ctx, n_head_kv, head_dim,
+                                       dk_t, dv_t, nullptr, cfg.gpu_kv_dtype, dks, dvs});
+                        gpu->attn_decode({dq_t, dk_cache, dv_cache, pos + 1, n_ctx, n_head, n_head_kv,
+                                          head_dim, scale, pattn + t * qw, nullptr, cfg.gpu_kv_dtype, dks, dvs});
+                    }
+                } else {
+                    gemm_rows(gl.tq, 2 * qw, n_embd, wqkv_buf, gl.wq.data(), norm);
+                    const size_t kv_off = (cfg.gpu_kv_dtype == KvDtype::Int4)
+                        ? (attn_idx * n_ctx * (kv_stride >> 1))
+                        : (attn_idx * n_ctx * kv_stride *
+                           (cfg.gpu_kv_dtype == KvDtype::Int8 ? 1 : (cfg.gpu_kv_dtype == KvDtype::Fp16 ? 2 : 4)));
+                    void * dk_cache = static_cast<uint8_t *>(gpu_k_cache.data()) + kv_off;
+                    void * dv_cache = static_cast<uint8_t *>(gpu_v_cache.data()) + kv_off;
+                    const bool has_scales = (cfg.gpu_kv_dtype == KvDtype::Int8 || cfg.gpu_kv_dtype == KvDtype::Int4);
+                    void * dks = has_scales ? static_cast<uint16_t *>(gpu_k_scales.data()) + attn_idx * n_ctx * (kv_stride / 32) : nullptr;
+                    void * dvs = has_scales ? static_cast<uint16_t *>(gpu_v_scales.data()) + attn_idx * n_ctx * (kv_stride / 32) : nullptr;
+                    gpu->gemv_bf16_f32_multi(T, kv_stride, n_embd, pk, kv_stride,
+                                             gl.wk.data(), norm);
+                    gpu->gemv_bf16_f32_multi(T, kv_stride, n_embd, pv, kv_stride,
+                                             gl.wv.data(), norm);
+                    for (size_t t = 0; t < T; ++t) {
+                        const size_t pos = pos0 + t;
+                        float * dq_t = qbuf + t * qw;
+                        float * dg_t = phc_gate + t * qw;
+                        float * dk_t = pk + t * kv_stride;
+                        const float * dv_t = pv + t * kv_stride;
+                        const float * norm_t = norm + t * n_embd;
+                        gpu->attn_qkv_prep_decode(wqkv_buf + t * (2 * qw), dq_t, dg_t, dk_t,
+                            static_cast<const float *>(gl.q_norm.data()),
+                            static_cast<const float *>(gl.k_norm.data()),
+                            n_head, n_head_kv, head_dim, rotary_dim, pos, rope_base, eps,
+                            rope_cos, rope_sin);
+                        if (gl.has_idx && qsa_active) {
+                            float * d_idx_k = static_cast<float *>(gpu_idx_k.data());
+                            gpu->qsa_bf16_proj({norm_t, gl.idx_k_proj.data(), d_idx_k, 1, 128, n_embd});
+                            gpu->qsa_append_keys({d_idx_k, static_cast<const float *>(gl.idx_k_norm.data()),
+                                                  rope_cos, rope_sin,
+                                                  static_cast<float *>(gl.idx_pooled.data()),
+                                                  static_cast<float *>(gl.idx_tail.data()),
+                                                  1, pos, eps});
+                        }
+                        gpu->write_kv({dk_cache, dv_cache, pos, n_ctx, n_head_kv, head_dim,
+                                       dk_t, dv_t, nullptr, cfg.gpu_kv_dtype, dks, dvs});
+                        gpu->attn_decode({dq_t, dk_cache, dv_cache, pos + 1, n_ctx, n_head, n_head_kv,
+                                          head_dim, scale, pattn + t * qw, nullptr, cfg.gpu_kv_dtype, dks, dvs});
+                    }
+                }
+                gpu->sigmoid_mul(pattn, phc_gate, T * qw);
+                gemm_rows(gl.to, n_embd, qw, block_out, gl.wo.data(), pattn);
+                combine_rms(block_out, phc_lo, hc_rank,
+                            static_cast<const float *>(gl.hc_ffn_norm.data()));
+                hc_norm_ready = true;
+                ++attn_idx;
+                vadd(vt_attn, vtb0);
+            } else {
+                gemm_rows(gl.t_gdn_qkv, conv_dim + ssm_d_inner, n_embd, bcx,
+                          gl.gdn_qkv.data(), norm);
+                float * d_hist = static_cast<float *>(gpu_gdn_conv_hist.data()) +
+                                 gdn_idx * (ssm_d_conv - 1) * conv_dim;
+                float * d_state = static_cast<float *>(gpu_gdn_state.data()) +
+                                  gdn_idx * ssm_dt_rank * ssm_d_state * ssm_d_state;
+                gpu->gemv_bf16_f32_multi(T, 2 * ssm_dt_rank, n_embd, spr, spr_stride,
+                                         gl.ssm_beta.data(), norm);
+                gpu->gdn_decode_multi(
+                    T, bcx, qkv_stride, d_hist,
+                    static_cast<const float *>(gl.ssm_conv1d.data()),
+                    static_cast<float *>(gpu_pgdn_conv.data()),
+                    spr + ssm_dt_rank, spr,
+                    static_cast<const float *>(gl.ssm_dt_bias.data()),
+                    static_cast<const float *>(gl.ssm_a.data()),
+                    bcx + conv_dim,
+                    static_cast<const float *>(gl.ssm_norm.data()),
+                    d_state, pattn, ssm_n_group, ssm_dt_rank, ssm_d_state,
+                    ssm_d_conv - 1, eps, spr_stride, qkv_stride);
+                gemm_rows(gl.t_ssm_out, n_embd, ssm_d_inner, block_out, gl.ssm_out.data(), pattn);
+                combine_rms(block_out, phc_lo, hc_rank,
+                            static_cast<const float *>(gl.hc_ffn_norm.data()));
+                hc_norm_ready = true;
+                ++gdn_idx;
+                vadd(vt_gdn, vtb0);
+            }
+
+            const auto vth1 = vtick();
+            hc_mix_multi(gl.hc_ffn_norm, gl.hc_ffn_down, gl.t_hc_ffn_down,
+                         gl.hc_ffn_up, gl.t_hc_ffn_up, norm, true, hc_norm_ready);
+            hc_norm_ready = false;
+            vadd(vt_hc, vth1);
+
+            float * ddown = block_out;
+            const auto vtm0 = vtick();
+            if (L.moe) {
+                MoeGpuMultiArgs ma{};
+                ma.tokens = T;
+                ma.n_expert = n_expert; ma.n_expert_used = n_expert_used;
+                ma.n_embd = n_embd; ma.n_ff_exp = n_ff_exp;
+                ma.t_ge = gl.t_ge; ma.t_ue = gl.t_ue; ma.t_de = gl.t_de;
+                ma.sigmoid_gate = sigmoid_gate;
+                ma.gate_inp = static_cast<const float *>(gl.gate_inp.data());
+                ma.exp_probs_b = gl.exp_probs_b.valid() ? static_cast<const float *>(gl.exp_probs_b.data()) : nullptr;
+                ma.exp_gate_ptrs = static_cast<const void * const *>(gl.exp_gate_ptrs.data());
+                ma.exp_up_ptrs = static_cast<const void * const *>(gl.exp_up_ptrs.data());
+                ma.exp_down_ptrs = static_cast<const void * const *>(gl.exp_down_ptrs.data());
+                ma.d_in = norm;
+                ma.d_out = ddown;
+                ma.d_aq = daq;
+                ma.workspace = gpu_verify_moe.data();
+                ma.workspace_bytes = gpu_verify_moe_bytes;
+                ma.min_weight = cfg.moe_min_weight_value();
+                gpu->moe_gpu_layer_multi(ma);
+                for (size_t t = 0; t < T; ++t)
+                    gpu->gemv_f32({1, n_embd, shexp_logit + t,
+                                   static_cast<const float *>(gl.shexp_gate_inp.data()),
+                                   norm + t * n_embd});
+                vadd(vt_moe, vtm0);
+                const auto vts0 = vtick();
+                gpu->shexp_gate_up_silu_q8_0_multi(T, n_ff_exp, n_embd, ffn_g,
+                                                   gl.shexp_gu.data(), norm);
+                gpu->shexp_down_add_q8_0_multi(T, n_embd, n_ff_exp, ddown,
+                                               gl.shexp_down.data(), ffn_g, shexp_logit);
+                vadd(vt_shexp, vts0);
+            } else {
+                for (size_t t = 0; t < T; ++t)
+                    gpu_mm(*gpu, gl.t_shexp_d, n_embd, n_ff_exp, ddown + t * n_embd,
+                           gl.shexp_down.data(), norm + t * n_embd, daq);
+            }
+            const float * next_hc_norm = (il + 1 < n_layer)
+                ? static_cast<const float *>(gpu_layers[il + 1].hc_attn_norm.data())
+                : static_cast<const float *>(gpu_hc_out_norm.data());
+            const auto vtc0 = vtick();
+            combine_rms(ddown, phc_lo, hc_rank, next_hc_norm);
+            hc_norm_ready = true;
+            vadd(vt_comb, vtc0);
+        }
+
+        const auto vtf0 = vtick();
+        float * final_out = spr;
+        if (gpu_t_hc_out_down == 8 && gpu_t_hc_out_up == 8) {
+            hc_mix_multi(gpu_hc_out_norm, gpu_hc_out_down, gpu_t_hc_out_down,
+                         gpu_hc_out_up, gpu_t_hc_out_up, final_out, false, hc_norm_ready);
+        } else {
+            if (!hc_norm_ready) {
+                gpu->hc_rms_norm_batch(
+                    phc_x, static_cast<const float *>(gpu_hc_out_norm.data()), phc_xn,
+                    T * kata::HC_STREAMS, n_embd, kata::HC_STREAMS, eps);
+            }
+            if (gpu_t_hc_out_down == 30 && gpu_t_hc_out_up == 30) {
+                gpu->gemv_bf16_f32_multi(T, hc_rank, hc_dim, phc_lo, hc_rank,
+                                         gpu_hc_out_down.data(), phc_xn);
+                gpu->hc_silu_scale(phc_lo, T * hc_rank, hc_scale);
+                gpu->gemv_bf16_f32_multi(T, hc_dim, hc_rank, phc_gate, hc_dim,
+                                         gpu_hc_out_up.data(), phc_lo);
+                for (size_t t = 0; t < T; ++t)
+                    gpu->hc_gate_mix(phc_xn + t * hc_dim, phc_gate + t * hc_dim,
+                                     final_out + t * n_embd, n_embd, kata::HC_STREAMS, hc_scale);
+            } else {
+                for (size_t t = 0; t < T; ++t) {
+                    float * lo_t = phc_lo + t * hc_rank;
+                    float * gate_t = phc_gate + t * hc_dim;
+                    gpu_mm(*gpu, gpu_t_hc_out_down, hc_rank, hc_dim, lo_t,
+                           gpu_hc_out_down.data(), phc_xn + t * hc_dim, daq);
+                    gpu->hc_silu_scale(lo_t, hc_rank, hc_scale);
+                    gpu_mm(*gpu, gpu_t_hc_out_up, hc_dim, hc_rank, gate_t,
+                           gpu_hc_out_up.data(), lo_t, daq);
+                    gpu->hc_gate_mix(phc_xn + t * hc_dim, gate_t, final_out + t * n_embd,
+                                     n_embd, kata::HC_STREAMS, hc_scale);
+                }
+            }
+        }
+
+        vadd(vt_final, vtf0);
+        const auto vtl0 = vtick();
+        if (gpu_t_tok_embd == 12 || gpu_t_tok_embd == 13 || gpu_t_tok_embd == 14 ||
+            gpu_t_tok_embd == 23) {
+            gpu->quantize_q8_K_rows(final_out, daq, T, n_embd);
+            gpu->gemv_q8_K_multi(gpu_t_tok_embd, T, n_vocab, n_embd, logits_multi,
+                                 gpu_tok_embd.data(), daq);
+        } else {
+            for (size_t t = 0; t < T; ++t)
+                gpu_mm(*gpu, gpu_t_tok_embd, n_vocab, n_embd, logits_multi + t * n_vocab,
+                       gpu_tok_embd.data(), final_out + t * n_embd, daq);
+        }
+#if defined(KATA_HAS_HIP)
+        {
+            auto * hs = static_cast<hipStream_t>(gpu->native_stream());
+            auto * d_targets = static_cast<uint32_t *>(gpu_verify_targets.data());
+            for (size_t t = 0; t < T; ++t) {
+                kata::hip_kernels::argmax_stage1(hs, logits_multi + t * n_vocab, n_vocab,
+                                                 static_cast<float *>(gpu_argmax_bv.data()),
+                                                 static_cast<uint32_t *>(gpu_argmax_bi.data()));
+                kata::hip_kernels::argmax_stage2(hs,
+                                                 static_cast<const float *>(gpu_argmax_bv.data()),
+                                                 static_cast<const uint32_t *>(gpu_argmax_bi.data()),
+                                                 128, d_targets + t);
+            }
+            gpu_verify_targets.download(targets, T * sizeof(uint32_t));
+            gpu->synchronize();
+        }
+#else
+        return false;
+#endif
+        vadd(vt_lm, vtl0);
+        if (vprof) {
+            const double tot = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - v_all0).count();
+            std::fprintf(stderr,
+                         "[verify-prof] T=%zu tot=%.2f | ple=%.2f hc=%.2f attn=%.2f gdn=%.2f "
+                         "moe=%.2f shexp=%.2f comb=%.2f final=%.2f lm=%.2f\n",
+                         T, tot, vt_ple, vt_hc, vt_attn, vt_gdn, vt_moe, vt_shexp, vt_comb,
+                         vt_final, vt_lm);
+        }
+        st.pos = pos0 + T;
+        if (qsa_active) qsa_next_pos = st.pos;
+        return true;
+    }
+
+    void restore_verify_snapshots(ModelState & st, size_t pos0) {
+        const Backend * gpu = gpu_backend();
+        if (!gpu) return;
+        const size_t conv_dim = 2 * ssm_n_group * ssm_d_state + ssm_d_inner;
+        const size_t state_bytes = n_gdn * ssm_dt_rank * ssm_d_state * ssm_d_state * sizeof(float);
+        const size_t hist_bytes = n_gdn * (ssm_d_conv - 1) * conv_dim * sizeof(float);
+        const size_t ple_bytes = (n_ple_layers == 1 && gpu_ple_hist.valid())
+            ? (size_t)3 * ple_ngram * (size_t)kata::HC_STREAMS * n_embd * sizeof(float) : 0;
+        if (state_bytes && verify_gdn_snap.valid())
+            gpu->copy_d2d(gpu_gdn_state.data(), verify_gdn_snap.data(), state_bytes);
+        if (hist_bytes && verify_hist_snap.valid())
+            gpu->copy_d2d(gpu_gdn_conv_hist.data(), verify_hist_snap.data(), hist_bytes);
+        if (ple_bytes && verify_ple_snap.valid())
+            gpu->copy_d2d(gpu_ple_hist.data(), verify_ple_snap.data(), ple_bytes);
+        ple_ring = verify_ple_ring_snap;
+        if (verify_qsa_pool_bytes) {
+            const size_t tail_bytes = 4 * 128 * sizeof(float);
+            for (size_t il = 0; il < n_layer; ++il) {
+                GpuLayer & gl = gpu_layers[il];
+                if (!gl.has_idx || !gl.idx_pooled_snap.valid()) continue;
+                gpu->copy_d2d(gl.idx_pooled.data(), gl.idx_pooled_snap.data(),
+                              verify_qsa_pool_bytes);
+                gpu->copy_d2d(gl.idx_tail.data(), gl.idx_tail_snap.data(), tail_bytes);
+            }
+        }
+        qsa_owner = &st;
+        qsa_state_ok = true;
+        qsa_next_pos = pos0;
+    }
+
     const float * forward(uint32_t token, ModelState & st) {
         if (is_qwen4exp) {
             if (placement.resolved.fixed == Device::Gpu) {
@@ -5412,16 +5923,65 @@ const float * Model::verify_drafts(uint32_t last_token, ModelState & st,
     }
 
     const size_t pos0 = st.pos;
-    const size_t conv_bytes = m.n_layer * (m.l_cache - 1) * m.n_embd * sizeof(float);
     const size_t b = k_draft + 1;
-    if (m.gpu_conv_ring_cap < b) {
-        m.gpu_conv_ring = gpu->alloc_buffer(b * conv_bytes);
-        m.gpu_conv_ring_cap = b;
-    }
 
     std::vector<uint32_t> verify_toks(b);
     verify_toks[0] = last_token;
     for (size_t d = 0; d < k_draft; ++d) verify_toks[1 + d] = drafts[d];
+
+    if (m.is_qwen4exp) {
+        std::vector<uint32_t> targets(b);
+        if (m.verify_q4_gpu_batch(verify_toks.data(), b, st, targets.data())) {
+            accepted_out.clear();
+            size_t acc = 0;
+            for (size_t i = 0; i <= k_draft; ++i) {
+                const uint32_t target = targets[i];
+                accepted_out.push_back(target);
+                if (i == k_draft || target != drafts[i]) {
+                    acc = i;
+                    break;
+                }
+                acc = i + 1;
+            }
+            if (accepted_drafts) *accepted_drafts += acc;
+            if (acc < k_draft) {
+                m.restore_verify_snapshots(st, pos0);
+                st.pos = pos0;
+                const float * lp = nullptr;
+                for (size_t i = 0; i <= acc; ++i) lp = forward(verify_toks[i], st);
+                uint32_t tok = st.gpu_argmax_token;
+                if (!m.cfg.gpu_argmax) {
+                    size_t best = 0;
+                    for (size_t v = 1; v < m.n_vocab; ++v) if (lp[v] > lp[best]) best = v;
+                    tok = static_cast<uint32_t>(best);
+                }
+                accepted_out.back() = tok;
+                st.gpu_argmax_token = tok;
+                return lp;
+            }
+            m.gpu_verify_logits.download(m.logits.data(), m.n_vocab * sizeof(float),
+                                         (b - 1) * m.n_vocab * sizeof(float));
+            gpu->synchronize();
+            st.gpu_argmax_token = targets[acc];
+            return m.logits.data();
+        }
+        // Unsupported verify window: consume only last_token as the safe serial arm.
+        const float * lp = forward(last_token, st);
+        uint32_t tok = st.gpu_argmax_token;
+        if (!m.cfg.gpu_argmax) {
+            size_t best = 0;
+            for (size_t v = 1; v < m.n_vocab; ++v) if (lp[v] > lp[best]) best = v;
+            tok = static_cast<uint32_t>(best);
+        }
+        accepted_out.push_back(tok);
+        return lp;
+    }
+
+    const size_t conv_bytes = m.n_layer * (m.l_cache - 1) * m.n_embd * sizeof(float);
+    if (m.gpu_conv_ring_cap < b) {
+        m.gpu_conv_ring = gpu->alloc_buffer(b * conv_bytes);
+        m.gpu_conv_ring_cap = b;
+    }
 
     std::vector<uint32_t> targets(b);
     if (m.all_argmax_out) throw std::runtime_error("kata: verify_drafts is not reentrant");

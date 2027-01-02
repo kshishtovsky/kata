@@ -4386,3 +4386,173 @@ TEST(HipKernels, GdnWmmaTailAndStateContinuationMatchesScalar) {
         EXPECT_NEAR(state_wmma[i], state_ref[i], 5e-3f * std::max(1.0f, std::fabs(state_ref[i]))) << "state i=" << i;
     }
 }
+
+TEST(HipKernels, GemvMultiTokensMatchSingleBitwise) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    const size_t rows = 17, cols = 2048, nb = cols / kata::QK_K;
+    std::mt19937 rng(31337);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> xf(12 * cols);
+    for (float & v : xf) v = dist(rng);
+    std::vector<kata::block_q8_K> xq(12 * nb);
+    for (size_t t = 0; t < 12; ++t)
+        kata::quantize_row_q8_K(xf.data() + t * cols, xq.data() + t * nb, cols);
+
+    std::vector<kata::block_q4_K> w4(rows * nb);
+    std::vector<kata::block_q5_K> w5(rows * nb);
+    std::vector<kata::block_q6_K> w6(rows * nb);
+    std::vector<kata::block_iq4_xs> wi(rows * nb);
+    for (size_t i = 0; i < rows * nb; ++i) {
+        w4[i].d = 0x3800; w4[i].dmin = 0x3400;
+        w5[i].d = 0x3800; w5[i].dmin = 0x3400;
+        w6[i].d = 0x3800;
+        wi[i].d = 0x3800; wi[i].scales_h = static_cast<uint16_t>((i * 13) & 0xffffu);
+        for (int k = 0; k < 12; ++k) {
+            w4[i].scales[k] = static_cast<uint8_t>((i + k) & 63);
+            w5[i].scales[k] = static_cast<uint8_t>((i * 3 + k) & 63);
+        }
+        for (int k = 0; k < 128; ++k) {
+            w4[i].qs[k] = static_cast<uint8_t>((i * 7 + k) & 0xff);
+            w5[i].qs[k] = static_cast<uint8_t>((i * 5 + k) & 0xff);
+            wi[i].qs[k] = static_cast<uint8_t>((i * 11 + k) & 0xff);
+        }
+        for (int k = 0; k < 32; ++k) w5[i].qh[k] = static_cast<uint8_t>((i + k * 3) & 0xff);
+        for (int k = 0; k < 16; ++k) w6[i].scales[k] = static_cast<int8_t>((int(i + k) % 15) - 7);
+        for (int k = 0; k < 128; ++k) w6[i].ql[k] = static_cast<uint8_t>((i * 5 + k) & 0xff);
+        for (int k = 0; k < 64; ++k) w6[i].qh[k] = static_cast<uint8_t>((i * 3 + k) & 0xff);
+        for (int k = 0; k < 4; ++k) wi[i].scales_l[k] = static_cast<uint8_t>((i + k * 17) & 0xff);
+    }
+    auto dxq = gpu->alloc_buffer(xq.size() * sizeof(kata::block_q8_K));
+    auto dw4 = gpu->alloc_buffer(w4.size() * sizeof(kata::block_q4_K));
+    auto dw5 = gpu->alloc_buffer(w5.size() * sizeof(kata::block_q5_K));
+    auto dw6 = gpu->alloc_buffer(w6.size() * sizeof(kata::block_q6_K));
+    auto dwi = gpu->alloc_buffer(wi.size() * sizeof(kata::block_iq4_xs));
+    dxq.upload(xq.data(), dxq.bytes());
+    dw4.upload(w4.data(), dw4.bytes());
+    dw5.upload(w5.data(), dw5.bytes());
+    dw6.upload(w6.data(), dw6.bytes());
+    dwi.upload(wi.data(), dwi.bytes());
+
+    for (size_t T : {size_t(3), size_t(12)}) {
+        auto dm = gpu->alloc_buffer(T * rows * sizeof(float));
+        std::vector<float> got(T * rows), want(T * rows);
+        const uint32_t types[4] = {12, 13, 14, 23};
+        const void * dweights[4] = {dw4.data(), dw5.data(), dw6.data(), dwi.data()};
+        for (size_t ti = 0; ti < 4; ++ti) {
+            const uint32_t ty = types[ti];
+            for (size_t t = 0; t < T; ++t) {
+                float * op = static_cast<float *>(dm.data()) + t * rows;
+                const void * xp = static_cast<const kata::block_q8_K *>(dxq.data()) + t * nb;
+                if (ty == 12) gpu->gemv_q4_K_q8_K({rows, cols, op, dweights[ti], xp});
+                else if (ty == 13) gpu->gemv_q5_K_q8_K_ptrs({1, rows, cols, &op, &dweights[ti], &xp});
+                else if (ty == 14) gpu->gemv_q6_K_q8_K({rows, cols, op, dweights[ti], xp});
+                else gpu->gemv_iq4_xs_q8_K_ptrs({1, rows, cols, &op, &dweights[ti], &xp});
+            }
+            gpu->synchronize();
+            dm.download(want.data(), got.size() * sizeof(float));
+            ASSERT_TRUE(gpu->gemv_q8_K_multi(ty, T, rows, cols, static_cast<float *>(dm.data()),
+                                             dweights[ti], dxq.data())) << "type " << ty << " T " << T;
+            gpu->synchronize();
+            dm.download(got.data(), got.size() * sizeof(float));
+            size_t diffs = 0;
+            for (size_t i = 0; i < got.size(); ++i) if (got[i] != want[i]) ++diffs;
+            EXPECT_EQ(diffs, 0u) << "type " << ty << " T " << T;
+        }
+    }
+}
+
+TEST(HipKernels, MultiTokenEpiloguesMatchSingleBitwise) {
+    const kata::Backend * gpu = kata::gpu_backend();
+    if (!gpu) GTEST_SKIP() << "no GPU backend available";
+    {
+        const size_t rows = 7, cols = 64, T = 3;
+        std::mt19937 rng(4242);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<uint16_t> w(rows * cols);
+        for (auto & v : w) {
+            const float fv = dist(rng) * 100.0f;
+            uint32_t bits = 0;
+            std::memcpy(&bits, &fv, sizeof(bits));
+            v = static_cast<uint16_t>(bits >> 16);
+        }
+        std::vector<float> x(T * cols);
+        for (float & v : x) v = dist(rng);
+        auto dw = gpu->alloc_buffer(w.size() * sizeof(uint16_t));
+        auto dx = gpu->alloc_buffer(x.size() * sizeof(float));
+        const size_t stride = rows + 3;
+        auto dout = gpu->alloc_buffer(T * stride * sizeof(float));
+        dw.upload(w.data(), dw.bytes());
+        dx.upload(x.data(), dx.bytes());
+        std::vector<float> want(T * rows), got(T * stride);
+        auto dtmp = gpu->alloc_buffer(rows * sizeof(float));
+        std::vector<float> single(rows);
+        for (size_t t = 0; t < T; ++t) {
+            gpu->gemv_typed(30, {rows, cols, static_cast<float *>(dtmp.data()), dw.data(),
+                                 static_cast<const float *>(dx.data()) + t * cols});
+            gpu->synchronize();
+            dtmp.download(single.data(), rows * sizeof(float));
+            std::memcpy(want.data() + t * rows, single.data(), rows * sizeof(float));
+        }
+        ASSERT_TRUE(gpu->gemv_bf16_f32_multi(T, rows, cols, static_cast<float *>(dout.data()),
+                                             stride, dw.data(), static_cast<const float *>(dx.data())));
+        gpu->synchronize();
+        dout.download(got.data(), got.size() * sizeof(float));
+        size_t diffs = 0;
+        for (size_t t = 0; t < T; ++t)
+            for (size_t r = 0; r < rows; ++r)
+                if (got[t * stride + r] != want[t * rows + r]) ++diffs;
+        EXPECT_EQ(diffs, 0u);
+    }
+    {
+        const size_t T = 3, n_embd = 512, n_streams = 4;
+        const size_t hc_dim = T * n_streams * n_embd;
+        std::mt19937 rng(777);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> hcx(hc_dim), blk(T * n_embd), inj(T * 8), nw(n_streams * n_embd);
+        for (float & v : hcx) v = dist(rng);
+        for (float & v : blk) v = dist(rng);
+        for (float & v : inj) v = dist(rng);
+        for (float & v : nw) v = dist(rng);
+        auto dh = gpu->alloc_buffer(hc_dim * sizeof(float));
+        auto db = gpu->alloc_buffer(blk.size() * sizeof(float));
+        auto di = gpu->alloc_buffer(inj.size() * sizeof(float));
+        auto dw = gpu->alloc_buffer(nw.size() * sizeof(float));
+        auto dxn = gpu->alloc_buffer(hc_dim * sizeof(float));
+        dh.upload(hcx.data(), dh.bytes());
+        db.upload(blk.data(), db.bytes());
+        di.upload(inj.data(), di.bytes());
+        dw.upload(nw.data(), dw.bytes());
+        std::vector<float> want_x(hc_dim), want_xn(hc_dim);
+        for (size_t t = 0; t < T; ++t)
+            gpu->hc_combine_rms(static_cast<float *>(dh.data()) + t * n_streams * n_embd,
+                                static_cast<const float *>(db.data()) + t * n_embd,
+                                static_cast<const float *>(di.data()) + t * 8 + 2,
+                                static_cast<const float *>(dw.data()),
+                                static_cast<float *>(dxn.data()) + t * n_streams * n_embd,
+                                n_embd, n_streams, 0.25f, 1e-5f);
+        gpu->synchronize();
+        dh.download(want_x.data(), want_x.size() * sizeof(float));
+        dxn.download(want_xn.data(), want_xn.size() * sizeof(float));
+        dh.upload(hcx.data(), dh.bytes());
+        dxn.zero();
+        gpu->synchronize();
+        gpu->hc_combine_rms_multi(static_cast<const float *>(db.data()),
+                                  static_cast<const float *>(di.data()),
+                                  static_cast<float *>(dh.data()),
+                                  static_cast<const float *>(dw.data()),
+                                  static_cast<float *>(dxn.data()), T, n_embd, n_streams,
+                                  0.25f, 1e-5f, 8, 2);
+        gpu->synchronize();
+        std::vector<float> got_x(hc_dim), got_xn(hc_dim);
+        dh.download(got_x.data(), got_x.size() * sizeof(float));
+        dxn.download(got_xn.data(), got_xn.size() * sizeof(float));
+        size_t diffs_x = 0, diffs_xn = 0;
+        for (size_t i = 0; i < hc_dim; ++i) {
+            if (got_x[i] != want_x[i]) ++diffs_x;
+            if (got_xn[i] != want_xn[i]) ++diffs_xn;
+        }
+        EXPECT_EQ(diffs_x, 0u);
+        EXPECT_EQ(diffs_xn, 0u);
+    }
+}

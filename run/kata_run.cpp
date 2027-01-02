@@ -43,7 +43,9 @@ int main(int argc, char ** argv) try {
     size_t greedy = 0;   // argmax decode in the old sense: is set by --greedy N
     size_t gen = 0;
     size_t spec_k = 0;
-    bool prompt_lookup = (std::getenv("KATA_PROMPT_LOOKUP") != nullptr);
+    bool prompt_lookup = true;
+    if (const char * e = std::getenv("KATA_PROMPT_LOOKUP"))
+        prompt_lookup = std::string(e) != "0";
     const char * dump = nullptr;
     const char * save_heatmap = nullptr;
     bool serial = false;   // decode the prompt one token at a time (the old path)
@@ -113,6 +115,7 @@ int main(int argc, char ** argv) try {
         }
         else if (!std::strcmp(argv[i], "--spec")) spec_k = std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--prompt-lookup")) prompt_lookup = true;
+        else if (!std::strcmp(argv[i], "--no-prompt-lookup")) prompt_lookup = false;
         else if (!std::strcmp(argv[i], "--serve")) serve = true;
         else if (!std::strcmp(argv[i], "--host")) serve_host = argv[++i];
         else if (!std::strcmp(argv[i], "--port")) serve_port = static_cast<uint16_t>(std::strtoul(argv[++i], nullptr, 10));
@@ -215,6 +218,7 @@ int main(int argc, char ** argv) try {
     double gen_ms = 0.0;
     size_t actual_gen = 0;
     size_t spec_drafted = 0, spec_accepted = 0;
+    bool lookup_active = prompt_lookup && !serial;
     if (gen) {
         const auto g0 = std::chrono::steady_clock::now();
         if (spec_k > 0 && cfg.temp == 0.0f) {
@@ -239,7 +243,7 @@ int main(int argc, char ** argv) try {
                 first_tok = acc.back();
             }
             std::fflush(stdout);
-        } else if (prompt_lookup && cfg.temp == 0.0f) {
+        } else if (lookup_active && cfg.temp == 0.0f) {
             uint32_t cur = smp.sample(logits, m.n_vocab(), history);
             while (actual_gen < gen) {
                 if (cur == eos || cur == 124895) { std::printf("<eog:%u> ", cur); std::fflush(stdout); break; }
@@ -248,17 +252,29 @@ int main(int argc, char ** argv) try {
                 ++actual_gen;
                 if (actual_gen >= gen) break;
                 std::vector<uint32_t> drafts;
-                if (history.size() >= 4) {
-                    const size_t max_k = std::min<size_t>(4, gen - actual_gen);
+                if (lookup_active && history.size() >= 4) {
+                    const size_t max_k = std::min<size_t>(11, gen - actual_gen);
+                    size_t best_i = SIZE_MAX;
+                    size_t best_avail = 0;
                     for (size_t i = history.size() - 4; i-- > 2;) {
                         if (history[i - 2] == history[history.size() - 3] &&
                             history[i - 1] == history[history.size() - 2] &&
                             history[i] == history[history.size() - 1]) {
-                            for (size_t k = 1; k <= max_k && i + k < history.size(); ++k) {
-                                drafts.push_back(history[i + k]);
+                            const size_t avail = history.size() - 1 - i;
+                            if (avail >= max_k) {
+                                best_i = i;
+                                best_avail = max_k;
+                                break;
                             }
-                            break;
+                            if (avail > best_avail) {
+                                best_i = i;
+                                best_avail = avail;
+                            }
                         }
+                    }
+                    if (best_i != SIZE_MAX) {
+                        for (size_t k = 1; k <= best_avail; ++k)
+                            drafts.push_back(history[best_i + k]);
                     }
                 }
                 if (drafts.empty()) {
@@ -268,6 +284,8 @@ int main(int argc, char ** argv) try {
                     spec_drafted += drafts.size();
                     std::vector<uint32_t> acc;
                     logits = m.verify_drafts(cur, st, drafts, acc, &spec_accepted);
+                    if (drafts.size() >= 2 && (acc.size() < 2 || (acc.size() - 1) * 2 < drafts.size()))
+                        lookup_active = false;
                     for (size_t j = 0; j + 1 < acc.size() && actual_gen < gen; ++j) {
                         const uint32_t t = acc[j];
                         if (t == eos || t == 124895) { std::printf("<eog:%u> ", t); cur = eos; break; }

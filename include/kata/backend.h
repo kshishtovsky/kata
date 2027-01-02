@@ -303,6 +303,27 @@ struct MoeGpuLayerArgs {
     bool fuse_router_quant = false;
 };
 
+struct MoeGpuMultiArgs {
+    size_t tokens;
+    size_t n_expert;
+    size_t n_expert_used;
+    size_t n_embd;
+    size_t n_ff_exp;
+    uint32_t t_ge, t_ue, t_de;
+    bool sigmoid_gate;
+    const float * gate_inp;
+    const float * exp_probs_b;
+    const void * const * exp_gate_ptrs;
+    const void * const * exp_up_ptrs;
+    const void * const * exp_down_ptrs;
+    const float * d_in;
+    float * d_out;
+    void * d_aq;
+    void * workspace;
+    size_t workspace_bytes;
+    float min_weight = 0.0f;
+};
+
 struct MoePrefillRouteArgs {
     size_t m;
     size_t n_expert;
@@ -608,6 +629,40 @@ public:
     // Batched pointer-array GEMV for the dequant-fallback IQ types (Q8_K activations).
     // Returns false when the backend cannot run that weight type.
     virtual bool gemv_typed_q8_K_ptrs(uint32_t ggml_type, const GemvPtrsArgs &) const { (void)ggml_type; return false; }
+    // Multi-token (T=2..12) weight-reuse GEMV over one matrix and row-major q8_K activations.
+    virtual bool gemv_q8_K_multi(uint32_t ggml_type, size_t tokens, size_t rows, size_t cols,
+                                 float * out, const void * w, const void * x_q8) const {
+        (void)ggml_type; (void)tokens; (void)rows; (void)cols;
+        (void)out; (void)w; (void)x_q8;
+        return false;
+    }
+    virtual bool hc_down_silu_q8_0_multi(size_t tokens, size_t n_down, size_t n_silu, size_t cols,
+                                         float * out, const void * w_q8_0, const float * x,
+                                         float scale) const {
+        (void)tokens; (void)n_down; (void)n_silu; (void)cols;
+        (void)out; (void)w_q8_0; (void)x; (void)scale;
+        return false;
+    }
+    virtual bool hc_up_gate_mix_q8_0_multi(size_t tokens, size_t n_embd, size_t n_streams,
+                                           size_t cols, size_t lo_stride, float * out,
+                                           const void * w_q8_0, const float * lo, const float * xn,
+                                           float scale) const {
+        (void)tokens; (void)n_embd; (void)n_streams; (void)cols; (void)lo_stride;
+        (void)out; (void)w_q8_0; (void)lo; (void)xn; (void)scale;
+        return false;
+    }
+    virtual bool shexp_gate_up_silu_q8_0_multi(size_t tokens, size_t n_ff, size_t cols,
+                                               float * out, const void * w_q8_0,
+                                               const float * x) const {
+        (void)tokens; (void)n_ff; (void)cols; (void)out; (void)w_q8_0; (void)x;
+        return false;
+    }
+    virtual bool shexp_down_add_q8_0_multi(size_t tokens, size_t rows, size_t cols, float * dst,
+                                           const void * w_q8_0, const float * x,
+                                           const float * d_logit) const {
+        (void)tokens; (void)rows; (void)cols; (void)dst; (void)w_q8_0; (void)x; (void)d_logit;
+        return false;
+    }
     virtual void gemm_typed_f32(uint32_t ggml_type, const GemmArgs &) const {}
     virtual void dequant_to_f32(uint32_t ggml_type, const void * src, float * dst, size_t n) const {}
     virtual void dequant_to_f16(uint32_t ggml_type, const void * src, void * dst, size_t n) const {}
@@ -634,6 +689,34 @@ public:
     virtual void moe_weighted_sum(const MoeWeightedSumArgs &) const = 0;
     [[nodiscard]]     virtual bool supports_device_moe() const { return false; }
     virtual void moe_gpu_layer(const MoeGpuLayerArgs &) const = 0;
+    virtual bool moe_gpu_layer_multi(const MoeGpuMultiArgs &) const { return false; }
+    virtual void hc_combine_rms_multi(const float * block_out, const float * inject_base,
+                                      float * hc_x, const float * norm_w, float * xn,
+                                      size_t tokens, size_t n_embd, size_t n_streams,
+                                      float scale, float eps, size_t inject_stride,
+                                      size_t inject_off) const {
+        (void)block_out; (void)inject_base; (void)hc_x; (void)norm_w; (void)xn;
+        (void)tokens; (void)n_embd; (void)n_streams; (void)scale; (void)eps;
+        (void)inject_stride; (void)inject_off;
+    }
+    virtual bool gemv_bf16_f32_multi(size_t tokens, size_t rows, size_t cols, float * out,
+                                     size_t out_stride, const void * w, const float * x) const {
+        (void)tokens; (void)rows; (void)cols; (void)out; (void)out_stride; (void)w; (void)x;
+        return false;
+    }
+    virtual void gdn_decode_multi(size_t tokens, const float * qkv, size_t qkv_stride,
+                                  float * conv_hist, const float * conv_w, float * qkv_conv,
+                                  const float * alpha, const float * beta,
+                                  const float * dt_bias, const float * ssm_a, const float * z,
+                                  const float * ssm_norm, float * state, float * out,
+                                  size_t n_k_heads, size_t n_v_heads, size_t head_dim,
+                                  size_t d_conv, float eps, size_t ab_stride,
+                                  size_t z_stride) const {
+        (void)tokens; (void)qkv; (void)qkv_stride; (void)conv_hist; (void)conv_w;
+        (void)qkv_conv; (void)alpha; (void)beta; (void)dt_bias; (void)ssm_a; (void)z;
+        (void)ssm_norm; (void)state; (void)out; (void)n_k_heads; (void)n_v_heads;
+        (void)head_dim; (void)d_conv; (void)eps; (void)ab_stride; (void)z_stride;
+    }
     virtual void moe_prefill_route(const MoePrefillRouteArgs &) const {}
     virtual void moe_prefill_gemm(const MoePrefillGemmArgs &) const {}
     virtual void moe_prefill_gate_up_silu(const MoePrefillGateUpArgs &) const {}

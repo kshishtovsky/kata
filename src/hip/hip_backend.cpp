@@ -291,6 +291,46 @@ public:
         gemv_q6_K_q8_K_ptrs({1, a.rows, a.cols, out_p, w_p, x_p});
     }
 
+    bool hc_down_silu_q8_0_multi(size_t tokens, size_t n_down, size_t n_silu, size_t cols,
+                                 float * out, const void * w_q8_0, const float * x,
+                                 float scale) const override {
+        return hip_kernels::hc_down_silu_q8_0_multi(stream_, tokens, n_down, n_silu, cols,
+                                                    out, w_q8_0, x, scale);
+    }
+
+    bool hc_up_gate_mix_q8_0_multi(size_t tokens, size_t n_embd, size_t n_streams, size_t cols,
+                                   size_t lo_stride, float * out, const void * w_q8_0,
+                                   const float * lo, const float * xn, float scale) const override {
+        return hip_kernels::hc_up_gate_mix_q8_0_multi(stream_, tokens, n_embd, n_streams, cols,
+                                                      lo_stride, out, w_q8_0, lo, xn, scale);
+    }
+
+    bool shexp_gate_up_silu_q8_0_multi(size_t tokens, size_t n_ff, size_t cols, float * out,
+                                       const void * w_q8_0, const float * x) const override {
+        return hip_kernels::shexp_gate_up_silu_q8_0_multi(stream_, tokens, n_ff, cols, out,
+                                                          w_q8_0, x);
+    }
+
+    bool shexp_down_add_q8_0_multi(size_t tokens, size_t rows, size_t cols, float * dst,
+                                   const void * w_q8_0, const float * x,
+                                   const float * d_logit) const override {
+        return hip_kernels::shexp_down_add_q8_0_multi(stream_, tokens, rows, cols, dst,
+                                                      w_q8_0, x, d_logit);
+    }
+
+    bool gemv_q8_K_multi(uint32_t ggml_type, size_t tokens, size_t rows, size_t cols,
+                         float * out, const void * w, const void * x_q8) const override {
+        if (ggml_type == 12)
+            return hip_kernels::gemv_q4_K_q8_K_multi(stream_, tokens, rows, cols, out, w, x_q8);
+        if (ggml_type == 13)
+            return hip_kernels::gemv_q5_K_q8_K_multi(stream_, tokens, rows, cols, out, w, x_q8);
+        if (ggml_type == 14)
+            return hip_kernels::gemv_q6_K_q8_K_multi(stream_, tokens, rows, cols, out, w, x_q8);
+        if (ggml_type == 23)
+            return hip_kernels::gemv_iq4_xs_q8_K_multi(stream_, tokens, rows, cols, out, w, x_q8);
+        return false;
+    }
+
     void gemv_q4_K_q8_K_ptrs(const GemvPtrsArgs & a) const override {
         for (size_t off = 0; off < a.count; off += 16) {
             const size_t n = std::min<size_t>(16, a.count - off);
@@ -756,6 +796,35 @@ public:
             throw std::runtime_error("kata HipBackend: moe_gpu_layer exceeds 256 experts or 16 active");
         }
         hip_kernels::moe_gpu_layer(stream_, a);
+    }
+    bool moe_gpu_layer_multi(const MoeGpuMultiArgs & a) const override {
+        return hip_kernels::moe_gpu_layer_multi(stream_, a);
+    }
+    void hc_combine_rms_multi(const float * block_out, const float * inject_base,
+                              float * hc_x, const float * norm_w, float * xn,
+                              size_t tokens, size_t n_embd, size_t n_streams,
+                              float scale, float eps, size_t inject_stride,
+                              size_t inject_off) const override {
+        hip_kernels::hc_combine_rms_multi(stream_, block_out, inject_base, hc_x, norm_w, xn,
+                                          tokens, n_embd, n_streams, scale, eps,
+                                          inject_stride, inject_off);
+    }
+    bool gemv_bf16_f32_multi(size_t tokens, size_t rows, size_t cols, float * out,
+                             size_t out_stride, const void * w, const float * x) const override {
+        return hip_kernels::gemv_bf16_f32_multi(stream_, tokens, rows, cols, out, out_stride,
+                                                w, x);
+    }
+    void gdn_decode_multi(size_t tokens, const float * qkv, size_t qkv_stride,
+                          float * conv_hist, const float * conv_w, float * qkv_conv,
+                          const float * alpha, const float * beta, const float * dt_bias,
+                          const float * ssm_a, const float * z, const float * ssm_norm,
+                          float * state, float * out, size_t n_k_heads, size_t n_v_heads,
+                          size_t head_dim, size_t d_conv, float eps, size_t ab_stride,
+                          size_t z_stride) const override {
+        hip_kernels::gdn_decode_multi(stream_, tokens, qkv, qkv_stride, conv_hist, conv_w,
+                                      qkv_conv, alpha, beta, dt_bias, ssm_a, z, ssm_norm,
+                                      state, out, n_k_heads, n_v_heads, head_dim, d_conv,
+                                      eps, ab_stride, z_stride);
     }
 
     void moe_prefill_route(const MoePrefillRouteArgs & a) const override {
