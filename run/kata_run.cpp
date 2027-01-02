@@ -221,7 +221,34 @@ int main(int argc, char ** argv) try {
     bool lookup_active = prompt_lookup && !serial;
     if (gen) {
         const auto g0 = std::chrono::steady_clock::now();
-        if (spec_k > 0 && cfg.temp == 0.0f) {
+        if (m.mtp_active() && cfg.temp == 0.0f) {
+            uint32_t first_tok = smp.sample(logits, m.n_vocab(), history);
+            const size_t mtp_k = spec_k > 0 ? spec_k : 4;
+            while (actual_gen < gen) {
+                if (first_tok == eos || first_tok == 124895) {
+                    std::printf("<eog:%u> ", first_tok); std::fflush(stdout); break;
+                }
+                std::printf("%u ", first_tok);
+                history.push_back(first_tok);
+                ++actual_gen;
+                if (actual_gen >= gen) break;
+                std::vector<uint32_t> acc;
+                const size_t k = std::min<size_t>(mtp_k, gen - actual_gen);
+                logits = m.mtp_speculative_step(first_tok, st, k, acc, &spec_drafted, &spec_accepted);
+                for (size_t j = 0; j + 1 < acc.size() && actual_gen < gen; ++j) {
+                    const uint32_t t = acc[j];
+                    if (t == eos || t == 124895) {
+                        std::printf("<eog:%u> ", t); first_tok = eos; break;
+                    }
+                    std::printf("%u ", t);
+                    history.push_back(t);
+                    ++actual_gen;
+                }
+                if (first_tok == eos || actual_gen >= gen) break;
+                first_tok = acc.back();
+            }
+            std::fflush(stdout);
+        } else if (spec_k > 0 && cfg.temp == 0.0f) {
             uint32_t first_tok = smp.sample(logits, m.n_vocab(), history);
             while (actual_gen < gen) {
                 if (first_tok == eos || first_tok == 124895) { std::printf("<eog:%u> ", first_tok); std::fflush(stdout); break; }

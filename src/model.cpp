@@ -395,6 +395,24 @@ struct Model::Impl {
     DeviceBuffer gpu_moe_logits, gpu_moe_gu, gpu_moe_down, gpu_moe_aq_down, gpu_moe_scratch;
     DeviceBuffer gpu_pos;
     DeviceBuffer gpu_argmax_bv, gpu_argmax_bi, gpu_argmax_tok;
+    bool mtp_ready = false;
+    uint32_t mtp_t_attn = 12, mtp_t_exp = 12, mtp_t_shexp = 12, mtp_t_head = 14;
+    DeviceBuffer mtp_fc_emb, mtp_fc_hidden, mtp_hnorm, mtp_enorm;
+    DeviceBuffer mtp_hc_attn_norm, mtp_hc_attn_down, mtp_hc_attn_up;
+    DeviceBuffer mtp_hc_ffn_norm, mtp_hc_ffn_down, mtp_hc_ffn_up;
+    DeviceBuffer mtp_head_norm, mtp_head_down, mtp_head_up;
+    DeviceBuffer mtp_q_norm, mtp_k_norm, mtp_attn_q, mtp_attn_k, mtp_attn_v, mtp_attn_o;
+    DeviceBuffer mtp_gate_inp, mtp_gate_inp_shexp, mtp_gate_shexp, mtp_up_shexp, mtp_down_shexp;
+    DeviceBuffer mtp_exp_gate, mtp_exp_up, mtp_exp_down;
+    DeviceBuffer mtp_exp_gate_ptrs, mtp_exp_up_ptrs, mtp_exp_down_ptrs;
+    DeviceBuffer mtp_emb, mtp_hn, mtp_e2, mtp_tmp, mtp_R, mtp_win_R, mtp_logits, mtp_head_w;
+    std::vector<uint32_t> mtp_dvocab;
+    size_t mtp_head_n = 0;
+    bool mtp_debug = false;
+    size_t mtp_verify_pos = SIZE_MAX, mtp_verify_n = 0;
+    DeviceBuffer mtp_k_cache, mtp_v_cache;
+    bool mtp_pred_valid = false;
+    uint32_t mtp_pred = 0;
     DeviceGraph gpu_graph, gpu_graph_draft;
     DeviceBuffer gpu_conv_snap, gpu_conv_ring;
     size_t gpu_conv_ring_cap = 0;
@@ -1192,6 +1210,300 @@ struct Model::Impl {
                 }
             }
         }
+    }
+
+    void load_mtp() {
+        const Backend * gpu = gpu_backend();
+        if (cfg.mtp_dir.empty() || !is_qwen4exp || !gpu) return;
+        const std::string p = "blk." + std::to_string(n_layer) + ".";
+        if (!file.find(p + "attn_q.weight")) return;
+        const size_t hc_dim = kata::HC_STREAMS * n_embd;
+        auto ty = [&](const std::string & nm) {
+            const GgufTensor * t = file.find(nm);
+            if (!t) throw std::runtime_error("kata: missing MTP tensor " + nm);
+            return t->type;
+        };
+        mtp_hc_attn_norm = upload_tensor(*gpu, file, p + "hc_attn_norm.weight");
+        mtp_hc_attn_down = upload_tensor(*gpu, file, p + "hc_attn_down_inject.weight");
+        mtp_hc_attn_up = upload_tensor(*gpu, file, p + "hc_attn_up.weight");
+        mtp_hc_ffn_norm = upload_tensor(*gpu, file, p + "hc_ffn_norm.weight");
+        mtp_hc_ffn_down = upload_tensor(*gpu, file, p + "hc_ffn_down_inject.weight");
+        mtp_hc_ffn_up = upload_tensor(*gpu, file, p + "hc_ffn_up.weight");
+        mtp_head_norm = upload_tensor(*gpu, file, p + "nextn.hc_head_norm.weight");
+        mtp_head_down = upload_tensor(*gpu, file, p + "nextn.hc_head_down.weight");
+        mtp_head_up = upload_tensor(*gpu, file, p + "nextn.hc_head_up.weight");
+        mtp_hnorm = upload_tensor(*gpu, file, p + "nextn.hnorm.weight");
+        mtp_enorm = upload_tensor(*gpu, file, p + "nextn.enorm.weight");
+        mtp_q_norm = upload_tensor(*gpu, file, p + "attn_q_norm.weight");
+        mtp_k_norm = upload_tensor(*gpu, file, p + "attn_k_norm.weight");
+        mtp_attn_q = upload_tensor(*gpu, file, p + "attn_q.weight");
+        mtp_attn_k = upload_tensor(*gpu, file, p + "attn_k.weight");
+        mtp_attn_v = upload_tensor(*gpu, file, p + "attn_v.weight");
+        mtp_attn_o = upload_tensor(*gpu, file, p + "attn_output.weight");
+        mtp_gate_inp = upload_tensor(*gpu, file, p + "ffn_gate_inp.weight");
+        mtp_gate_inp_shexp = upload_tensor(*gpu, file, p + "ffn_gate_inp_shexp.weight");
+        mtp_gate_shexp = upload_tensor(*gpu, file, p + "ffn_gate_shexp.weight");
+        mtp_up_shexp = upload_tensor(*gpu, file, p + "ffn_up_shexp.weight");
+        mtp_down_shexp = upload_tensor(*gpu, file, p + "ffn_down_shexp.weight");
+        mtp_exp_gate = upload_tensor(*gpu, file, p + "ffn_gate_exps.weight");
+        mtp_exp_up = upload_tensor(*gpu, file, p + "ffn_up_exps.weight");
+        mtp_exp_down = upload_tensor(*gpu, file, p + "ffn_down_exps.weight");
+        mtp_t_attn = ty(p + "attn_q.weight");
+        {
+            const GgufTensor * t = file.find(p + "nextn.eh_proj.weight");
+            const size_t rows = n_embd, cols = 2 * n_embd;
+            if (t->type != 12 || cols != 4096)
+                throw std::runtime_error("kata: unexpected MTP eh_proj type/dims");
+            const size_t rb = (cols / QK_K) * ggml_type_size(12);
+            const size_t half = rb / 2;
+            std::vector<uint8_t> emb(rows * half), hid(rows * half);
+            const uint8_t * w = static_cast<const uint8_t *>(file.data(*t));
+            for (size_t r = 0; r < rows; ++r) {
+                std::memcpy(emb.data() + r * half, w + r * rb, half);
+                std::memcpy(hid.data() + r * half, w + r * rb + half, half);
+            }
+            mtp_fc_emb = upload_buf(*gpu, emb.data(), emb.size());
+            mtp_fc_hidden = upload_buf(*gpu, hid.data(), hid.size());
+        }
+        auto exp_ptrs = [&](const DeviceBuffer & buf, size_t total) {
+            const size_t eb = total / n_expert;
+            const uint8_t * base = static_cast<const uint8_t *>(buf.data());
+            std::vector<const void *> v(n_expert);
+            for (size_t e = 0; e < n_expert; ++e) v[e] = base + e * eb;
+            return upload_buf(*gpu, v.data(), v.size() * sizeof(void *));
+        };
+        mtp_exp_gate_ptrs = exp_ptrs(mtp_exp_gate,
+            file.find(p + "ffn_gate_exps.weight")->n_bytes);
+        mtp_exp_up_ptrs = exp_ptrs(mtp_exp_up,
+            file.find(p + "ffn_up_exps.weight")->n_bytes);
+        mtp_exp_down_ptrs = exp_ptrs(mtp_exp_down,
+            file.find(p + "ffn_down_exps.weight")->n_bytes);
+        mtp_t_exp = ty(p + "ffn_gate_exps.weight");
+        mtp_t_shexp = ty(p + "ffn_gate_shexp.weight");
+        mtp_emb = gpu->alloc_buffer(n_embd * sizeof(float));
+        mtp_hn = gpu->alloc_buffer(hc_dim * sizeof(float));
+        mtp_e2 = gpu->alloc_buffer(n_embd * sizeof(float));
+        mtp_tmp = gpu->alloc_buffer(n_embd * sizeof(float));
+        mtp_R = gpu->alloc_buffer(hc_dim * sizeof(float));
+        mtp_win_R = gpu->alloc_buffer(12 * hc_dim * sizeof(float));
+        mtp_logits = gpu->alloc_buffer(n_vocab * sizeof(float));
+        mtp_debug = std::getenv("KATA_MTP_LOG") != nullptr;
+        {
+            std::string path = cfg.mtp_dir + "/draft_vocab_en.bin";
+            FILE * vf = std::fopen(path.c_str(), "rb");
+            if (!vf) {
+                path = cfg.mtp_dir + "/draft_vocab.bin";
+                vf = std::fopen(path.c_str(), "rb");
+            }
+            const GgufTensor * ot = file.find("output.weight");
+            if (vf && ot) {
+                std::fseek(vf, 0, SEEK_END);
+                const long sz = std::ftell(vf);
+                std::fseek(vf, 0, SEEK_SET);
+                if (sz > 0 && (sz % 4) == 0) {
+                    mtp_dvocab.resize(static_cast<size_t>(sz) / 4);
+                    if (std::fread(mtp_dvocab.data(), 4, mtp_dvocab.size(), vf) != mtp_dvocab.size())
+                        mtp_dvocab.clear();
+                }
+                std::fclose(vf);
+                bool ok = !mtp_dvocab.empty();
+                for (uint32_t id : mtp_dvocab) if (id >= n_vocab) { ok = false; break; }
+                if (ok) {
+                    const size_t rb = (n_embd / QK_K) * ggml_type_size(ot->type);
+                    const uint8_t * ow = static_cast<const uint8_t *>(file.data(*ot));
+                    std::vector<uint8_t> rows(mtp_dvocab.size() * rb);
+                    for (size_t i = 0; i < mtp_dvocab.size(); ++i)
+                        std::memcpy(rows.data() + i * rb, ow + (size_t)mtp_dvocab[i] * rb, rb);
+                    mtp_head_w = upload_buf(*gpu, rows.data(), rows.size());
+                    mtp_head_n = mtp_dvocab.size();
+                    mtp_t_head = ot->type;
+                } else {
+                    mtp_dvocab.clear();
+                }
+            } else if (vf) {
+                std::fclose(vf);
+            }
+        }
+        const size_t kvb = n_ctx * n_head_kv * head_dim * sizeof(float);
+        mtp_k_cache = gpu->alloc_buffer(kvb);
+        mtp_v_cache = gpu->alloc_buffer(kvb);
+        mtp_k_cache.zero();
+        mtp_v_cache.zero();
+        mtp_ready = true;
+        std::fprintf(stderr, "[mtp] draft layer loaded from blk.%zu, head=%zu\n",
+                     n_layer, mtp_head_n ? mtp_head_n : n_vocab);
+    }
+
+    void mtp_build_input(const float * R, uint32_t token) {
+        const Backend * gpu = gpu_backend();
+        embed(token);
+        mtp_emb.upload(x.data(), n_embd * sizeof(float));
+        gpu->rms_norm({R, static_cast<const float *>(mtp_hnorm.data()),
+                       static_cast<float *>(mtp_hn.data()), kata::HC_STREAMS, n_embd, eps,
+                       n_embd});
+        float * dhc = static_cast<float *>(gpu_hc_x.data());
+        const float * hn = static_cast<const float *>(mtp_hn.data());
+        for (size_t s = 0; s < kata::HC_STREAMS; ++s)
+            gpu_mm(*gpu, 12, n_embd, n_embd, dhc + s * n_embd,
+                   mtp_fc_hidden.data(), hn + s * n_embd, gpu_aq.data());
+        gpu->rms_norm({static_cast<const float *>(mtp_emb.data()),
+                       static_cast<const float *>(mtp_enorm.data()),
+                       static_cast<float *>(mtp_tmp.data()), 1, n_embd, eps});
+        gpu_mm(*gpu, 12, n_embd, n_embd, static_cast<float *>(mtp_e2.data()),
+               mtp_fc_emb.data(), static_cast<const float *>(mtp_tmp.data()), gpu_aq.data());
+        const float * e2 = static_cast<const float *>(mtp_e2.data());
+        for (size_t s = 0; s < kata::HC_STREAMS; ++s)
+            gpu->vec_add({dhc + s * n_embd, e2, n_embd});
+    }
+
+    void mtp_hc_mix(const DeviceBuffer & wnorm, const DeviceBuffer & wdown, uint32_t tdown,
+                    const DeviceBuffer & wup, uint32_t tup, float * out, bool inject,
+                    bool pre_normed) {
+        const Backend * gpu = gpu_backend();
+        const float hc_scale = 1.0f / static_cast<float>(kata::HC_STREAMS);
+        float * dhc = static_cast<float *>(gpu_hc_x.data());
+        float * xn = static_cast<float *>(gpu_hc_xn.data());
+        float * lo = static_cast<float *>(gpu_hc_lo.data());
+        float * gate = static_cast<float *>(gpu_hc_gate.data());
+        if (!pre_normed)
+            gpu->rms_norm({dhc, static_cast<const float *>(wnorm.data()), xn,
+                           kata::HC_STREAMS, n_embd, eps, n_embd});
+        gpu_mm(*gpu, tdown, hc_rank + (inject ? kata::HC_STREAMS : 0),
+               kata::HC_STREAMS * n_embd, lo, wdown.data(), xn, gpu_aq.data());
+        gpu->hc_silu_scale(lo, hc_rank, hc_scale);
+        gpu_mm(*gpu, tup, kata::HC_STREAMS * n_embd, hc_rank, gate, wup.data(), lo,
+               gpu_aq.data());
+        gpu->hc_gate_mix(xn, gate, out, n_embd, kata::HC_STREAMS, hc_scale);
+    }
+
+    void mtp_front_one(const float * R, uint32_t token, size_t cell) {
+        const Backend * gpu = gpu_backend();
+        mtp_build_input(R, token);
+        float * mixed = static_cast<float *>(gpu_norm_out.data());
+        mtp_hc_mix(mtp_hc_attn_norm, mtp_hc_attn_down, mtp_t_attn, mtp_hc_attn_up,
+                   mtp_t_attn, mixed, true, false);
+        float * dk = static_cast<float *>(gpu_k.data());
+        float * dv = static_cast<float *>(gpu_v.data());
+        const size_t kv = n_head_kv * head_dim;
+        gpu_mm(*gpu, mtp_t_attn, kv, n_embd, dk, mtp_attn_k.data(), mixed, gpu_aq.data());
+        gpu_mm(*gpu, mtp_t_attn, kv, n_embd, dv, mtp_attn_v.data(), mixed, gpu_aq.data());
+        gpu->rms_norm_heads(dk, static_cast<const float *>(mtp_k_norm.data()), dk,
+                            n_head_kv, head_dim, eps);
+        gpu->rope_partial_neox_table({static_cast<const float *>(gpu_rope_tab_cos.data()),
+                                      static_cast<const float *>(gpu_rope_tab_sin.data()),
+                                      dk, 1, n_head_kv, head_dim, rotary_dim, cell});
+        gpu->write_kv({mtp_k_cache.data(), mtp_v_cache.data(), cell, n_ctx, n_head_kv,
+                       head_dim, dk, dv, nullptr, KvDtype::Fp32, nullptr, nullptr});
+    }
+
+    uint32_t mtp_step(const float * R, uint32_t token, size_t cell) {
+        const Backend * gpu = gpu_backend();
+        const size_t hc_dim = kata::HC_STREAMS * n_embd;
+        mtp_build_input(R, token);
+        float * mixed = static_cast<float *>(gpu_norm_out.data());
+        mtp_hc_mix(mtp_hc_attn_norm, mtp_hc_attn_down, mtp_t_attn, mtp_hc_attn_up,
+                   mtp_t_attn, mixed, true, false);
+        const size_t qw = n_head * head_dim;
+        const size_t kv = n_head_kv * head_dim;
+        float * dqkv = static_cast<float *>(gpu_q_gate.data());
+        float * dq = static_cast<float *>(gpu_q.data());
+        float * dgate = static_cast<float *>(gpu_ffn_gate.data());
+        float * dk = static_cast<float *>(gpu_k.data());
+        float * dv = static_cast<float *>(gpu_v.data());
+        float * dattn = static_cast<float *>(gpu_attn_out.data());
+        gpu_mm(*gpu, mtp_t_attn, 2 * qw, n_embd, dqkv, mtp_attn_q.data(), mixed, gpu_aq.data());
+        gpu_mm(*gpu, mtp_t_attn, kv, n_embd, dk, mtp_attn_k.data(), mixed, gpu_aq.data());
+        gpu_mm(*gpu, mtp_t_attn, kv, n_embd, dv, mtp_attn_v.data(), mixed, gpu_aq.data());
+        gpu->attn_qkv_prep_decode(dqkv, dq, dgate, dk,
+                                  static_cast<const float *>(mtp_q_norm.data()),
+                                  static_cast<const float *>(mtp_k_norm.data()),
+                                  n_head, n_head_kv, head_dim, rotary_dim, cell, rope_base, eps,
+                                  static_cast<const float *>(gpu_rope_tab_cos.data()),
+                                  static_cast<const float *>(gpu_rope_tab_sin.data()));
+        gpu->write_kv({mtp_k_cache.data(), mtp_v_cache.data(), cell, n_ctx, n_head_kv,
+                       head_dim, dk, dv, nullptr, KvDtype::Fp32, nullptr, nullptr});
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        gpu->attn_decode({dq, mtp_k_cache.data(), mtp_v_cache.data(), cell + 1, n_ctx,
+                          n_head, n_head_kv, head_dim, scale, dattn, nullptr,
+                          KvDtype::Fp32, nullptr, nullptr});
+        gpu->sigmoid_mul(dattn, dgate, qw);
+        float * dspr = static_cast<float *>(gpu_spr_out.data());
+        gpu_mm(*gpu, mtp_t_attn, n_embd, qw, dspr, mtp_attn_o.data(), dattn, gpu_aq.data());
+        float * lo = static_cast<float *>(gpu_hc_lo.data());
+        float * xn = static_cast<float *>(gpu_hc_xn.data());
+        const float hc_scale = 1.0f / static_cast<float>(kata::HC_STREAMS);
+        gpu->hc_combine_rms(static_cast<float *>(gpu_hc_x.data()), dspr,
+                            lo + hc_rank, static_cast<const float *>(mtp_hc_ffn_norm.data()),
+                            xn, n_embd, kata::HC_STREAMS, hc_scale, eps);
+        mtp_hc_mix(mtp_hc_ffn_norm, mtp_hc_ffn_down, mtp_t_attn, mtp_hc_ffn_up,
+                   mtp_t_attn, mixed, true, true);
+        float * ddown = static_cast<float *>(gpu_ffn_down.data());
+        MoeGpuLayerArgs ma{};
+        ma.n_expert = n_expert;
+        ma.n_expert_used = n_expert_used;
+        ma.n_embd = n_embd;
+        ma.n_ff_exp = n_ff_exp;
+        ma.t_ge = mtp_t_exp; ma.t_ue = mtp_t_exp; ma.t_de = mtp_t_exp;
+        ma.sigmoid_gate = false;   // Qwen4 MoE router is softmax
+        ma.quantize_in = true;
+        ma.gate_inp = static_cast<const float *>(mtp_gate_inp.data());
+        ma.exp_probs_b = nullptr;
+        ma.exp_gate_ptrs = static_cast<const void * const *>(mtp_exp_gate_ptrs.data());
+        ma.exp_up_ptrs = static_cast<const void * const *>(mtp_exp_up_ptrs.data());
+        ma.exp_down_ptrs = static_cast<const void * const *>(mtp_exp_down_ptrs.data());
+        ma.d_in = mixed;
+        ma.d_out = ddown;
+        ma.d_aq = gpu_aq.data();
+        ma.d_gu = static_cast<float *>(gpu_moe_gu.data());
+        ma.d_down = static_cast<float *>(gpu_moe_down.data());
+        ma.d_aq_down = gpu_moe_aq_down.data();
+        ma.d_scratch = gpu_moe_scratch.data();
+        ma.min_weight = 0.0f;
+        ma.warp_rows = false;
+        gpu->moe_gpu_layer(ma);
+        float * sgl = static_cast<float *>(gpu_shexp_logit.data());
+        gpu->gemv_f32({1, n_embd, sgl, static_cast<const float *>(mtp_gate_inp_shexp.data()),
+                       mixed});
+        float * fg = static_cast<float *>(gpu_ffn_gate.data());
+        float * fu = static_cast<float *>(gpu_ffn_up.data());
+        gpu_mm(*gpu, mtp_t_shexp, n_ff_exp, n_embd, fg, mtp_gate_shexp.data(), mixed,
+               gpu_aq.data());
+        gpu_mm(*gpu, mtp_t_shexp, n_ff_exp, n_embd, fu, mtp_up_shexp.data(), mixed,
+               gpu_aq.data());
+        gpu->silu_mul({fg, fu, fg, n_ff_exp});
+        float * sout = static_cast<float *>(gpu_shexp_out.data());
+        gpu_mm(*gpu, mtp_t_shexp, n_embd, n_ff_exp, sout, mtp_down_shexp.data(), fg,
+               gpu_aq.data());
+        gpu->add_sigmoid_scaled(ddown, sout, sgl, n_embd);
+        gpu->hc_combine_rms(static_cast<float *>(gpu_hc_x.data()), ddown,
+                            lo + hc_rank, static_cast<const float *>(mtp_head_norm.data()),
+                            xn, n_embd, kata::HC_STREAMS, hc_scale, eps);
+        gpu->copy_d2d(mtp_R.data(), gpu_hc_x.data(), hc_dim * sizeof(float));
+        float * sample = static_cast<float *>(gpu_norm_out.data());
+        mtp_hc_mix(mtp_head_norm, mtp_head_down, mtp_t_attn, mtp_head_up,
+                   mtp_t_attn, sample, false, true);
+        const size_t hv = mtp_head_n ? mtp_head_n : n_vocab;
+        const void * hw = mtp_head_n ? mtp_head_w.data() : gpu_tok_embd.data();
+        gpu_mm(*gpu, mtp_head_n ? mtp_t_head : gpu_t_tok_embd, hv, n_embd,
+               static_cast<float *>(mtp_logits.data()), hw, sample, gpu_aq.data());
+#if defined(KATA_HAS_HIP)
+        auto * hs = static_cast<hipStream_t>(gpu->native_stream());
+        kata::hip_kernels::argmax_stage1(hs, static_cast<const float *>(mtp_logits.data()),
+                                         hv,
+                                         static_cast<float *>(gpu_argmax_bv.data()),
+                                         static_cast<uint32_t *>(gpu_argmax_bi.data()));
+        kata::hip_kernels::argmax_stage2(hs,
+                                         static_cast<const float *>(gpu_argmax_bv.data()),
+                                         static_cast<const uint32_t *>(gpu_argmax_bi.data()),
+                                         128, static_cast<uint32_t *>(gpu_argmax_tok.data()));
+        uint32_t tok = 0;
+        gpu_argmax_tok.download(&tok, sizeof(uint32_t));
+        gpu->synchronize();
+        if (mtp_head_n) tok = mtp_dvocab[tok];
+        return tok;
+#else
+        return 0;
+#endif
     }
 
     static void gpu_mm_ptrs(const Backend & gpu, uint32_t type, size_t count, size_t rows, size_t cols,
@@ -3555,6 +3867,13 @@ struct Model::Impl {
             hc_mix_batch(gpu_hc_out_norm, gpu_hc_out_down, gpu_hc_out_down_f16,
                          gpu_t_hc_out_down, gpu_hc_out_up, gpu_hc_out_up_f16,
                          gpu_t_hc_out_up, d_spr, false);
+            if (mtp_ready) {
+                for (size_t i = 0; i + 1 < m; ++i)
+                    mtp_front_one(d_hc_x + i * hc_dim, tokens[off + i + 1], pos0 + i);
+                if (off + m == n)
+                    gpu->copy_d2d(mtp_R.data(), d_hc_x + (m - 1) * hc_dim,
+                                  hc_dim * sizeof(float));
+            }
             pdump("q4final", gpu_pspr, n_embd);
             st.pos += m;
             if (qsa_active) qsa_next_pos = st.pos;
@@ -3622,6 +3941,13 @@ struct Model::Impl {
         gpu_logits.download(logits.data(), n_vocab * sizeof(float));
         gpu->synchronize();
         padd(pt_lm, tlm0);
+        if (mtp_ready) {
+            uint32_t best = 0;
+            for (size_t i = 1; i < n_vocab; ++i)
+                if (logits[i] > logits[best]) best = static_cast<uint32_t>(i);
+            mtp_pred = mtp_step(static_cast<const float *>(mtp_R.data()), best, st.pos - 1);
+            mtp_pred_valid = true;
+        }
         if (prof) {
             const double tot = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - p_t0).count();
@@ -4761,6 +5087,8 @@ struct Model::Impl {
             }
         }
 
+        if (mtp_ready)
+            gpu->copy_d2d(mtp_R.data(), dhc_x, hc_dim * sizeof(float));
         {
             const auto th = gtick();
             gpu_hc_mix(gpu_hc_out_norm, gpu_hc_out_down, gpu_t_hc_out_down,
@@ -5285,6 +5613,11 @@ struct Model::Impl {
                          T, tot, vt_ple, vt_hc, vt_attn, vt_gdn, vt_moe, vt_shexp, vt_comb,
                          vt_final, vt_lm);
         }
+        if (mtp_ready) {
+            gpu->copy_d2d(mtp_win_R.data(), phc_x, T * hc_dim * sizeof(float));
+            mtp_verify_pos = pos0;
+            mtp_verify_n = T;
+        }
         st.pos = pos0 + T;
         if (qsa_active) qsa_next_pos = st.pos;
         return true;
@@ -5790,6 +6123,7 @@ void Model::load(const std::string & path, size_t n_ctx, const std::string & ple
 
     m.alloc();
     m.alloc_gpu();
+    m.load_mtp();
     n_vocab_ = m.n_vocab;
     n_embd_ = m.n_embd;
     n_layer_ = m.n_layer;
@@ -5809,6 +6143,13 @@ void Model::reset() {
     if (m.gpu_gdn_conv_hist.valid()) m.gpu_gdn_conv_hist.zero();
     if (m.gpu_gdn_state.valid()) m.gpu_gdn_state.zero();
     if (m.gpu_ple_hist.valid()) m.gpu_ple_hist.zero();
+    if (m.mtp_ready) {
+        m.mtp_pred_valid = false;
+        m.mtp_verify_pos = SIZE_MAX;
+        m.mtp_verify_n = 0;
+        m.mtp_k_cache.zero();
+        m.mtp_v_cache.zero();
+    }
     if (m.is_qwen4exp) {
         // CPU GDN conv history, SSM state and the PLE n-gram window all reset
         // together; the PLE ring re-initialises to EOS-filled like alloc().
@@ -6114,6 +6455,49 @@ const float * Model::verify_drafts(uint32_t last_token, ModelState & st,
     }
     st.gpu_argmax_token = targets[acc];
     return m.logits.data();
+}
+
+bool Model::mtp_active() const { return p_->mtp_ready; }
+
+const float * Model::mtp_speculative_step(uint32_t last_token, ModelState & st, size_t k_draft,
+                                          std::vector<uint32_t> & accepted_out,
+                                          size_t * drafted_total,
+                                          size_t * accepted_drafts) {
+    Impl & m = *p_;
+    const size_t pos0 = st.pos;
+    if (!m.mtp_ready || !m.mtp_pred_valid || k_draft == 0) {
+        std::vector<uint32_t> none;
+        return verify_drafts(last_token, st, none, accepted_out, accepted_drafts);
+    }
+    std::vector<uint32_t> drafts;
+    drafts.reserve(k_draft);
+    drafts.push_back(m.mtp_pred);
+    for (size_t j = 1; j < k_draft; ++j) {
+        const uint32_t np = m.mtp_step(static_cast<const float *>(m.mtp_R.data()),
+                                       drafts[j - 1], pos0 - 1 + j);
+        drafts.push_back(np);
+    }
+    if (drafted_total) *drafted_total += drafts.size();
+    if (m.mtp_debug) {
+        std::fprintf(stderr, "[mtp-spec] pos=%zu last=%u drafts:", pos0, last_token);
+        for (uint32_t d : drafts) std::fprintf(stderr, " %u", d);
+        std::fprintf(stderr, "\n");
+    }
+    m.mtp_verify_pos = SIZE_MAX;
+    m.mtp_verify_n = 0;
+    const float * lp = verify_drafts(last_token, st, drafts, accepted_out, accepted_drafts);
+    const size_t acc = accepted_out.size() > 0 ? accepted_out.size() - 1 : 0;
+    if (m.mtp_verify_pos != pos0 || m.mtp_verify_n < acc + 1) {
+        m.mtp_pred_valid = false;
+        return lp;
+    }
+    const size_t hc_dim = (size_t)kata::HC_STREAMS * m.n_embd;
+    const float * win = static_cast<const float *>(m.mtp_win_R.data());
+    for (size_t j = 0; j < acc; ++j)
+        m.mtp_front_one(win + j * hc_dim, drafts[j], pos0 + j);
+    m.mtp_pred = m.mtp_step(win + acc * hc_dim, accepted_out.back(), pos0 + acc);
+    m.mtp_pred_valid = true;
+    return lp;
 }
 
 const float * Model::speculative_step(uint32_t last_token, ModelState & st, size_t k_draft,

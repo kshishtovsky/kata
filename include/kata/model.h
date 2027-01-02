@@ -69,6 +69,12 @@ public:
                                 std::vector<uint32_t> & accepted_out,
                                 size_t * accepted_drafts = nullptr);
 
+    bool mtp_active() const;
+    const float * mtp_speculative_step(uint32_t last_token, ModelState & st, size_t k_draft,
+                                       std::vector<uint32_t> & accepted_out,
+                                       size_t * drafted_total = nullptr,
+                                       size_t * accepted_drafts = nullptr);
+
     // Teacher-forced negative log-likelihood over tokens[1 .. n-1], each chunk
     // of n_ctx tokens scored in a fresh context (the llama.cpp perplexity
     // convention, so the two are comparable). Returns the mean of
