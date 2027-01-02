@@ -1211,8 +1211,6 @@ struct Model::Impl {
                 }
             }
         }
-        if (is_qwen4exp && placement.resolved.fixed == Device::Gpu)
-            ensure_gpu_prefill_buffers(std::min<size_t>(std::max<size_t>(ubatch, 1), 4096));
     }
 
     void load_mtp() {
