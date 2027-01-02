@@ -11036,20 +11036,35 @@ __global__ void moe_group_experts_multi_kernel(const uint32_t * __restrict__ pai
                                                uint32_t * __restrict__ unique_counts,
                                                uint32_t * __restrict__ unique_pairs,
                                                uint32_t * __restrict__ n_unique) {
-    const int e = static_cast<int>(blockIdx.x);
-    if (e >= n_expert) return;
+    const int e = static_cast<int>(threadIdx.x);
+    __shared__ uint32_t counts[256];
+    __shared__ uint32_t offsets[256];
     uint32_t list[16];
     int n = 0;
-    for (int p = 0; p < n_pairs; ++p) {
-        if (pair_ids[p] == static_cast<uint32_t>(e)) {
-            if (n < 16) list[n++] = static_cast<uint32_t>(p);
+    if (e < n_expert) {
+        for (int p = 0; p < n_pairs; ++p) {
+            if (pair_ids[p] == static_cast<uint32_t>(e)) {
+                if (n < 16) list[n++] = static_cast<uint32_t>(p);
+            }
         }
+        counts[e] = static_cast<uint32_t>(n);
     }
-    if (n == 0) return;
-    const uint32_t u = atomicAdd(n_unique, 1u);
-    unique_ids[u] = static_cast<uint32_t>(e);
-    unique_counts[u] = static_cast<uint32_t>(n);
-    for (int j = 0; j < n; ++j) unique_pairs[u * 16 + j] = list[j];
+    __syncthreads();
+    if (e == 0) {
+        uint32_t total = 0;
+        for (int i = 0; i < n_expert; ++i) {
+            offsets[i] = total;
+            if (counts[i] > 0) ++total;
+        }
+        *n_unique = total;
+    }
+    __syncthreads();
+    if (e < n_expert && n > 0) {
+        const uint32_t u = offsets[e];
+        unique_ids[u] = static_cast<uint32_t>(e);
+        unique_counts[u] = static_cast<uint32_t>(n);
+        for (int j = 0; j < n; ++j) unique_pairs[u * 16 + j] = list[j];
+    }
 }
 
 template <int Type>
@@ -11366,8 +11381,7 @@ bool moe_gpu_layer_multi(hipStream_t stream, const kata::MoeGpuMultiArgs & a) {
     hipLaunchKernelGGL(moe_topk_multi_e256_kernel, dim3(static_cast<unsigned int>(T)),
                        dim3(32), 0, stream, logits, T, a.n_expert, nu, a.sigmoid_gate,
                        a.exp_probs_b, a.min_weight, pair_ids, pair_w, n_unique);
-    hipLaunchKernelGGL(moe_group_experts_multi_kernel,
-                       dim3(static_cast<unsigned int>(a.n_expert)), dim3(1), 0, stream,
+    hipLaunchKernelGGL(moe_group_experts_multi_kernel, dim3(1), dim3(256), 0, stream,
                        pair_ids, static_cast<int>(n_pairs), static_cast<int>(a.n_expert),
                        unique_ids, unique_counts, unique_pairs, n_unique);
 
