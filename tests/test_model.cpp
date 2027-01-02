@@ -421,6 +421,46 @@ TEST(Model, Qwen4PleGatherBatchMatchesSeqWithEosAndReset) {
     EXPECT_EQ(reset_bad, 0u) << "reset did not reproduce the first prompt";
 }
 
+// Regression pin for the multi-chunk MTP prompt bridge (EXP-0111 Addendum
+// 144): a 5000-token prompt crosses the 4096 chunk boundary, so draft KV
+// cell 4095 must come from the saved previous-chunk R plus tokens[4096].
+TEST(Model, Qwen4MtpMultiChunkBridgeRuns) {
+    const char * qm = std::getenv("KATA_TEST_Q4_MODEL");
+    const char * qp = std::getenv("KATA_TEST_Q4_PLE");
+    const char * md = std::getenv("KATA_TEST_MTP_DIR");
+    if (!qm || !qp || !md)
+        GTEST_SKIP() << "set KATA_TEST_Q4_MODEL, KATA_TEST_Q4_PLE and KATA_TEST_MTP_DIR";
+    kata::Config c;
+    c.placement.fixed = kata::Device::Gpu;
+    c.placement.kv = kata::Device::Gpu;
+    c.placement.experts = kata::Device::Gpu;
+    c.placement.experts_on_gpu = 0;
+    c.placement.router = kata::Device::Gpu;
+    c.gpu_kv_dtype = kata::KvDtype::Int4;
+    c.ubatch = 4096;
+    c.gpu_argmax = true;
+    c.mtp_dir = md;
+    kata::Model m(c);
+    m.load(qm, 8192, qp);
+    if (!m.mtp_active()) GTEST_SKIP() << "model has no blk.40 MTP tensors or MTP draft vocab";
+    std::vector<uint32_t> prompt(5000);
+    for (size_t i = 0; i < prompt.size(); ++i)
+        prompt[i] = static_cast<uint32_t>(1000 + (i % 100));
+    m.reset();
+    kata::ModelState st;
+    const float * lp = m.prefill(prompt.data(), prompt.size(), st);
+    ASSERT_EQ(st.pos, 5000u);
+    uint32_t cur = 0;
+    for (size_t i = 1; i < m.n_vocab(); ++i)
+        if (lp[i] > lp[cur]) cur = static_cast<uint32_t>(i);
+    std::vector<uint32_t> acc;
+    size_t drafted = 0, accepted = 0;
+    m.mtp_speculative_step(cur, st, 1, acc, &drafted, &accepted);
+    EXPECT_EQ(drafted, 1u);
+    EXPECT_FALSE(acc.empty());
+    EXPECT_GE(st.pos, 5001u);
+}
+
 // Verifies speculative drafts across the QSA sparse-attention threshold
 // (pos+1 > 2051): the batch verifier must match serial sparse attention and
 // restore the accepted prefix exactly on a partial reject.
