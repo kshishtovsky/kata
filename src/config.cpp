@@ -190,7 +190,7 @@ std::string describe(const Config & c) {
         s += " gdn_tile=" + std::to_string(c.gdn_row_tile_value());
     }
     if (c.gdn_wmma.has_value()) s += c.gdn_wmma_value() ? " gdn_wmma=on" : " gdn_wmma=off";
-    else s += " gdn_wmma=large";
+    else s += " gdn_wmma=from2048";
     if (c.moe_min_weight_value() > 0.0f) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%.6g", c.moe_min_weight_value());

@@ -221,7 +221,7 @@ int main(int argc, char ** argv) try {
     bool lookup_active = prompt_lookup && !serial;
     if (gen) {
         const auto g0 = std::chrono::steady_clock::now();
-        if (m.mtp_active() && cfg.temp == 0.0f) {
+        if (m.mtp_active() && cfg.temp == 0.0f && !lookup_active) {
             uint32_t first_tok = smp.sample(logits, m.n_vocab(), history);
             const size_t mtp_k = spec_k > 0 ? spec_k : 4;
             while (actual_gen < gen) {
@@ -304,25 +304,30 @@ int main(int argc, char ** argv) try {
                             drafts.push_back(history[best_i + k]);
                     }
                 }
+                std::vector<uint32_t> acc;
                 if (drafts.empty()) {
-                    logits = m.forward(cur, st);
-                    cur = kata::resolve_config(xcfg).gpu_argmax ? st.gpu_argmax_token : smp.sample(logits, m.n_vocab(), history);
+                    if (!m.mtp_active() || lookup_active) {
+                        logits = m.forward(cur, st);
+                        cur = kata::resolve_config(xcfg).gpu_argmax ? st.gpu_argmax_token : smp.sample(logits, m.n_vocab(), history);
+                        continue;
+                    }
+                    const size_t k = std::min<size_t>(spec_k > 0 ? spec_k : 4, gen - actual_gen);
+                    logits = m.mtp_speculative_step(cur, st, k, acc, &spec_drafted, &spec_accepted);
                 } else {
                     spec_drafted += drafts.size();
-                    std::vector<uint32_t> acc;
                     logits = m.verify_drafts(cur, st, drafts, acc, &spec_accepted);
                     if (drafts.size() >= 2 && (acc.size() < 2 || (acc.size() - 1) * 2 < drafts.size()))
                         lookup_active = false;
-                    for (size_t j = 0; j + 1 < acc.size() && actual_gen < gen; ++j) {
-                        const uint32_t t = acc[j];
-                        if (t == eos || t == 124895) { std::printf("<eog:%u> ", t); cur = eos; break; }
-                        std::printf("%u ", t);
-                        history.push_back(t);
-                        ++actual_gen;
-                    }
-                    if (cur == eos || actual_gen >= gen) break;
-                    cur = acc.back();
                 }
+                for (size_t j = 0; j + 1 < acc.size() && actual_gen < gen; ++j) {
+                    const uint32_t t = acc[j];
+                    if (t == eos || t == 124895) { std::printf("<eog:%u> ", t); cur = eos; break; }
+                    std::printf("%u ", t);
+                    history.push_back(t);
+                    ++actual_gen;
+                }
+                if (cur == eos || actual_gen >= gen) break;
+                cur = acc.back();
             }
             std::fflush(stdout);
         } else {

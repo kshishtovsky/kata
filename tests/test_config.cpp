@@ -294,12 +294,12 @@ TEST(Config, PleSeqIsOptInAndDescribed) {
 
 // The batched qwen4exp prefill needs a same-binary A arm to compare against
 // (EXP-0106 addendum): A/B means one executable, both arms alternating.
-TEST(Config, GdnWmmaLargeChunkDefaultAndEnvOverride) {
+TEST(Config, GdnWmmaPrefillDefaultAndEnvOverride) {
     const kata::Config none = kata::resolve_config(kata::Config());
     EXPECT_FALSE(none.gdn_wmma_value());
-    EXPECT_FALSE(none.gdn_wmma_for_prefill(511));
-    EXPECT_TRUE(none.gdn_wmma_for_prefill(512));
-    EXPECT_NE(kata::describe(none).find("gdn_wmma=large"), std::string::npos);
+    EXPECT_FALSE(none.gdn_wmma_for_prefill(2047));
+    EXPECT_TRUE(none.gdn_wmma_for_prefill(2048));
+    EXPECT_NE(kata::describe(none).find("gdn_wmma=from2048"), std::string::npos);
     EnvGuard g("KATA_GDN_WMMA", "1");
     const kata::Config on = kata::resolve_config(kata::Config());
     EXPECT_TRUE(on.gdn_wmma_value());

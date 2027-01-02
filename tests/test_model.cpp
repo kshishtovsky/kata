@@ -453,12 +453,20 @@ TEST(Model, Qwen4MtpMultiChunkBridgeRuns) {
     uint32_t cur = 0;
     for (size_t i = 1; i < m.n_vocab(); ++i)
         if (lp[i] > lp[cur]) cur = static_cast<uint32_t>(i);
+    // Mixed path: a lookup/verify round must leave the MTP KV/R state
+    // synced so a subsequent MTP fallback round still drafts and verifies.
+    std::vector<uint32_t> verified;
+    size_t vdrafted = 0;
+    std::vector<uint32_t> lookup_draft = {1000u};
+    m.verify_drafts(cur, st, lookup_draft, verified, &vdrafted);
+    ASSERT_FALSE(verified.empty());
+    const size_t pos_after_verify = st.pos;
     std::vector<uint32_t> acc;
     size_t drafted = 0, accepted = 0;
-    m.mtp_speculative_step(cur, st, 1, acc, &drafted, &accepted);
+    m.mtp_speculative_step(verified.back(), st, 1, acc, &drafted, &accepted);
     EXPECT_EQ(drafted, 1u);
     EXPECT_FALSE(acc.empty());
-    EXPECT_GE(st.pos, 5001u);
+    EXPECT_GE(st.pos, pos_after_verify + 1);
 }
 
 // Verifies speculative drafts across the QSA sparse-attention threshold

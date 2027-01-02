@@ -409,6 +409,7 @@ struct Model::Impl {
     std::vector<uint32_t> mtp_dvocab;
     size_t mtp_head_n = 0;
     bool mtp_debug = false;
+    bool mtp_spec_active = false;
     size_t mtp_verify_pos = SIZE_MAX, mtp_verify_n = 0;
     DeviceBuffer mtp_k_cache, mtp_v_cache;
     bool mtp_pred_valid = false;
@@ -1504,6 +1505,22 @@ struct Model::Impl {
 #else
         return 0;
 #endif
+    }
+
+    bool mtp_catchup_after_verify(size_t pos0, const std::vector<uint32_t> & accepted) {
+        if (!mtp_ready || accepted.empty()) return false;
+        const size_t acc = accepted.size() - 1;
+        if (mtp_verify_pos != pos0 || mtp_verify_n < acc + 1) {
+            mtp_pred_valid = false;
+            return false;
+        }
+        const size_t hc_dim = (size_t)kata::HC_STREAMS * n_embd;
+        const float * win = static_cast<const float *>(mtp_win_R.data());
+        for (size_t j = 0; j < acc; ++j)
+            mtp_front_one(win + j * hc_dim, accepted[j], pos0 + j);
+        mtp_pred = mtp_step(win + acc * hc_dim, accepted.back(), pos0 + acc);
+        mtp_pred_valid = true;
+        return true;
     }
 
     static void gpu_mm_ptrs(const Backend & gpu, uint32_t type, size_t count, size_t rows, size_t cols,
@@ -5134,6 +5151,16 @@ struct Model::Impl {
         }
         st.pos = pos + 1;
         if (qsa_active) qsa_next_pos = st.pos;
+        if (mtp_ready && !mtp_spec_active) {
+            uint32_t actual = st.gpu_argmax_token;
+            if (!cfg.gpu_argmax) {
+                actual = 0;
+                for (size_t v = 1; v < n_vocab; ++v)
+                    if (logits[v] > logits[actual]) actual = static_cast<uint32_t>(v);
+            }
+            mtp_pred = mtp_step(static_cast<const float *>(mtp_R.data()), actual, pos);
+            mtp_pred_valid = true;
+        }
         return logits.data();
     }
 
@@ -6383,6 +6410,7 @@ const float * Model::verify_drafts(uint32_t last_token, ModelState & st,
                         const uint32_t tok = targets2[acc];
                         accepted_out.back() = tok;
                         st.gpu_argmax_token = tok;
+                        if (!m.mtp_spec_active) m.mtp_catchup_after_verify(pos0, accepted_out);
                         return m.logits.data();
                     }
                     m.restore_verify_snapshots(st, pos0);
@@ -6404,6 +6432,7 @@ const float * Model::verify_drafts(uint32_t last_token, ModelState & st,
                                          (b - 1) * m.n_vocab * sizeof(float));
             gpu->synchronize();
             st.gpu_argmax_token = targets[acc];
+            if (!m.mtp_spec_active) m.mtp_catchup_after_verify(pos0, accepted_out);
             return m.logits.data();
         }
         // Unsupported verify window: consume only last_token as the safe serial arm.
@@ -6486,18 +6515,10 @@ const float * Model::mtp_speculative_step(uint32_t last_token, ModelState & st, 
     }
     m.mtp_verify_pos = SIZE_MAX;
     m.mtp_verify_n = 0;
+    m.mtp_spec_active = true;
     const float * lp = verify_drafts(last_token, st, drafts, accepted_out, accepted_drafts);
-    const size_t acc = accepted_out.size() > 0 ? accepted_out.size() - 1 : 0;
-    if (m.mtp_verify_pos != pos0 || m.mtp_verify_n < acc + 1) {
-        m.mtp_pred_valid = false;
-        return lp;
-    }
-    const size_t hc_dim = (size_t)kata::HC_STREAMS * m.n_embd;
-    const float * win = static_cast<const float *>(m.mtp_win_R.data());
-    for (size_t j = 0; j < acc; ++j)
-        m.mtp_front_one(win + j * hc_dim, drafts[j], pos0 + j);
-    m.mtp_pred = m.mtp_step(win + acc * hc_dim, accepted_out.back(), pos0 + acc);
-    m.mtp_pred_valid = true;
+    m.mtp_spec_active = false;
+    m.mtp_catchup_after_verify(pos0, accepted_out);
     return lp;
 }
 
